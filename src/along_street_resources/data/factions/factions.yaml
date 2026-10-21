@@ -8,7 +8,7 @@
     district: 中央湾
     description: 联合会秘书处设于中央湾公共服务与行业机构集中的街区，并在槐庭区、南栈街区和东港带设有常驻联络点。
   public_identity:
-    description: 面向注册协理人和协理事务所提供职业培训、行业规范、项目转介、争议协调与公共合作服务的专业联合组织。
+    description: 依法成立并独立运行、具有公共服务职能的非营利性专业行业联合组织，为协理人和事务所提供职业标准、培训、专业认证、公共委托转介、伦理申诉及跨机构服务；不是行政机关、公安机构、应急管理局下属单位或所有事务所的总公司。
   public_reputation:
     description: 社会普遍把协理联合会视为处理跨机构麻烦事的实务型行业组织；评价通常取决于具体协理人的专业能力，而非其拥有行政权力。
     keywords:
@@ -17,12 +17,14 @@
     - 调解
     - 跨机构
   core_function:
-    description: 填补学校、企业、保险、公共部门与个人之间的责任缝隙，建立协理职业标准，并为复杂事件提供可追责的第三方协调机制。
+    description: 制定协理职业标准并提供培训、行业认证、公开资格信息、伦理申诉、公共委托登记与转介；在学校、企业、保险、公共部门与个人之间提供可追责的第三方协调服务，但不垄断业务、不指挥独立事务所，也不行使未经法定授权的行政强制权。
   ideology:
     principles:
     - 复杂问题通常不能由单一机构独立解决。
     - 判断应尽量基于现场事实，而不是先按能力标签给人定性。
     - 标准化工具可以使用，但必须允许复核、申诉与人工判断。
+    - 法定执业资格、联合会专业认证与自愿会员身份分别管理，不互相替代。
+    - 公共服务、财务透明、利益冲突回避与职业责任应当可以核验和追责。
   stance_on_main_conflict:
     summary: 有限支持能力测评和标准化，但反对将测评结果直接固化为个人身份、职业命运或责任判断。
     supports:
@@ -37,17 +39,216 @@
     description: 提升协理职业的社会可信度与案件承接能力，使协理人在跨机构事件中成为有明确责任边界、可被信任且不可被任意甩锅的专业角色。
     visibility: internal
   internal_structure:
-    description: 联合会规模中等，以行业治理、培训认证和案件协调为主，不直接指挥各独立事务所。
+    description: V2.4 采用会员代表大会、理事会、专业监督机构与秘书处运营体系；治理分工不授予理事会对每个案件的直接指挥权，联合会也不直接指挥独立事务所。
+    canon_version: LINZHOU_ASSOCIATION_CANON_V2.4
+    governance:
+      public_administration:
+        status: 依法独立运行并接受适用的市级行政监管，可依法承担专业考核协助及公共服务项目。
+        specific_registration_authority: UNKNOWN
+        boundaries:
+        - 不是行政机关
+        - 不拥有未经法定授权的行政强制权
+      member_representative_assembly:
+        name: 会员代表大会
+        position: 最高行业代表议事机构
+        responsibilities:
+        - 审议组织章程和重要行业公共事务
+        - 选举并监督联合会理事会
+        limits:
+        - 不直接分配委托或指挥独立事务所
+        - 不处理普通现场行动或代替司法机关裁定责任
+      council:
+        name: 联合会理事会
+        accountable_to: 会员代表大会
+        responsibilities:
+        - 组织发展战略、年度预算和重大制度管理
+        - 机构设置与公共服务监督
+        - 财政与行业治理监督
+        limits:
+        - 不直接干预或指挥每一具体案件
+        - 不得随意推翻伦理与申诉办公室的具体审查结论
+        - 涉及理事会成员自身的案件必须利益冲突回避
+      professional_oversight:
+        governance_parent: 联合会理事会
+        division_ids:
+        - division_001
+        - division_003
+        description: 职业标准委员会承担专业标准治理；伦理与申诉办公室保持个案审查独立性并直接履行申诉和复核职责。
+        ethics_and_appeals_independence:
+          protected_from:
+          - 案件协调部直接指挥
+          - 被投诉者单方面控制调查
+          guarantees:
+          - 当事人可依适用程序陈述并申诉
+          - 纪律处理仅限章程、合同与合法授权范围
+          - 涉及理事会成员时执行回避
+      secretariat:
+        name: 秘书处
+        governance_parent: 联合会理事会
+        division_ids:
+        - division_002
+        responsibilities:
+        - 日常行政事务与财务执行
+        - 会员服务、设施运营和信息系统
+        - 公共服务协调及对外行政联系
+        - 案件协调部的业务运营和行政资源保障
+        limits:
+        - 不得改写职业标准委员会的专业考核结论
+        - 不得改写伦理与申诉办公室的独立审查结果
+        - 案件协调部仅负责登记、核验、转介和协调，不指挥独立事务所
+        facilities:
+        - name: 临洲市协理实务研修中心
+          facility_status: 联合会直属运营设施
+          top_level_faction: false
+          administrative_operations: 秘书处负责日常行政与预算执行
+          curriculum_standards: division_001
+          venue_and_teaching_operations: 研修中心负责场馆与教学日常管理
+          complaints_and_discipline: division_003及适用的独立投诉渠道
+          service_areas:
+          - 职业教学：职业理论、事实核查、职业伦理、合同与责任基础、继续教育及行业标准培训
+          - 综合实训：现场安全、环境风险辨识、团队协作、模拟目标、装备操作、复杂现场应对及紧急避险
+          - 开放服务：面向符合条件的市民、协理人、企业专业人员、其他行业从业者、合作机构与社区组织；普通课程不要求先取得协理资格
+          facility_types:
+          - 公共教学与服务楼
+          - 综合实训馆
+          - 装备技术与保障区
+          permitted_training_systems:
+          - 机械训练目标
+          - 模块化训练场景
+          - 可移动训练障碍
+          - 常规专业训练器械和设备测试系统
+          - 有限行为模拟与经授权的案例教学资料
+          prohibited_training_capabilities:
+          - 无限生成真实异偏或异偏体
+          - 完整复制个人偏置或读取全部心理活动
+          - 任意改变现实规则
+          - 保证预测个人未来偏置
+          high_intensity_safety:
+          - 安全准入与设备安全限制
+          - 紧急停止机制和现场安全管理
+          - 必要的急救保障
+          - 针对特殊偏置使用的风险限制
+          location_status: UNKNOWN（具体地址、街道、地图与建筑设计尚未确定）
+    operating_framework:
+      professional_statuses:
+        statutory_practice:
+          rule: 正式执业须具备适用制度要求的资格，由具有法定权限的公共登记体系确认。
+          registration_authority: UNKNOWN
+          association_role: 可依法提供培训、专业考核或经授权的辅助事务，但不得自行取得行政许可权。
+        association_certification:
+          issuer: 临洲市协理人联合会
+          scope: 按公开专业标准组织理论与实务考核、特定用途培训、职业能力认证和继续教育。
+          limits: 证明相应专业能力，不自动取代法定执业资格或具体项目现场授权。
+        membership:
+          model: 自愿申请
+          eligible_subjects: 符合章程条件的协理人、事务所及其他专业主体
+          limits: 会员服务与章程义务不等于法定执业许可；非会员身份本身不取消依法执业资格。
+      qualification_path:
+        stages:
+        - 基础职业教育
+        - 理论能力考核
+        - 实务能力考核
+        - 适用的法定资格登记
+        - 正式执业
+        - 继续教育与职业监督
+        assessment_areas:
+        - 法律与责任边界
+        - 事实核查
+        - 信息记录
+        - 沟通协调
+        - 职业伦理
+        - 现场风险辨识
+        - 紧急避险
+        - 专业协作
+        ranking_limit: 不设按战斗力划分的S级、A级或其他职业等级；职业资格与游戏角色稀有度无关。
+        protagonist_status: 主角进入临洲事务所工作时已具备正式协理资格；不改写为实习生或待从零考试者。
+      practice_boundaries:
+        authorized_services:
+        - 事实核查
+        - 授权范围内的信息整理
+        - 自愿访谈
+        - 多方沟通
+        - 现场观察
+        - 专业记录
+        - 民事协调
+        - 其他合法专业服务
+        prohibitions:
+        - 强迫无关人员提供隐私资料
+        - 超越委托授权调查
+        - 进入政府封控区域或自行接管公共危险现场
+        - 因职业身份行使治安或刑事调查权
+        - 行使应急指挥权
+        high_risk_cooperation_requires:
+        - 适用的专业能力
+        - 安全培训
+        - 项目授权
+        - 现场管理规则
+        - 法律或行业准入条件
+        after_authorized_response_arrives: 遵守现场管理；可在合法授权下继续专业协作，也可撤离。
+        emergency_actions:
+        - 正当防卫
+        - 紧急避险
+        - 必要救助
+        emergency_actions_basis: 适用的一般法律，不是联合会授予的职业特权。
+      public_commissions:
+        process:
+        - 委托需求登记
+        - 基础合法性与授权核验
+        - 专业类别及风险分类
+        - 委托转介或公开征集
+        - 委托方与服务方签约
+        - 专业服务执行
+        - 结果交付与反馈
+        - 必要的投诉申诉或责任处理
+        service_categories:
+        - 日常协调
+        - 专业事实核查
+        - 机构协作
+        - 高风险专业协作
+        referral_not_command: true
+        exclusive_market: false
+        mandatory_platform: false
+        direct_client_commission_allowed: true
+        association_responsibility: 对自身资格核验、信息转介、平台管理和行业监督行为承担相应责任；不自动承担独立事务所所有具体服务结果的责任。
+      responsibility_and_finance:
+        liability_basis: 依据具体行为、职责、合同与适用法律分别认定个人、事务所、联合会、设施运营者及委托方责任。
+        nonprofit_operation: true
+        permitted_revenue_sources:
+        - 合理会员会费
+        - 专业培训服务收入
+        - 公共服务项目经费
+        - 企业合作项目收入
+        - 合法委托平台服务收入
+        fund_uses:
+        - 公共职业服务
+        - 研修设施维护
+        - 教学与行政人员薪酬
+        - 信息平台运营
+        - 职业标准与行业监督
+        - 公益培训
+        - 专业服务体系建设
+        financial_transparency: 依适用法律与章程接受财务审查和披露，并公开说明年度预算及公共服务资金用途；不补设未确定的报告频率或金额。
+        fairness_limits:
+        - 不强制抽取所有事务所收入
+        - 不以购买高价课程作为取得行业资格的唯一途径
+        - 不允许企业购买考核通过结果或直接控制伦理审查
+        - 基础职业信息、公开资格查询、投诉与申诉入口不以高价培训或会员身份为前提
+        insurance: 可推广职业责任与项目风险保障，但不得强制从业者向衡信保险购买；强制投保范围、额度和费率均为UNKNOWN。
+      unresolved_details:
+      - 法定登记部门、完整法规名称与条文、资格考试频率收费和有效期限：UNKNOWN
+      - 专项资质名称及审批目录：UNKNOWN
+      - 强制保险业务范围与最低额度：UNKNOWN
+      - 联合会负责人姓名、背景及任期：UNKNOWN
     divisions:
     - id: division_001
       name: 职业标准委员会
-      function: 制定协理职业规范、继续教育要求和能力相关现场安全指引。
+      function: 向理事会承担专业治理责任，制定职业能力与伦理专业标准、考核规则、继续教育和职业课程标准，以及高风险协作培训标准；可组织或协助获授权的专业考核，不行使未经授权的法定行政许可权。
     - id: division_002
       name: 案件协调部
-      function: 承接跨机构项目转介、协调复杂委托并维护合作机构名录。
+      function: 由秘书处保障日常行政与业务运营，登记公共委托、核验合法性与授权、分类风险及专业范围、转介或公开征集服务方、维护合作名录并管理反馈；负责转介和协调，不指挥独立事务所。
     - id: division_003
       name: 伦理与申诉办公室
-      function: 处理协理执业投诉、利益冲突与行业内部申诉。
+      function: 在理事会治理框架内独立审查会员纪律、职业投诉、利益冲突、服务违规、平台投诉及申诉复核；不受案件协调部直接指挥，不由被投诉者单方控制，且不代替法院、公安或行政机关处罚。
   member_profile:
     typical_roles:
     - 协理人
@@ -57,7 +258,7 @@
     - 前律师
     - 安全顾问
     recruitment:
-      description: 主要吸纳持有协理执业资格的从业者、事务所负责人，以及具有法律、保险、教育、医疗、安全等跨领域经验的专业顾问。
+      description: 符合章程条件的协理人、事务所和其他专业主体可自愿申请入会；会员服务及章程义务与法定执业身份、行业专业认证分别管理，非会员不因未入会而丧失适用法律下的执业资格。
     culture:
       description: 强调记录、责任边界和可复盘性；成员之间常对标准化程度争论激烈，但普遍反感只凭能力类型给当事人贴标签。
   relationship:
@@ -83,6 +284,14 @@
       summary: 临洲存在合法的协理职业，协理人主要承担跨机构协调、事实整理和民事争议处理。
     - lore_id: lore_002
       summary: 协理联合会负责行业培训、职业规范和部分公共项目转介，但不拥有警察或行政机关的强制权。
+    - lore_id: lore_044
+      summary: 协理联合会采用会员代表大会、理事会、专业监督机构与秘书处运营分工，伦理个案审查保持独立；其非营利财政用于公共服务并遵守披露责任。
+    - lore_id: lore_045
+      summary: 法定执业登记、联合会专业认证和自愿会员身份相互独立，协理职业不产生警察、行政或应急指挥权。
+    - lore_id: lore_046
+      summary: 联合会对公共委托进行资格与授权核验、分类和转介或公开征集，不垄断服务市场，也不指挥独立事务所。
+    - lore_id: lore_047
+      summary: 临洲市协理实务研修中心是联合会直属公共运营设施，提供职业教学、综合实训和开放服务，并遵守训练安全与技术边界。
     member_information:
     - lore_id: lore_003
       summary: 联合会近年将能力评级争议和回写效应相关委托列为高增长案件类型，并正在调整培训内容。
@@ -116,6 +325,7 @@
   - 成员不能因为协理身份自动读取其他机构的私密数据。
   - 联合会可以反对粗暴标准化，但不能否定一切能力测评和专业认证。
   - 组织剧情应以跨机构责任、调解和实务冲突为主，而非隐藏世界真相。
+  - V2.4 制度规则 ASSOC-001 至 ASSOC-010 的正式条文见世界设定 10.1；本结构化记录提供其运行时组织与业务数据。
   tags:
   - 协理
   - 调解
@@ -132,7 +342,7 @@
     district: 槐庭区
     description: 位于临洲大学主校区内，实验室、访谈室、数据分析组和附属医疗合作空间分布在多个教学研究楼中。
   public_identity:
-    description: 研究个体偏置形成、能力训练、认知变化与回写效应的跨学科研究中心，承担教学、公共科普和行业合作项目。
+    description: 临洲大学是一所综合性研究型大学，覆盖行为与认知科学、医学与生命科学、工程与技术、信息科学、人文社会科学、法律与公共治理、艺术与传媒；行为与能力研究中心是依托校内多学科资源开展个体偏置形成、能力训练、认知变化与回写效应研究的校级跨学科研究中心，并承担教学、公共科普、专业训练支持和行业合作项目。
   public_reputation:
     description: 公众普遍认为该中心专业、谨慎但有些理想主义；部分人担心研究成果会被企业或学校拿去强化能力标签。
     keywords:
@@ -141,7 +351,7 @@
     - 回写研究
     - 研究伦理
   core_function:
-    description: 通过可验证研究解释偏置与回写效应，为教育、医疗、行业标准和公共政策提供证据基础。
+    description: 通过可验证研究解释偏置与回写效应，为教育、医疗、行业标准和公共政策提供证据基础，并提供技能训练研究和装备性能验证相关的专业支持。
   ideology:
     principles:
     - 能力现象应当被研究，而不是被神秘化。
@@ -161,17 +371,17 @@
     description: 建立一套能够区分自我认知、群体认知与环境因素影响的回写效应研究框架，并推动社会采用更谨慎的动态测评标准。
     visibility: internal
   internal_structure:
-    description: 研究中心由多学科团队组成，项目制明显，实验数据与临床合作数据按伦理等级隔离。
+    description: 研究中心由校内多学科团队协作组成，项目制明显；实验数据与临床合作数据按伦理等级和授权范围隔离。
     divisions:
     - id: division_004
       name: 偏置机制组
-      function: 研究能力规则形成、稳定和变化机制。
+      function: 研究偏置规则形成、稳定和变化机制，以及能力训练、行动控制和技术应用条件。
     - id: division_005
       name: 回写与社会认知组
       function: 研究群体期待、标签与长期社会环境对偏置的影响。
     - id: division_006
       name: 研究伦理与数据办公室
-      function: 负责受试者保护、数据权限、伦理审查和外部合作合规。
+      function: 负责受试者保护、研究伦理审查、数据用途与访问治理、外部合作审查及适用的申诉复核程序；不因此自动获得全部项目数据访问权。
   member_profile:
     typical_roles:
     - 教授
@@ -210,6 +420,12 @@
       summary: 回写效应已被学界视为值得持续研究的真实现象，但具体强度、条件和长期影响仍存在争议。
     - lore_id: lore_033
       summary: 回写效应的具体强度、条件和长期影响仍存在争议，相关研究仍在持续。
+    - lore_id: lore_034
+      summary: 临洲大学是一所综合性研究型大学，涵盖多学科教学与研究；行为与能力研究中心是依托校内资源运转的校级跨学科研究中心。
+    - lore_id: lore_035
+      summary: 中心通过常规与进阶技能研修开展能力训练、行动控制和应用条件研究；训练支持不替代个人实际学习，也不意味着可以任意改写偏置规则。
+    - lore_id: lore_036
+      summary: 中心与相关工程学科合作开展装备材料、结构、负荷、环境适配和安全验证；不同装备不被要求采用统一工作原理。
     member_information:
     - lore_id: lore_008
       summary: 中心内部普遍认为单次能力测评不足以预测个体长期变化，纵向数据比静态评级更重要。
@@ -416,7 +632,7 @@
     district: 新河区
     description: 总部与主要演播、经纪和内容运营团队位于新河区传媒产业带，另长期使用临洲多处演出场馆与商业空间。
   public_identity:
-    description: 经营艺人经纪、直播、广告、演出制作和内容平台业务的综合传媒公司，擅长将个人能力与公众形象结合进行内容运营。
+    description: 经营艺人经纪、影视与节目制作、直播与内容运营、广告与商业合作、大型演出、内容发行、公众关系、艺人支持及影像舞台技术的综合传媒公司。普通传媒经营是真实业务，不是其他组织的伪装。
   public_reputation:
     description: 年轻、会造话题、懂流量，也经常被批评过度包装艺人和制造标签；旗下艺人与制作人风格差异很大。
     keywords:
@@ -446,17 +662,32 @@
     description: 维持霓桥在年轻内容市场中的品牌优势，同时建立一套可持续的艺人形象管理机制，避免公众标签和回写效应反过来损害艺人、商业项目与公司声誉。
     visibility: internal
   internal_structure:
-    description: 公司由艺人经纪、内容制作和平台运营三条主要业务线组成，法务与艺人支持团队介入高风险项目。
+    description: 公开经营体系由八个正式部门组成，覆盖艺人经纪、制作、发行、商务、公众关系、技术档案、法务合规和复杂制作项目；各部门承担真实传媒业务。
     divisions:
     - id: division_010
       name: 艺人经纪部
       function: 负责艺人发展、合同、品牌合作和日常团队管理。
     - id: division_011
       name: 内容与舞台制作部
-      function: 负责直播、节目、演出和大型商业内容制作。
+      function: 负责影视、节目、直播、商业演出以及舞台与现场制作，并调度摄影和制作资源。
     - id: division_012
       name: 公众关系与艺人支持部
-      function: 处理舆情、公众标签风险、心理支持转介与危机沟通。
+      function: 处理公众关系、舆情应对、艺人权益支持、危机沟通、长期职业风险支持与合规专业支持转介。
+    - id: division_029
+      name: 平台与发行部
+      function: 负责内容发布、节目发行、传播渠道管理、内容平台运营、发行合作和传播数据分析；工作中发现传播线索不代表员工具有特殊行动身份。
+    - id: division_030
+      name: 商务合作部
+      function: 负责商业客户、广告和品牌合作、商业项目合同协调及外部商务资源管理；可承接合法特殊项目的公开商务流程，但客户不因此自动知道内部受限事项。
+    - id: division_031
+      name: 技术与档案部
+      function: 负责影像、音频与录制技术支持，原始制作素材和技术档案保管、设备管理、数字素材安全及授权范围内的技术分析；遵守数据保护和访问权限。
+    - id: division_032
+      name: 法务与合规部
+      function: 负责商业合同、知识产权、企业法律风险、业务合规、内部审查、特殊项目法律核查以及合规授权与监督；不隶属于特别制作室或任何内部行动体系。
+    - id: division_033
+      name: 特别制作室
+      function: 承担高难度制作、特殊场地拍摄、非常规技术制作、高风险制作项目协调、特殊现场技术支持及跨部门复杂制作任务，是具有真实业务职能的公开部门。
   member_profile:
     typical_roles:
     - 偶像
@@ -494,6 +725,8 @@
       summary: 霓桥经营艺人经纪、直播、广告和演出业务，旗下项目经常把能力表现作为舞台或内容特色。
     - lore_id: lore_019
       summary: 霓桥公开承认公众标签可能影响艺人长期状态，并设置艺人支持与危机沟通岗位。
+    - lore_id: lore_039
+      summary: 霓桥公开经营体系由八个承担真实传媒业务的部门组成，特别制作室负责复杂制作项目。
     member_information:
     - lore_id: lore_020
       summary: 公司内部把能力相关公众标签视为品牌资产和艺人风险的双重变量，重大项目会提前评估舆情反馈。
@@ -506,7 +739,25 @@
       - 相关艺人团队负责人
       - 公众关系与艺人支持部授权成员
       - 相关法务人员
-    secret_information: []
+    - lore_id: lore_043
+      summary: 幕间协作人员仅接触具体任务所必需的行动范围、联络和保密要求；外部合作人员必须获得明确的任务授权。
+      access_requirement:
+      - 幕间核心成员
+      - 获得授权的专业协作成员
+      - 持有对应显式授权的外部合作人员
+    secret_information:
+    - lore_id: lore_040
+      summary: 幕间是霓桥传媒内部受限特殊行动体系，采用行动统筹席与四个职能组；创始人、负责人、成员名册和成立缘由均未设定。
+      access_requirement:
+      - mujian_core_member
+    - lore_id: lore_041
+      summary: 幕间正式成员同时具有真实公开职业身份与独立行动身份；公开职位不自动决定行动权限。
+      access_requirement:
+      - mujian_core_member
+    - lore_id: lore_042
+      summary: 幕间任务受三级授权、临时编组、合法边界、专项资源管理、监督回避和四项内部原则约束。
+      access_requirement:
+      - mujian_core_member
   rumors:
   - id: rumor_005
     content: 有人说霓桥会故意制造负面舆论，让艺人的能力在公众压力下变得更强。
@@ -792,3 +1043,597 @@
   - 独立文化
   - 居民
   - 生活
+
+- id: faction_007
+  name: 城市协理事务所
+  short_name: 协理事务所
+  type: independent_associate_office
+  status: active
+  headquarters:
+    city: 临洲市
+    district: null
+    description: 只确认事务所在临洲正常运营；具体地址、房产归属和建筑位置尚未确定。
+  public_identity: 临洲的一家小型独立协理事务所，承接城市民事委托、能力相关纠纷与调查、跨机构现场协调、日常委托，以及必要的异偏事件调查与处置协助。
+  public_reputation: 具体公众声誉和知名度尚未设定。
+  core_function:
+    description: 在合法职业边界内处理日常委托、协调事实与相关机构，并协助处理必要的现场问题。
+  ideology:
+    principles:
+    - 依靠成员共同承担日常责任，维持独立协理服务。
+    - 工作责任与私人生活并存，成员保留各自意愿与生活边界。
+  stance_on_main_conflict:
+    summary: 对能力相关委托按具体事实处理；不预设成员对所有能力评级争议持统一立场。
+    supports: []
+    opposes: []
+  actual_goal:
+    description: 维持一家在临洲正常运营、能够处理民事及跨机构协理委托的小型独立事务所。
+    visibility: public
+  internal_structure:
+    description: 小型独立单位，无新增分部或层级；日常运转依靠成员分担事务。看起来可能随时因所长懒散而停摆，实际由众人共同维持。
+    divisions: []
+  member_profile:
+    typical_roles:
+    - 新任正式协理人
+    - 助理协理人
+    - 事务所所长
+    - 管家与日常管理
+    - 必要的安全防护
+    - 未成年长期生活成员（缇卡、真昼）
+    - 未成年暂住成员（伊玖）
+    recruitment:
+      description: 当前确认的成员记录见本条 roster；不由此推定其他未登记成员、正式社团职务或额外雇佣关系。
+    culture:
+      description: 日常有时混乱，成员相互依赖，也会争吵、竞争和意见不合。缇卡与真昼将事务所作为长期生活归属；伊玖因父母工作繁忙暂时住在事务所，并逐渐将其视为另一个家。三人的具体监护、住宿手续与责任安排均待定，不据此推定依法收养。
+    confirmed_members:
+    - entity_ref: player_defined_protagonist
+      character_id: null
+      role: 新任正式协理人；正式报到在《第零号出口》序章之后的后续任务中完成；阵营主要行动者，不是只接受所长指令的工具人；沿用玩家可选男女与既有定式偏置。
+      participation: 后续报到任务完成后成为正式协理人；《第零号出口》序章终点仅到达门前并由唐栖欢迎。
+      onboarding_timing: 正式报到属于后续任务；具体 Story ID 尚未登记，不得由 story_zero_exit_prologue_001 推断已报到。
+      rarity_note: 不把玩家主角纳入普通 A/S 卡池稀有度。
+    - entity_ref: character
+      character_id: char_launch_001
+      role: 助理协理人；与主角共同执行日常委托。
+      participation: 正式职业身份
+    - entity_ref: character
+      character_id: char_office_001
+      role: 所长
+      participation: 成年成员
+    - entity_ref: character
+      character_id: char_office_002
+      role: 管家，负责日常接待、后勤安排、事务所管理、生活照料与协调及必要的非战斗支援。
+      participation: 成年成员；不兼任专属护卫
+    - entity_ref: character
+      character_id: char_office_003
+      role: 女性护卫，承担必要的安全保障。
+      participation: 成年成员；与管家为不同角色
+    - entity_ref: character
+      character_id: char_office_004
+      role: 未成年长期生活成员；曾流浪后加入事务所，事务所是她第一次真正视为家的地方。
+      participation: 具有长期生活归属；可按具体委托风险、能力需求与合理安排参与行动，不自动拥有与成年协理人相同的职业资格或法定权限
+    - entity_ref: character
+      character_id: char_office_005
+      role: 未成年暂住成员
+      participation: 因父母工作繁忙暂住事务所；可按具体委托风险、能力需求与合理安排参与适合其能力和身份的行动，不自动拥有与成年协理人相同的职业资格或法定权限
+    - entity_ref: character
+      character_id: char_office_006
+      role: 未成年长期生活成员；因尚未确定的经历留在事务所并逐渐将其视为自己的家，同时仍在寻找亲人。
+      participation: 具有长期生活归属并仍在寻找亲人；可按具体委托风险、能力需求与合理安排参与行动，不自动拥有与成年协理人相同的职业资格或法定权限
+    relationships:
+    - members: [player_defined_protagonist, char_launch_001]
+      canon_status: confirmed
+      description: 主角正式报到后与唐栖成为日常委托的主要行动搭档，保持各自独立判断和实际工作关系；第零号出口序章结束时两人刚在事务所门口初次见面。
+    - members: [char_office_001, char_office_002]
+      canon_status: confirmed
+      description: 塞维琳与西洛彼此信任；西洛会指出塞维琳工作中的问题，不预设恋爱关系或终身效忠誓言。
+    - members: [char_office_002, char_office_003]
+      canon_status: confirmed
+      description: 西洛负责日常管理，伊斯卡负责必要安全防护；两人职责互补，共同历史尚未确定。
+    - members: [char_office_001, char_office_003]
+      canon_status: confirmed
+      description: 伊斯卡认真履行必要护卫职责，同时保有独立判断；双方过去经历未确定。
+    - members: [char_office_004, char_office_005, char_office_006]
+      canon_status: confirmed
+      description: 缇卡、伊玖、真昼同属主角阵营并彼此亲近；缇卡与真昼常拿伊玖开玩笑，关系建立在熟悉、信任和双向照顾上，不构成霸凌。三人的生活归属与居住状态按各自成员记录区分。
+    - members: [household_entity_office_001]
+      canon_status: confirmed
+      description: 小票是与事务所全体成员共同生活的非人家庭成员，不是任何一个人的专属宠物；成员尊重其意愿。
+    design_candidates:
+    - character_id: char_office_001
+      status: PROPOSED
+      bias_name: 留席
+      concept: 在已经存在且由她确认的现实条件下，为他人维持有限的可用位置或行动余地。
+      boundary: 具体战斗参数和完整机制尚未确定；不写入 character ability 规则。
+    - character_id: char_office_003
+      status: PROPOSED
+      bias_name: 折返
+      concept: 当她准确理解一次碰撞的真实受力方向，并通过自己的身体或武器实际介入时，可以使碰撞的后续方向发生有限偏移。
+      boundary: 不能凭空消除动能，也不能无条件抵挡任意规模的攻击；完整机制与具体战斗实现尚未确定。
+    - character_id: char_office_004
+      status: PROPOSED
+      bias_name: 复视
+      concept: 围绕自身实际观察过的不同视角辨认异常差异。
+      boundary: 不具备全知、透视或无条件预知能力；具体技能尚待设计。
+    - character_id: char_office_005
+      status: PROPOSED
+      bias_name: 回弹
+      concept: 与其亲自理解和校准过的物件反弹规律有关。
+      boundary: 不赋予无限动能或无条件改变物理性质的能力；完整规则尚待设计。
+    - character_id: char_office_006
+      status: PROPOSED
+      bias_name: 迟响
+      concept: 使符合条件的已听见声响产生有限的异常延迟回响。
+      boundary: 不等于无限保存声音、远程窃听或凭空重现未知信息；具体机制尚待设计。
+    household_members:
+    - entity_id: household_entity_office_001
+      name: 小票
+      status: confirmed
+      entity_type: 非人家庭成员；物种及来源 UNKNOWN
+      role: 事务所共同生活的家庭成员、常驻吉祥物；不进入卡池，不是普通战斗单位。
+      species_boundary: 不是普通猫或狗；不得登记为怪物物种、异偏体、远古种族、神明化身或实验产物。
+      personality: [喜欢熟悉的人, 有自己的偏好, 偶尔黏人, 容易生气, 好奇但胆子不大, 会拒绝他人的要求, 喜欢收集某些小物件]
+      autonomy: 成员可以照顾与陪伴它，但尊重它选择与谁相处及拒绝要求的自由；不使用人类语言。
+      daily_relation: 小票会逐渐记住事务所成员的离开与归来，并以自己的方式迎接他们；塞维琳喜欢抱它休息，但须尊重它的意愿。
+      phenomenon_candidate:
+        status: PROPOSED
+        name: 归票
+        concept: 熟悉的人在小票面前告别离开时，它腹部偶尔出现微光票片；那个人真正回来并再次被它辨认时，票片发出清脆声响后消散。
+        boundaries: [不能远程追踪人物, 不能预测人物归来的时间, 不能保证人物安全, 不能读取或储存对方的全部经历, 不成为万能寻人或侦查工具]
+      visual_design_candidate:
+        status: PROPOSED
+        description: [小型柔软圆润的身体, 奶油白主体色, 上窄下宽的轮廓, 两片可折叠的半透明附肢, 琥珀色腹部窗口, 局部票齿状缺口, 通过身体折叠表达情绪]
+        boundary: 仅为文字视觉概念，不是完成的立绘规格；不采用现实猫狗外形。
+  relationship:
+    faction_001:
+      status: cooperative
+      description: 事务所独立经营；联合会负责行业规范、培训及部分委托转介，不构成上下级行政管理。事务所没有超越法律的特殊调查权。
+  knowledge_boundary:
+    rules_source: data/knowledge/knowledge_rules.yaml
+    public_information:
+    - lore_id: lore_052
+      summary: 城市协理事务所是临洲的小型独立协理服务单位，与协理人联合会分属不同实体；联合会提供规范、培训和部分委托转介，不对事务所构成行政隶属。
+    member_information: []
+    restricted_information: []
+    secret_information: []
+  rumors: []
+  story_functions:
+  - 为主角提供日常委托、跨机构协作和成员互动的正式阵营据点
+  - 承载工作责任、私人生活和成员共同维持日常的关系张力
+  - 支持临洲范围内的民事、能力纠纷和必要异偏事件协助
+  character_archetypes: []
+  canon_constraints:
+  - 城市协理事务所是小型独立职业单位，与临洲市协理人联合会是不同实体；后者不直接行政指挥该事务所。
+  - 事务所不拥有超越法律的特殊调查权，不是秘密军事、情报或怪物管理机构，也不统辖其他事务所。
+  - 不新增事务所品牌名、具体地址、房产归属、成立年份、分部或未经确认的成员。
+  - 主角沿用玩家可选男女与既有定式设定，不创建重复角色记录；唐栖沿用 char_launch_001 的既有角色核心。
+  - 塞维琳、西洛、伊斯卡的既定职责彼此区分；西洛不兼任专属护卫，伊斯卡不被写成无判断力的工具人。
+  - 缇卡与真昼是具有长期生活归属的未成年成员；伊玖因父母工作繁忙暂住事务所，三人可按具体委托风险、能力需求与合理安排参与适合其身份的行动。
+  - 三人不自动拥有与成年协理人相同的职业资格或法定权限；不得一概禁止未成年成员参与委托，也不得赋予无限制高风险执业资格。
+  - 三人的具体监护、住宿手续与责任安排保持待定，不据此推定依法收养或其他法律关系。
+  - 游戏 A/S 稀有度不代表世界内地位、权限、职业资格或能力强度。
+  - 角色偏置名称及小票现象仅按 design_candidates 标记为 PROPOSED；不等同于已确认的 ability 规则或完整技能。
+  - 小票是具有自主意愿的非人家庭成员，不是宠物财产、卡池角色、普通战斗单位或已分类异常物种。
+  - 不预设成员的精确年龄、完整身世、私人秘密、恋爱关系、完整剧情结局或具体战斗履历。
+  tags: [city_linzhou, independent_office, city_associate, protagonist_faction, daily_life]
+
+- id: faction_008
+  name: 临洲市应急管理局
+  short_name: 市应急局
+  aliases:
+  - Linzhou Municipal Emergency Management Bureau
+  type: government_agency
+  status: active
+  headquarters:
+    city: 临洲市
+    district: 中央湾
+    description: 市局办公地点位于中央湾；特殊风险应急处置支队驻地和异象安全中心的具体地址未设定。
+  public_identity:
+    description: 临洲市公开的市级政府部门，负责重大公共安全风险监测预警、异象应急管理与重大异象事件协调处置，并依法组织专业力量开展高风险活动性异象实体处置、危险异象封控与收容监管、重大异象调查与技术评估、跨区域协作、公众保护和灾后恢复。
+  public_reputation:
+    description: 机构整体社会声誉尚未设定；本条仅确认其公开的市级政府身份与职责。
+  core_function:
+    description: 在本市法定职责范围内监测和提示重大公共安全风险，协调重大异象事件应急响应及专业力量，监管危险异象封控和长期收容设施，并组织公众防护、跨区域协作与灾后恢复；各参与机关继续履行各自法定职责。
+  ideology:
+    principles:
+    - 应急处置应以具体风险、现场事实和适用程序为依据。
+    - 跨部门协调不能替代参与单位各自的法定职责和指挥体系。
+    - 偏置本身不等同于危险，不得以能力标签替代证据、程序或申诉权。
+  stance_on_main_conflict:
+    summary: 面对重大异常风险时重视及时预警、专业处置、程序复核和公众保护；不把持有偏置本身当作危险或收容理由。
+    supports:
+    - 依据现场证据开展分级风险评估、预警和应急响应
+    - 由具备相应能力和职责的单位开展专业协同处置
+    - 对依法需要控制的危险异常落实可复核的封控、收容和恢复安排
+    opposes:
+    - 仅凭个人持有偏置推定其具有危险性
+    - 以市应急局职能取代警察、消防、急救或司法机关的法定职责
+    - 无具体依据、无适用程序或无期限边界的限制与收容
+  actual_goal:
+    description: 提升临洲重大公共安全风险预警、重大异象应急协调、危险异象封控与收容监管、跨区域协作以及公众保护和灾后恢复能力，同时维持依法分工和可复核程序。
+    visibility: public
+  internal_structure:
+    description: 市局本部采用“一办八处”结构；临洲市特殊风险应急处置支队与临洲市异象安全中心是两个同级直属单位。支队下设八支机动队和三个支援部门；安全中心负责长期收容设施运行。
+    divisions:
+    - id: division_019
+      name: 综合办公室
+      function: 负责人事组织、财务采购、行政协调、档案和日常事务；不承担异象现场技术处置。
+    - id: division_020
+      name: 监测预警处
+      function: 监测重大风险、接收报告、开展初步风险筛查、发布预警和响应建议并跟踪变化；不担任一线战斗指挥单位。
+    - id: division_021
+      name: 应急指挥处
+      function: 组织应急响应、调配专业力量、协调现场方案、联合行动和通信接口；不替代参与单位的法定职责。
+    - id: division_022
+      name: 异象调查与鉴识处
+      function: 开展现场勘查、异象实体识别、痕迹与证据整理、过程重建和来源调查；不代行警察的刑事侦查职能。
+    - id: division_023
+      name: 风险评估与技术处
+      function: 评估危害与风险、分析回写反馈、制定技术处置和稳定性标准并评估装备；不独自取得行政限制权限。
+    - id: division_024
+      name: 封控与收容监管处
+      function: 负责危险异象区域封控、收容方案审查、设施监督、风险复核和标准管理；承担行政监管，不运营长期收容设施。
+    - id: division_025
+      name: 公众防护与恢复处
+      function: 负责公众风险提示、疏散指引、受影响居民安置协调、社区恢复和后续支持；不替代医疗及其他主管机关。
+    - id: division_026
+      name: 跨区域协作处
+      function: 协调重大跨区域响应、核验外部记录、开展获授权的数据交换并联络外地专家；不自动取得外部机构记录的访问权或临洲以外的管辖权。
+    - id: division_027
+      name: 政策法规与监察处
+      function: 负责法律审查、程序监督、内部检查、合规监察、投诉和违纪调查；不代行司法裁判。
+    direct_units:
+    - id: faction_008_unit_001
+      name: 临洲市特殊风险应急处置支队
+      short_name: 特应队
+      unit_type: specialist_action_unit
+      relation: 市应急局直属单位；与临洲市异象安全中心同级。
+      core_function: 负责高风险异象现场、活动性异象实体压制、异象环境行动和救援协同，具备专业战斗与现场处置能力。
+      authority_boundary: 可在法定任务范围内使用偏置、装备和战术开展专业行动；不是警察机关，不因此取得无限制执法权。
+      mobile_teams:
+      - id: faction_008_unit_001_team_001
+        name: 强袭处置队
+        function: 对大型活动性异象体实施正面压制和高强度战斗，突破并控制高风险活动目标。
+      - id: faction_008_unit_001_team_002
+        name: 特殊侦察队
+        function: 探查未知异象与复杂地形、采集现场信息、搜寻失联区域并支援异象调查。
+      - id: faction_008_unit_001_team_003
+        name: 稳定干预队
+        function: 开展回写干预和现实锚点响应，稳定危险结构、控制现场环境并协助切断异常维持条件；不得任意改写现实。
+      - id: faction_008_unit_001_team_004
+        name: 特殊收容队
+        function: 捕获活动性异象实体、限制危险异象、部署现场设备并转运实体，与异象安全中心协同。
+      - id: faction_008_unit_001_team_005
+        name: 应急救援队
+        function: 在高风险区域实施救援、疏散路线保障和复杂环境搜寻，并与消防及医疗力量协作。
+      - id: faction_008_unit_001_team_006
+        name: 快速反应队
+        function: 快速抵达事件现场开展早期风险控制和联合应对，为后续力量建立行动条件，并支援多点紧急任务。
+      - id: faction_008_unit_001_team_007
+        name: 区域防卫队
+        function: 阻止异象扩散、保护关键基础设施、协助危险区域封控并承担较长时间警戒；不承担日常治安巡逻。
+      - id: faction_008_unit_001_team_008
+        name: 收容应急队
+        function: 应对收容设施失效、实体逸出和收容事故，协助恢复控制并为异象安全中心提供应急支援。
+      support_departments:
+      - id: faction_008_unit_001_support_001
+        name: 行动情报与通讯部
+        function: 负责行动情报整理、任务信息更新、现场通信和跨队通信协同。
+      - id: faction_008_unit_001_support_002
+        name: 装备工程部
+        function: 负责行动装备测试、维护、改良和工程技术支援。
+      - id: faction_008_unit_001_support_003
+        name: 战勤保障部
+        function: 负责行动人员、交通运输、物资补给、轮换和后勤保障。
+      shared_rules:
+      - 八支机动队的编号仅用于区分队伍，不代表战斗力排名。
+      - 每支机动队均具备足够的独立战斗与自卫能力，可按任务组合行动，也可依法承担其他现场任务。
+      - 队伍不按 S/A 稀有度配额设置；具体负责人、成员、人数、驻地和成立时间均未设定。
+    - id: faction_008_unit_002
+      name: 临洲市异象安全中心
+      short_name: 异象安全中心
+      unit_type: containment_and_monitoring_agency
+      relation: 市应急局直属单位；与临洲市特殊风险应急处置支队同级。
+      core_function: 负责危险异象实体、异常物及活动性异常结构的长期收容设施运行、监测维护、设备管理和失效应急准备。
+      departments:
+      - id: faction_008_unit_002_department_001
+        name: 收容运行部
+        function: 负责长期收容设施日常运行、流程执行、设备巡检和运行记录。
+      - id: faction_008_unit_002_department_002
+        name: 异常实体管理部
+        function: 负责已收容异象实体的识别、状态记录、日常监测和收容条件落实。
+      - id: faction_008_unit_002_department_003
+        name: 异常物管理部
+        function: 负责危险异象物品的登记、隔离、存取、监测和安全转运。
+      - id: faction_008_unit_002_department_004
+        name: 监测与稳定技术部
+        function: 负责收容环境监测、稳定设备维护、异常状态分析和技术运行支持。
+      - id: faction_008_unit_002_department_005
+        name: 安全与应急部
+        function: 负责中心安全、应急预案、设施故障演练、人员防护和事故处置准备。
+      containment_policy:
+      - 收容范围主要限于具有现实危险性的异象现象、异象物和活动性异象结构。
+      - 仅仅拥有偏置不构成收容理由。
+      - 收容中心不是普通能力者的监狱。
+      - 每项收容必须有具体控制条件、责任记录和复核安排。
+      - 并非所有异象体都能被安全捕获或长期收容。
+      - 对持续造成严重危害且无法控制的异常，可在合法处置框架内实施无害化处理。
+      - 有明确意识、能够沟通或受法律保护的生命体，不得仅因异象分类被推定为无主危险物。
+      - 现场临时封控不等于永久收容。
+      - 收容状态不等于危险等级。
+      - 市应急局封控与收容监管处负责行政监督，异象安全中心负责设施运营；两者职责不得混同。
+  member_profile:
+    typical_roles:
+    - 应急管理行政人员
+    - 监测预警与风险评估人员
+    - 应急指挥与现场协调人员
+    - 异象调查与技术鉴识人员
+    - 封控和收容监管人员
+    - 特应队行动人员
+    - 异象安全中心运行与技术人员
+    - 法规监察与公众恢复人员
+    recruitment:
+      description: 具体岗位配置、人员编制、录用安排和职级均未设定；不据此创建具体人员或领导职务。
+    culture:
+      description: 工作要求重视程序、证据、专业分工、公众保护和可复核性；更细致的内部文化尚未设定。
+  relationship:
+    faction_001:
+      status: cooperative
+      description: 经授权且具备相应资格的协理组织可参与专业协作、复杂事项转介和事后协调；协理联合会与协理人不因此获得政府强制权。
+    faction_002:
+      status: cooperative
+      description: 可就异象机制、现场调查和安全评估开展经授权且符合研究伦理的咨询与研究协作；不得据此推定研究中心可接触全部现场或收容资料。
+    faction_003:
+      status: cooperative
+      description: 可在合法授权范围内协作事故风险统计、损害和责任评估；衡信保险不因此获得受限收容信息的直接访问权。
+    faction_004:
+      status: cooperative
+      description: 可围绕大型活动安全、公众信息和应急通信开展协作；霓桥传媒不因此获得未公开政府限制数据的无限访问权。
+    faction_005:
+      status: cooperative
+      description: 市应急局是临洲市公共安全联席体系的参与部门之一；联席体系仍是跨部门协调机制，不是市应急局的下属单位，警务、消防和急救保留各自法定职责。
+    faction_006:
+      status: cooperative
+      description: 可与南栈生活合作社开展社区风险提醒、安全宣传、疏散协助和灾后恢复；合作社不因此成为市应急局下属组织。
+    faction_007:
+      status: cooperative
+      description: 城市协理事务所可在授权和具体委托范围内开展常规专业协作；合作不授予其超越法律的调查权或政府权限。
+  knowledge_boundary:
+    rules_source: data/knowledge/knowledge_rules.yaml
+    public_information:
+    - lore_id: lore_053
+      summary: 临洲市应急管理局是公开的市级政府部门，负责重大公共安全风险预警、异象应急协调、危险异象监管、公众保护和灾后恢复；其参与公共安全联席协调但不取代其他机关法定职责。
+    member_information: []
+    restricted_information: []
+    secret_information: []
+  rumors: []
+  story_functions: []
+  character_archetypes: []
+  canon_constraints:
+  - 本机构是公开的临洲市级政府部门，不是秘密异能管理局、无限权限的城市统治机关或全球机构。
+  - 市应急局依法协调重大异象风险与专业力量，不取代警察、消防、急救、医疗或司法机关的法定职责和指挥体系。
+  - 偏置本身不构成危险或收容依据；限制、封控和收容须有具体风险事实、适用权限及程序。
+  - 市应急局、公共安全联席体系和下属专业单位是不同组织关系；联席体系是参与机构共同使用的协作机制，不是市应急局下属单位。
+  - 处室为一办八处；两家直属单位同级。特应队的八队编号不代表战力，队伍可依法协同且不设稀有度配额。
+  - 异象安全中心运营长期收容设施；封控与收容监管处承担行政监管，不代替设施运营。
+  - 收容不得默认适用于普通能力者；活动性异象体并非都可安全捕获。有意识、可沟通或受法律保护的生命体不得被当然视为无主危险物。
+  - 跨区域协作不扩张临洲市的行政管辖，也不构成自动访问外部或受限记录的权限。
+  - 不新增具体领导人、成员、人员数量、驻地、收容设施地址、成立时间、具体争议案件或未确认的内部秘密。
+  - 异偏相关故事不得据此改写既有历史事件；本机构不自动掌握全部异偏底层机制。
+  tags:
+  - 市级政府机构
+  - 应急管理
+  - 异象处置
+  - 公共安全
+  - 收容监管
+
+- id: faction_009
+  name: 衡信控股集团
+  short_name: 衡信集团
+  type: corporation
+  status: active
+  headquarters:
+    city: 临洲市
+    district: 中央湾
+    description: 总部位于临洲市中央湾金融商务区，具备跨城市经营布局；其他城市名称、网点地址和经营历史未设定。
+  public_identity:
+    description: 临洲最大的综合保险与风险管理企业之一，跨城市经营的大型保险与风险金融集团，以保险、风险管理咨询、数据科技、资产管理及特殊风险事务构成业务体系；衡信保险是集团核心保险业务品牌。
+  public_reputation:
+    description: 市民常以“贵，但是靠谱”评价衡信。社会认可其资金实力、数据分析、风险评估、严谨理赔和商业运作能力，也认为其流程与成本要求严格、有时缺少人情味；能力风险评级、隐私保护和商业公平持续受到讨论。
+    keywords:
+    - 保险
+    - 风险金融
+    - 风险管理
+    - 数据科技
+    - 资产管理
+  core_function:
+    description: 将不可预测的风险转化为可以计算、交易和承担的风险，通过保险、合同、资金、模型与商业合作网络支持风险分担和经营决策。
+  ideology:
+    principles:
+    - 保险使社会能够共同分担不确定风险。
+    - 风险判断应基于具体场景、训练状况、环境、实际行为和事故记录，个人偏置本身不等于危险。
+    - 风险模型可辅助决策，但必须保留证据审查、适用边界、客户申诉与纠错空间。
+    - 风险既可能形成成本，也可能带来值得评估的商业机会。
+  stance_on_main_conflict:
+    summary: 衡信在用量化模型预测风险时，持续面对预测及其社会应用是否可能反过来影响被预测者行为的开放问题。回写效应的具体条件、强度和因果关系仍有争议；模型有效性与适用边界需要分别判断。
+    supports:
+    - 基于具体情境和证据的风险评估
+    - 明确数据授权、客户申诉和模型复核
+    - 对风险模型持续校准并区分有效范围
+    - 在法律和商业约束下参与风险保障与恢复投资
+    opposes:
+    - 仅凭偏置种类推断人格或犯罪风险
+    - 将模型预测说成对个人未来命运的确定判断
+    - 把回写效应归因于衡信制造或控制他人偏置
+    - 将商业风险咨询等同于政府审批或行政监管
+  actual_goal:
+    description: 通过保险、风险服务、数据技术、资金配置与商业合作提升风险保障能力并维持跨城市经营；集团决策受法律、合同和企业治理约束。
+    visibility: internal
+  internal_structure:
+    description: 集团由董事会统筹长期战略与重大商业决策，风险委员会参与重大风险治理；保险、咨询、数据科技、资产管理和特殊风险事务分工协作。
+    governance:
+      board:
+        name: 董事会
+        authority: 集团最高战略决策层
+        responsibilities:
+        - 长期发展战略
+        - 重大投资方向
+        - 重大商业决策
+        - 集团风险政策与高层治理
+        member_details: 未设定具体成员、董事长或个人职责。
+      risk_committee:
+        name: 风险委员会
+        responsibilities:
+        - 重大承保风险决策
+        - 高风险投资审查
+        - 集团风险政策讨论
+        - 重大项目风险评估
+        - 风险集中度与异常事件损失问题
+        authority_boundary: 企业内部风险治理机构，不具有政府行政监管权。
+    business_units:
+    - id: faction_003
+      name: 衡信保险
+      unit_type: subsidiary
+      faction_id: faction_003
+      responsibilities:
+      - 个人、企业、能力责任、异偏事故和商业活动保险
+      - 理赔、损失评估与风险定价
+    - id: business_unit_001
+      name: 衡信风险管理咨询
+      unit_type: group_business_unit
+      responsibilities:
+      - 为大型企业、商业地产、研究机构、娱乐传媒公司和商业活动主办方提供风险服务
+      - 企业项目风险评估、安全方案设计与异常事故预案
+      - 重大商业项目及能力相关职业风险咨询
+      authority_boundary: 不替代政府行政审批或公共安全管理职责。
+    - id: business_unit_002
+      name: 衡信数据科技
+      unit_type: group_business_unit
+      responsibilities:
+      - 风险数据分析与风险模型建设
+      - AI辅助预测系统和动态风险评估
+      - 数据处理技术及风险模型维护优化
+      canon_boundary: 模型不被设定为万能人格、犯罪或命运预测工具；集团不因此掌握控制他人偏置的技术。
+    - id: business_unit_003
+      name: 衡信资产管理
+      unit_type: group_business_unit
+      responsibilities:
+      - 企业、重大风险项目和新兴技术投资
+      - 灾害恢复相关投资与产业项目资金配置
+      - 企业资产管理
+      divisions:
+      - id: division_028
+        name: 战略投资部
+        function: 负责战略投资规划、新兴产业和高潜力技术项目评估、重大商业合作投资及长期产业布局；风险不是只有成本，也可能是机会。
+    - id: business_unit_004
+      name: 衡信特殊风险事务部
+      unit_type: group_business_unit
+      responsibilities:
+      - 复杂、高风险和非常规保险相关事务
+      - 高额异常事故调查、特殊客户保护与复杂责任认定
+      - 高危险区域风险评估及重大异常事故专业调查协作
+      resources: 集团资金支持、专业调查人员、风险数据资源、商业客户网络、专业设备及必要的合法外部协作渠道。
+      authority_boundary:
+      - 不具备政府行政权力、任意逮捕权或任意封锁公共区域的权力。
+      - 不得未经授权获取政府限制级资料。
+      - 危险现场行动须遵守适用资格和法律要求；不默认拥有私人军队或无限武装资源。
+    internal_business_positions:
+      status: 持续存在的业务理念，不是秘密组织、正式政治派系或善恶阵营。
+      positions:
+      - name: 风险控制立场
+        principle: 风险必须被测量、管理和控制。
+        emphasis: [标准化, 可预测性, 资金安全, 稳健经营, 成本控制]
+        belief: 个人情感不应随意凌驾于整体风险之上。
+      - name: 战略投资立场
+        principle: 不确定性可能包含商业机会。
+        emphasis: [投资增长, 市场机遇, 新兴产业, 技术发展, 风险收益平衡]
+      - name: 合规改革立场
+        principle: 风险模型应具备可纠错性与公平性。
+        emphasis: [数据授权, 模型偏差, 回写效应, 客户申诉, 商业责任]
+    division_relationships:
+      division_007: 能力风险精算部留在衡信保险，负责能力责任、职业和活动风险模型、风险定价及统计评估。
+      division_008: 特殊理赔调查部留在衡信保险，负责保险理赔案件事实调查、事故责任和赔付依据核实。
+      division_009: 模型治理与合规部留在衡信保险，负责模型使用、偏差、数据授权、合规、申诉与复核机制。
+      distinction: 集团特殊风险事务部的职责更广，包含高危险环境评估、特殊客户保护和跨业务协作；可与特殊理赔调查部联动，但两者不合并。
+  member_profile:
+    typical_roles:
+    - 保险与理赔人员
+    - 风险管理顾问
+    - 数据分析与模型人员
+    - 投资人员
+    - 特殊风险调查人员
+    - 法务与合规人员
+    recruitment:
+      description: 具体人员、职级和任职名单未设定；涉及专业工作时遵守相应资格与法律要求。
+    culture:
+      description: 以证据、流程、成本、风险承担和商业可持续性为重要考量，内部存在真实但不被简化为善恶对立的业务分歧。
+  relationship:
+    faction_001:
+      status: tense
+      description: 双方可在复杂现场调查、第三方事实协调、理赔争议和特殊客户委托中合作；衡信重视整体统计模型，协理人更重视具体事件与当事人情况。
+    faction_002:
+      status: cooperative
+      description: 可围绕偏置机制、风险模型及回写效应开展符合授权与研究伦理的数据合作；研究中心重在解释现象，衡信重在评估模型能否用于风险决策。
+    faction_003:
+      status: parent_of
+      description: 衡信保险是集团核心保险业务子公司与品牌，保留原有组织身份、部门和有效引用。
+    faction_004:
+      status: cooperative
+      description: 可开展商业演出、艺人责任和大型活动承保及风险管理合作；霓桥重视作品、人设与公众传播，衡信重视风险量化、合同责任和商业保障。
+    faction_005:
+      status: cooperative
+      description: 可就公共安全事故信息、行业安全规范、事故统计和风险保障开展依法协作；联席体系保持独立，不是集团或保险公司的下属部门。
+    faction_006:
+      status: tense
+      description: 南栈商户可能认为能力风险评级增加经营成本；衡信认为有证据的差异化定价有助于公平分担风险，双方立场均保留合理性。
+    faction_007:
+      status: cooperative
+      description: 可就复杂现场调查、第三方事实协调、理赔争议及特殊客户委托开展合法商业协作；事务所不因此取得超越法律的权限。
+    faction_008:
+      status: cooperative
+      description: 可依法合作开展灾害风险管理、异象事故损失评估、公共安全风险信息协作和灾后恢复；应急管理局保留法定公共安全职责，衡信不取得其指挥权。
+  knowledge_boundary:
+    rules_source: data/knowledge/knowledge_rules.yaml
+    public_information:
+    - lore_id: lore_054
+      summary: 衡信控股集团的总部、跨城市经营定位及“贵，但是靠谱”的公众评价。
+    - lore_id: lore_055
+      summary: 集团公开业务范围与衡信保险核心品牌、风险咨询、数据科技、资产管理和特殊风险事务业务结构。
+    - lore_id: lore_056
+      summary: 集团董事会和风险委员会承担企业内部战略与风险治理职责，不具有政府行政权力。
+    member_information: []
+    restricted_information: []
+    secret_information: []
+  rumors: []
+  narrative_positioning: 临洲没有任何重大事件，能完全绕开衡信保险。
+  story_functions:
+  - 在大型异偏灾害中承担风险评估及保险责任。
+  - 在演出活动中提供商业承保及风险管理服务。
+  - 在校园与研究项目中参与相关保险和风险保障业务。
+  - 在城市建设项目中参与承保、金融投资与风险管理。
+  - 在跨城市事件中通过外地业务布局参与商业事务。
+  - 在灾害恢复中通过理赔和投资影响城市恢复过程。
+  - 在能力风险模型争议中呈现社会标准化与个人自由的冲突。
+  - 在不同业务部门之间呈现商业效率、风险承担与公平性的不同立场。
+  character_archetypes:
+  - 年轻精算师：相信数据，可能在发现模型错误后重新思考职业信念。
+  - 特殊理赔调查员：擅长现场调查，关注赔偿背后具体人物的生活。
+  - 战略投资负责人：商业能力出众，相信社会发展需要有人承担风险。
+  - 合规负责人：坚持规则和程序，可能与业务部门或董事会产生分歧。
+  - 风险模型负责人：相信理性和计算可以帮助人类降低未知风险。
+  canon_constraints:
+  - 衡信控股集团不是邪恶资本组织、政府机构或以控制能力者为目的的组织；影响力来自保险、资金、合同、风险模型和商业合作网络。
+  - 衡信不是回写效应的创造者，不能任意塑造他人偏置；模型不能准确预测人格、犯罪或未来命运，也不能仅凭偏置种类推断人格或犯罪风险。
+  - 风险判断须考虑具体场景、训练状况、环境、实际行为和事故记录；模型预测有效性与适用边界须分别判断。
+  - 衡信特殊风险事务部没有政府行政权力、任意逮捕或封锁权、未经授权获取政府限制级资料的权限；不默认拥有私人军队或无限武装资源。
+  - 集团与组织的合作不赋予政府指挥权、公共安全行政审批权或不受限制的数据访问权。
+  - 董事会和风险委员会不添加未确认的人物名单或受限职责；已有受限与秘密 Lore 的访问权限继续由原 Knowledge 规则决定。
+  - “临洲没有任何重大事件，能完全绕开衡信保险”强调集团的广泛叙事影响力，不要求未来每个事件都出现衡信人员。
+  - 故事功能与角色原型仅描述未来创作方向，不表示具体剧情已经发生或角色已经存在；本次不创建具体项目、事件、人物或经营历史。
+  tags:
+  - 衡信控股集团
+  - 衡信保险
+  - 风险金融
+  - 风险模型
+  - 回写效应
+  - 资产管理
+  - 商业合作

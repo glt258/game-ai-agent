@@ -2,65 +2,121 @@ version: "0.1"
 
 story_definitions:
   - story_id: story_after_the_show_001
-    initial_node_id: node_pre_close
+    initial_node_id: node_commission
     nodes:
-      - id: node_pre_close
-        summary: 演出进行并进入散场前准备。
-      - id: node_route_conflict
-        summary: 观众离场与撤场动线冲突，具体 Incident 发生。
-      - id: node_incident_handling
-        summary: 公共安全完成正式记录、轻伤现场处置与交接。
-      - id: node_case_opened
-        summary: 后续协调 Case 经协理体系登记转介并建立。
-      - id: node_joint_fact_check
-        summary: 多方核对时间线、现场安排、费用与整改事项。
-      - id: node_slice_complete
-        summary: 形成共同事实清单和后续议程，Vertical Slice 结束。
+      - id: node_commission
+        summary: 玩家收到并阅读小剧场委托，与唐栖简短讨论后前往南栈；抵达、认识余弦与 Milo，并首次遇见异常舞台。
+      - id: node_anomaly_investigation
+        summary: 玩家深入调查不同年代的演出片段、真实布景移动与空间感知错位，逐步分辨异常规律。
+      - id: node_stage_dispute
+        summary: 旧舞台片段的意义与现实设备安全发生冲突；玩家参与判断并形成未完全证实的调查结论。
+      - id: node_last_changeover
+        summary: 玩家面对本故事局部异常体“换景客”，以战斗、场景互动或队友配合处理最后一次换景。
+      - id: node_theater_reopens
+        summary: 舞台异常停止，剧场恢复运作，余弦与 Milo 对旧布景和后续排练形成有限共识。
         terminal: true
     transitions:
-      - id: transition_start_route_conflict
-        from_node_id: node_pre_close
-        to_node_id: node_route_conflict
-        effects:
-          - type: activate_incident
-            incident_id: incident_nanzhan_postshow_route_conflict_001
-          - type: assign_character_to_incident
-            character_id: char_launch_007
-            incident_id: incident_nanzhan_postshow_route_conflict_001
-          - type: complete_node
-            node_id: node_pre_close
-      - id: transition_record_incident
-        from_node_id: node_route_conflict
-        to_node_id: node_incident_handling
-        effects:
-          - type: complete_node
-            node_id: node_route_conflict
-      - id: transition_open_case
-        from_node_id: node_incident_handling
-        to_node_id: node_case_opened
+      - id: transition_accept_commission
+        from_node_id: node_commission
+        to_node_id: node_anomaly_investigation
         effects:
           - type: activate_case
-            case_id: case_nanzhan_postshow_coordination_001
+            case_id: case_nanzhan_theater_anomaly_investigation_001
           - type: assign_character_to_case
             character_id: char_launch_001
-            case_id: case_nanzhan_postshow_coordination_001
+            case_id: case_nanzhan_theater_anomaly_investigation_001
+          - type: activate_incident
+            incident_id: incident_nanzhan_theater_reenactment_001
           - type: complete_node
-            node_id: node_incident_handling
-      - id: transition_begin_joint_fact_check
-        from_node_id: node_case_opened
-        to_node_id: node_joint_fact_check
+            node_id: node_commission
+      - id: transition_form_working_hypothesis
+        from_node_id: node_anomaly_investigation
+        to_node_id: node_stage_dispute
         effects:
           - type: complete_node
-            node_id: node_case_opened
-      - id: transition_complete_vertical_slice
-        from_node_id: node_joint_fact_check
-        to_node_id: node_slice_complete
+            node_id: node_anomaly_investigation
+      - id: transition_enter_last_changeover
+        from_node_id: node_stage_dispute
+        to_node_id: node_last_changeover
+        effects:
+          - type: complete_node
+            node_id: node_stage_dispute
+      - id: transition_reopen_theater
+        from_node_id: node_last_changeover
+        to_node_id: node_theater_reopens
         effects:
           - type: set_story_flag
-            flag: joint_facts_confirmed
+            flag: anomaly_resolved
+            value: true
+          - type: set_story_flag
+            flag: theater_reopened
             value: true
           - type: set_story_flag
             flag: vertical_slice_complete
             value: true
           - type: complete_node
-            node_id: node_joint_fact_check
+            node_id: node_last_changeover
+
+  - story_id: story_zero_exit_prologue_001
+    initial_node_id: node_zero_exit
+    nodes:
+      - id: node_zero_exit
+        summary: 从灾难正在发生的现场直接开场，按时间顺序呈现主角参与协作的行动；具体灾难地点、机制、伤亡与原因仍未知。
+      - id: node_linzhou_clue
+        summary: 主角因临洲近期疑似关联线索主动前往临洲；线索的具体媒介、来源与内容仍未确定。
+      - id: node_official_review
+        summary: 应急管理局依法受理并核验材料，但初步结果无法确认两地事件存在关联；不授予主角额外权限。
+      - id: node_association_referral
+        summary: 主角通过协理人联合会的合法职业推荐渠道联系事务所，并在推荐介绍函的本人签名环节输入姓名；不在本节点完成正式报到。
+      - id: node_office_onboarding
+        summary: 主角到达 faction_007 门前，唐栖开门欢迎；此为本 Story 终点，主角不跨入事务所、不办理报到或开始委托。
+        terminal: true
+    transitions:
+      - id: transition_leave_zero_exit_record
+        from_node_id: node_zero_exit
+        to_node_id: node_linzhou_clue
+        effects:
+          - type: set_story_flag
+            flag: zero_exit_participation_recorded
+            value: true
+          - type: complete_node
+            node_id: node_zero_exit
+      - id: transition_submit_linzhou_material
+        from_node_id: node_linzhou_clue
+        to_node_id: node_official_review
+        effects:
+          - type: set_story_flag
+            flag: arrived_in_linzhou
+            value: true
+          - type: set_story_flag
+            flag: official_supplement_submitted
+            value: true
+          - type: complete_node
+            node_id: node_linzhou_clue
+      - id: transition_complete_initial_review
+        from_node_id: node_official_review
+        to_node_id: node_association_referral
+        effects:
+          - type: set_story_flag
+            flag: official_material_review_complete
+            value: true
+          - type: set_story_flag
+            flag: linzhou_link_status
+            value: unconfirmed
+          - type: set_story_flag
+            flag: lawful_material_channel_available
+            value: true
+          - type: complete_node
+            node_id: node_official_review
+      - id: transition_office_door_welcome
+        from_node_id: node_association_referral
+        to_node_id: node_office_onboarding
+        effects:
+          - type: set_story_flag
+            flag: association_referral_used
+            value: true
+          - type: set_story_flag
+            flag: zero_exit_investigation_open
+            value: true
+          - type: complete_node
+            node_id: node_association_referral

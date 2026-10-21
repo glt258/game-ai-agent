@@ -1,0 +1,127 @@
+schema_version: "1.0"
+id: player_defined_protagonist
+record_type: player_protagonist
+canon_status: established
+title: 玩家主角身份卡 V1.0
+summary: 可选性别的玩家控制主角；以独立玩家角色资料登记，不属于普通可抽取 Character Registry。
+
+identity:
+  name:
+    value: null
+    status: player_selected_or_undefined
+    input_timing:
+      story_id: story_zero_exit_prologue_001
+      node_id: node_association_referral
+      trigger: 玩家在职业推荐介绍函的本人签名栏输入并签署自选姓名。
+      storage_owner: player_defined_protagonist.identity.name.value
+      existing_value_policy: 保留既有玩家自选姓名；不创建第二个主角实体。
+  gender:
+    selection: player_choice
+    options: [male, female]
+  legal_age_status: unknown
+  birth_place: UNKNOWN
+  family_background: UNKNOWN
+
+current_status:
+  title: 新任正式协理人
+  faction_id: faction_007
+  office_lead_id: char_office_001
+  relationship_timing: 与 faction_007 的正式报到在第零号出口序章之后的后续任务中建立；本字段描述长期角色定位，不表示序章末已报到。
+  status_at_prologue_end: 唐栖在事务所门口开门欢迎；主角尚未进入事务所、正式报到或开始协理委托。
+  profession_basis: 已具备正式协理资格；具体资格证件编号及取得日期未设定。
+
+combat_design_status:
+  status: PENDING_DESIGN
+  weapon: PENDING_DESIGN
+  combat_role: PENDING_DESIGN
+  element: PENDING_DESIGN
+  skills: PENDING_DESIGN
+
+ability:
+  canonical_name: 定式
+  source: World Bible §11
+  mechanics: reference_only
+  constraint: 沿用现有 World Bible 的触发条件、作用边界和成长规律；本资料不扩写或重定义能力。
+
+history:
+  event_name: 第零号出口
+  related_story_id: story_zero_exit_prologue_001
+  event_class: 重大异常灾难
+  protagonist_role: 受训协理人，曾参与事件现场协作。
+  post_event_record: 事件后留下过相关记录或证言。
+  evidence_boundary: 个人记忆、本人记录或证言，与官方已核实事实分别标注；本卡不把未核实记忆细节提升为官方事实。
+
+motivation:
+  primary_reason_for_coming_to_linzhou: 主角发现临洲近期出现的部分异常线索可能与第零号出口有关，为查明两者是否存在联系而主动前往临洲。
+  link_status_at_story_start: unconfirmed
+  not_primary_reason: 单纯求职
+  current_goal: 核对近期线索与旧事件记录，寻找能够支持或排除关联的可验证材料。
+  long_term_goal: 在合法程序与现有职业边界内继续调查第零号出口与临洲异常线索的关系；调查指向和最终结论保持 UNKNOWN。
+
+official_contact:
+  faction_id: faction_008
+  first_action: 主动提交补充材料，请求依法受理并核对身份及旧事件参与记录。
+  initial_result: 相关工作人员按职责核验所提交材料；初步核验仍不足以确认临洲异常与第零号出口之间存在联系。
+  lawful_follow_up: 主角可以继续通过合法材料补充渠道提供线索，但无权要求公开调查结果。
+  possible_existing_divisions:
+    - id: division_020
+      use: 接收报告并进行职责范围内的初步风险筛查。
+    - id: division_022
+      use: 在权限与材料范围内核对异常事件相关事实、痕迹或记录；不代行警察刑事侦查。
+    - id: division_026
+      use: 仅在确需核验外部记录且具备相应授权时进行跨区域协作。
+  access_not_granted:
+    - 内部档案自由查阅权
+    - 警务调查权
+    - 行政执法权
+    - 政府部门特殊指挥权
+    - 核心调查人员的无条件接触权
+  handling_boundary: 具体经办人员和材料在既有职责中的流转路径未设定；不新增正式科室。
+
+office_entry:
+  referral_channel: faction_001 的合法职业推荐渠道
+  contact: 联系由塞维琳负责的 faction_007 城市协理事务所。
+  prologue_end: 主角抵达事务所门前，char_launch_001 唐栖开门欢迎；不进入事务所或办理正式报到。
+  onboarding: 正式报到由后续任务完成；具体后续 Story ID 尚未登记。
+  relationship_boundary: 与唐栖及其他成员的私人关系通过入职后的真实委托和共同生活逐步建立；不预设既有友谊。
+  knowledge_boundary: 加入事务所不代表全体成员自动知晓第零号出口或取得相关材料；角色知情范围按后续剧情事实分别管理。
+
+longitudinal_state:
+  prologue_end:
+    office_employment: pending_later_onboarding
+    office_door_welcome: complete
+    official_material_supplement_channel: available
+    zero_exit_investigation: unresolved
+  next_story_goal: 通过正常委托积累临洲工作经验与社会联系，同时追踪可核验的新线索。
+
+unknowns:
+  - 主角姓名及出生地
+  - 主角家庭背景
+  - 主角的数字年龄
+  - 第零号出口的具体日期、所在地、物理本质与灾难机制
+  - 最终死亡或失踪人数
+  - 失联者身份、生死状态与下落
+  - 主角所见异常的客观完整形态
+  - 临洲异常与第零号出口是否存在因果联系
+  - 官方掌握的完整信息及调查结论
+  - 是否存在人为干预或哪个主体导致灾难
+  - 主角调查最终将指向什么
+
+canon_constraints:
+  - 不将玩家主角混入普通可抽取角色名单，不创建普通 Character ID。
+  - 不固定数字年龄，不擅自确定姓名、出生地或家庭背景。
+  - 不把主角设定为凌驾于现有偏置规则之上的特殊能力者。
+  - 不因旧事件参与经历赋予政府调查、执法、档案或指挥权限。
+  - 不把临洲线索与第零号出口的关联写成已证实事实。
+  - 不把主角过去自动公开给事务所成员。
+  - 不把《第零号出口》序章终点写成事务所正式报到；正式报到属于后续任务。
+  - 主角具体武器、战斗职业、战斗属性与具体战斗技能均保持 PENDING_DESIGN。
+  - 定式以 World Bible 为唯一规则来源，本记录不创建额外触发、能力边界或成长规则。
+
+canon_sources:
+  - src/along_street_resources/data/canon/world_bible.md#玩家身份
+  - src/along_street_resources/data/canon/world_bible.md#主角成长逻辑
+  - src/along_street_resources/data/factions/factions.yaml#faction_007
+  - src/along_street_resources/data/factions/factions.yaml#faction_008
+  - src/along_street_resources/data/factions/factions.yaml#faction_001
+  - src/along_street_resources/data/stories/story_canon.yaml#story_zero_exit_prologue_001
