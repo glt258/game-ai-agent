@@ -50,6 +50,7 @@ Read this page, [[00-overview]], and [[roadmap\current]] before substantial work
 - [[roadmap\current]] — focus and blockers.
 - Nanzhan world baseline and V0.7 planning — [N0 audit](../docs/nanzhan_world_baseline_v0_7_n0.md), [N1–N4 roadmap](../docs/nanzhan_development_roadmap_v0_7.md), and [archived N1 candidate package](../docs/nanzhan_v0_7_n1/README.md). The Story/Faction conflicts are resolved; spatial proposals remain non-Canon.
 - [Historical 2026-10-20 design sync inventory](../docs/along_street_recent_design_sync_2026-10-20.md) — pre-synchronization Canon, Story, organization, equipment, skill and monster evidence snapshot.
+- [《沿街》/ Game AI Agent 全项目独立审查报告（历史快照）](../docs/audits/along_street_deepseek_project_audit_main-6c017b4.txt) — DeepSeek audit at `main@6c017b4`, status `PROJECT_WIDE_AUDIT_PARTIAL` / `AUDIT_ONLY: YES`; it does not describe the current repository state. [归档说明与后续状态](../docs/audits/along_street_deepseek_project_audit_main-6c017b4.archive.md) records the later A-01 Story data sync without changing the report.
 - V0.7 relic acquisition design decision — [design record](../docs/along_street_relic_acquisition_v0_7.md); user-confirmed planning scope, without Canon or Runtime migration.
 - [《沿街》正式战斗策划基线 V1.0](../docs/along_street_combat_design_v1.0.md) — six attributes/archetypes and five skill slots with explicit recovery and experimental-status boundaries.
 - [《沿街》六职业完整技能候选 V1.2](../docs/along_street_combat_full_design_v1_2.md) — 十二个匿名原型、六十个候选技能，待人工评审；不改变正式 Canon 或生产路由。

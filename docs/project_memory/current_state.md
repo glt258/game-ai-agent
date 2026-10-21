@@ -68,10 +68,22 @@ content, referral-letter signatory authority, and dialogue remain
 `DESIGN_PROPOSAL / PENDING_HUMAN_REVIEW`. No weapon, combat role, attribute, or
 character skill is assigned; those fields remain `PENDING_DESIGN`.
 
-The requested DeepSeek project-wide audit report was not found in the
-repository, WorkReport archive, or accessible Codex text attachments during
-the persistence check. It has not been reconstructed from summaries; the
-original report is still needed before it can be archived.
+The DeepSeek project-wide audit is archived at
+`docs/audits/along_street_deepseek_project_audit_main-6c017b4.txt`, with
+provenance and follow-up status in
+`docs/audits/along_street_deepseek_project_audit_main-6c017b4.archive.md`.
+It is a historical snapshot of `main@6c017b4`, classified
+`PROJECT_WIDE_AUDIT_PARTIAL` / `AUDIT_ONLY: YES`; do not use its findings as a
+description of the current repository without rechecking the corresponding
+sources.
+
+Audit item A-01's formal Story structure sync was completed later in commit
+`de7abf5a39cef2eeb683b501f04e3eba4e4ed4ba`: Story Canon, StoryDefinition,
+StoryState documentation, and the protagonist profile now agree that the
+prologue ends at Tang Qi's doorway welcome, with formal onboarding deferred.
+The historical report remains unchanged. This records the later structural
+sync only; detailed disaster/clue proposals remain pending, and other audit
+items were not re-audited as part of the archive task.
 
 ## Source Precedence
 

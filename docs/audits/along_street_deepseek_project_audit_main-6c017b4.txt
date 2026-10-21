@@ -1,0 +1,368 @@
+审查完成。以下是完整报告。
+
+---
+
+# 《沿街》/ Game AI Agent 全项目独立审查报告
+
+审查者：DeepSeek（Independent Project Auditor）
+基线：`main` @ `6c017b4`，工作区 1736 脏路径（92 个已跟踪修改、80 个未跟踪目录项），未触碰任何文件
+审查方式：一次性只读审查，未运行全量测试、未修改文件、未提交
+
+---
+
+## 1. Executive Summary
+
+**整体状态：Canon 与设计层已经成熟到可以写故事，但实现层还停留在“实验证明可行”，两者之间的落差是本项目当前最大的结构性问题。**
+
+**最值得肯定的三件事**
+
+1. **Canon 的状态纪律是真实存在的，不是口号。** 旧散场事故明确转为 historical、新舞台异常明确为“仅本故事局部称呼”、faction_007–009 从“未注册”到“正式注册”有完整迁移记录、RULE-043 随剧情改版同步修订。这套“状态标签 + 迁移记录 + 不得追溯改写”的做法，在同类项目里很少见。
+2. **异偏体系（RULE-025–045）把“怪物从哪来”这个长期悬空问题解决得干净。** 余差 → 异偏 → 异偏体、四个形成条件、击溃/断环/消解三段结果，既给了创作空间，又堵住了“偏置失控的人”“秘密实验产物”这些廉价解释。
+3. **《第零号出口》候选稿的叙事结构是合格的。** 严格顺叙、从灾难现场开始、玩家选择有具体后果、NPC 有独立立场、结尾干净地停在门口。它的问题在分量和细节，不在结构。
+
+**最严重的缺陷**
+
+1. **正式 Story 与候选剧情稿对“序章怎么结束”给出不兼容的答案，且尚未裁决。** 正式 `story_zero_exit_prologue_001` 是“回忆开场 + 正式报到结束”，候选稿是“顺叙灾难 + 门口欢迎结束”。两份都写得很好，但不能同时成立。
+2. **角色 → 战斗 → Runtime 之间没有正式映射。** 13 名正式角色没有 SkillKit，12 个战斗原型不对应任何正式角色，战斗 Runtime 仍是 C3 实验（INCONCLUSIVE），反应系统 `confirmed_rules` 为空。
+3. **项目记忆与实际仓库状态不一致。** `docs/project_memory/current_state.md` 声称 HEAD 为 `d1e511e`、Faction 只有 001–006，实际 HEAD 为 `6c017b4`、Faction 已有 001–009。
+
+**最关键的发展阻碍**
+
+不是缺设定，也不是缺实验，而是**“设计已经细到可以写 60 个技能，但玩家还打不到一场正式战斗”**。项目目前的复杂度增长主要发生在文档、实验和校验层，可玩内容增长发生在两个 Story（其中一个只是五节点序章）。这是典型的“工程复杂度增长快于可用内容增长”风险，第 9 节给出证据。
+
+---
+
+## 2. 审查覆盖范围
+
+**实际读取**
+
+- 导航：`README.md`、`wiki/index.md`、`wiki/00-overview.md`、`wiki/roadmap/current.md`、`CONTEXT.md`、`AGENTS.md`、`pyproject.toml`
+- 世界观：`world_bible.md`（431 行，含 RULE-001–045、AUTHORING-GUIDELINE-001、10.1–10.9 组织）
+- 组织：`factions.yaml`（9 个顶层组织，faction_001–009）
+- 角色：`characters.yaml`（13 人）、`player_protagonist.yaml`
+- 剧情：`story_canon.yaml`（326 行，两个 Story）、`story_definitions.yaml`、`docs/story_state_v0.1.md`
+- 主角与序章：`docs/along_street_protagonist_character_design_v1.md`、`docs/along_street_zero_exit_guide_mission_v0.1.md`（502 行全读）
+- 战斗：`combat_design_v1.yaml`（149KB 结构）、`docs/along_street_combat_design_v1.0.md`、`along_street_combat_full_design_v1_3.md`、`along_street_elemental_reaction_design_v1_1.md`、`along_street_combat_formal_rules_decision_queue.md`
+- 工程：`src` 目录结构、`src/agents`、`src/character_intelligence`、`src/web/services/character_generation_v2_production.py` 结构、`.github/workflows/ci.yml`、`evals` 目录、`.pytest_cache` 状态
+- 项目记忆与同步：`docs/project_memory/current_state.md`、`docs/along_street_recent_design_sync_2026-10-20.md`、`docs/along_street_canon_recovery_2026-10-19.md`
+- Git：HEAD、分支、status、worktree 列表（两个 detached worktree 仅记录，未进入）
+
+**未检查 / NOT_VERIFIED**
+
+- **未进入两个 recovery worktree**（`game-ai-agent-s5c-recovery`、`s5d-recovery`），其内容状态 `NOT_INSPECTED`。
+- **未运行全量测试**；`testpaths = ["tests"]`、134 个测试文件与四个 CI job 只做了配置级确认，CI 是否绿灯 `NOT_VERIFIED`。
+- **未运行 Web/Studio**，前端行为与 API 运行时 `NOT_VERIFIED`。
+- **未逐份阅读** 176 个 `docs/*.md`、181 个 `src/*.py`、全部 evals 结果；按风险抽样。
+- **未调用任何付费模型**，未做 live 生成验证。
+- 外部 GitHub 状态、远端 CI 记录：未检查。
+
+---
+
+## 3. 世界观和剧情审查
+
+### 3.1 世界观：Canon 层内部一致，但项目记忆落后一版
+
+Canon 当前规模：9 个顶层组织、13 名正式角色 + 1 名玩家主角、2 个正式 Story、52 条 Lore 与 52 条 Knowledge Rule、45 条世界规则。
+
+**做得好的地方**
+
+- RULE-042 明确“城市协理事务所（faction_007）是正式注册的独立单位，不属于应急局或联席体系”，把组织权限边界写死了。
+- RULE-043 已随剧情改版同步：旧散场事故保留为历史、新《散场之后》为舞台异常、“换景客”仅本故事局部称呼。没有出现“新剧情偷偷覆盖旧规则”的情况。
+- `story_canon.yaml` 的 exclusions 非常具体（不得写成隐藏反派、不得城市级灾难、不得玩家预言血统），比空泛的“注意一致性”有用。
+
+**问题**
+
+- **P2｜项目记忆过期**：`docs/project_memory/current_state.md:4` 写 HEAD `d1e511e`，实际 `6c017b4`；`:51` 写 Faction 仍为 001–006，实际已 001–009。这会直接误导下一个接手的 Agent 判断基线。
+- **P3｜Wiki 索引失效链接**：`wiki/index.md:19,22` 引用 `architecture/canon-and-runtime` 与 `constraints/authority-and-validation`，这两个文件不存在（`wiki/architecture/` 下只有 `combat-design-registry.md` 和 `knowledge-and-memory.md`）。
+
+### 3.2 《第零号出口》：结构合格，分量偏轻，有一处连续性瑕疵
+
+**结构上的优点**
+
+- 严格顺叙，从灾难现场开始，没有回忆倒叙、没有开场资料页。
+- 玩家的两个选择（留在见证者身边 / 先行回报）改变了“谁陪着、谁传话、路线卡上留下什么标记”，不是假选择。
+- 带队协理有独立立场（“别把临时记号当成建筑名称”），见证者有保留意见（“我的名字别先放进公开材料”），受理人员有权限边界。NPC 不是工具人。
+- 教学清单（移动、视角、奔跑、观察、交互、交流、追踪）全部绑定剧情动机，没有“为了教学而教学”的关卡。
+- 结尾干净：门开、一句欢迎、任务完成提示，不拖泥带水。
+
+**问题与判断**
+
+**P1｜正式 Story 与候选稿结局冲突，未裁决。**
+
+| 维度 | 正式 `story_zero_exit_prologue_001` | 候选稿 `zero_exit_guide_mission_v0.1` |
+|---|---|---|
+| 开场 | 以主角**记忆、记录或证言**开场（`story_definitions.yaml:64`） | 灾难**正在发生**，玩家直接控制（候选稿 §2） |
+| 结尾 | 主角**正式报到** faction_007（`story_canon.yaml:220,236`；`story_definitions.yaml:119`） | 唐栖在门口欢迎，任务结束，**不进入报到**（候选稿 §7 ZE-11） |
+| 信件 | “来信”只是章节标题，**不指定实体信件**（`story_canon.yaml:260`） | 采用**亲笔信 + 个人记事页**（候选稿 ZE-5） |
+
+候选稿自己承认这一点（§6“当前注册状态冲突（保留，不在本轮改 Canon）”），wiki 也标注“待人工评审，正式 Story/StoryState 仍需后续迁移”。**这不是隐藏缺陷，而是一个已经登记、但尚未解决的设计分叉。** 风险在于：两份文档都在仓库里、都写得像最终稿，下一个实现者很容易拿错版本。
+
+**P2｜“信比人先到了”存在连续性矛盾。**
+
+台词出现在 `protagonist_character_design_v1.md:77` 与候选稿 `:427`。场景顺序是：
+
+1. ZE-9：主角在介绍信上签名，信由主角带走；
+2. ZE-10：主角**拿着**推荐函走到事务所；
+3. ZE-11：唐栖“先看见信件上的签名，再抬头确认来人”，说“信比人先到了”。
+
+如果信在主角手里，唐栖不可能“先收到信”。全库检索没有找到“联合会提前转达给事务所”的说明。两种最小修法：补一句“联合会已把推荐信息提前转给事务所”，或把台词改成“你就是信上这位？”。
+
+**P2｜灾难现场张力偏轻。**
+
+剧本写得很清楚，但“重大异常灾难”的分量不够：只有照明中断、路线绕回、隔断下降、一扇未编号门，没有任何不可逆代价。主角负责的一组人全部安全到达接应点，伤亡、失联、损失全部留白。这作为**教学关**是合格的，作为**主线序章的灾难**偏轻。
+
+候选稿还主动降调（“不意味着存在超自然门、隐藏空间或另一世界”），进一步削弱了冲击力。建议在不违反 UNKNOWN 边界的前提下，增加一个**具体但不确定的代价**：例如“主角这组人到齐了，但另一组人没有跟上，主角不知道他们是否安全”。这不需要写伤亡数字，却能制造真实的紧张感。
+
+**P3｜见证者与临洲线索的巧合链偏长。**
+
+“同一名见证者 → 恰好在临洲 → 恰好看到公开演练影像 → 影像恰好与旧事件相似”，四重巧合。剧本用“不是只看见相同数字”和“公开影像只能证明画面动作”做了合理化，可以接受，但仍是叙事便利。
+
+**P3｜玩家选择无后续分支。**
+
+两个选择只影响当场的陪伴与传话，后续节点不因选择改变。这是合理的“角色表达”设计，但玩家可能期待更多。建议在后续任务里让这个选择留下一个可见痕迹（如见证者对主角的信任度、路线卡标记被引用）。
+
+**剧情质量判断（独立于 Canon 一致性）**
+
+**中上。** 有明确的人物动机、有可信的现场、有具体的职业细节、对白不空泛、结尾有画面感。它不是“靠设定撑起来的剧情”，而是真的在写一个协理人在灾难现场怎么做判断。扣分项是灾难分量、巧合链和那句连续性有问题的台词。
+
+### 3.3 主角设定
+
+主角身份一致：`player_defined_protagonist`、受训协理人、曾参与第零号出口、主动赴临洲核验、无政府调查权限。战斗职业/属性/武器/技能全部标为 `PENDING_DESIGN`，并明确“不因本阶段缺少这些内容而判错”。这个边界处理是正确的。
+
+**P3｜取名时机的现实感**：把姓名输入放在“介绍函本人签名”环节，戏剧上成立（“这名字由我自己写”），但现实中受荐人签名是“接受推荐”确认，不是取名环节。文档已标注纸质函件与签发授权待确认，可以接受，但值得在实现时注意不要让玩家觉得“签个名才被允许有名字”。
+
+---
+
+## 4. 战斗系统审查
+
+### 4.1 当前真实状态
+
+| 项 | 状态 | 证据 |
+|---|---|---|
+| 六属性 | `PARTIAL`：只有名称与稳定 ID | `along_street_combat_design_v1.0.md:13`；`combat_design_v1.yaml` `attribute_registry` 6 条 |
+| 六职业 | `PARTIAL`：名称与 ID 已确认，机制仍是提案 | 同上 `:15` |
+| 12 匿名原型 / 60 技能 | `DESIGN_PROPOSAL / PENDING_HUMAN_REVIEW` | `along_street_combat_full_design_v1_3.md:4` |
+| 六属性反应 | 提案 V1.1；`confirmed_rules: []` | `along_street_elemental_reaction_design_v1_1.md:15` |
+| 五技能槽契约 | `PARTIAL`：槽位独立已确认，释放规则不全 | 决策清单“已有确认边界” 1–5 |
+| 12 套圣遗物 | 实验候选，平衡批准 0/12 | roadmap C3 段 |
+| 战斗 Runtime | 隔离实验 C3，`INCONCLUSIVE` | roadmap 第 18–20 行 |
+| 正式角色 SkillKit | **0** | current_state:13 |
+
+### 4.2 问题
+
+**P1｜角色 → 原型 → Runtime 三级断裂。**
+
+- 13 名正式角色没有任何 SkillKit；
+- 12 个匿名原型不对应任何正式角色；
+- C3 的六名可执行角色是 V0.3 原型，不是六职业映射；
+- 因此“六职业战斗设计”目前是**一套独立于角色的设计文档**，不是角色能力。
+
+这不是错误（项目自己反复声明），但它意味着：**战斗系统的所有精细设计，目前没有任何一个正式角色能真正用上。**
+
+**P2｜决策清单全部 `PENDING_HUMAN_REVIEW`。**
+
+`along_street_combat_formal_rules_decision_queue.md` 的 P0–P4 共数十项，状态口径写得很清楚（`DESIGN_DECISION_REQUIRED` / `RUNTIME_GAP` / `BALANCE_PENDING`），但没有任何一项被批准。这意味着：即使现在开始实现战斗，也必须先停下来做几十个人工决策。这是**设计先行、决策滞后**的典型风险。
+
+**P2｜C3 实验的辨识力问题（已由上一轮审计记录）。**
+
+48 对四件套配对中 39 对完全同构，12 套圣遗物里至少 3 套在 C3 中不可达。这不是新问题，但它说明：**当前实验无法支撑“圣遗物平衡”结论**，继续加实验不如先修实验设计。
+
+**P3｜V1.1 反应与 V1.3 的多候选选择存在设计张力。**
+
+V1.3 明确“多候选时拒绝自动择一，仅作直接攻击”（`combat_full_design_v1_3.md:33`），V1.1 则提出“普通角色默认最近有效伙伴附着、触媒 C2 定向选择”两套方案（反应稿 §5）。这是有意的迭代，不是矛盾，但两份文档并存会让实现者困惑“到底按哪个”。建议在决策清单里显式登记这一项。
+
+### 4.3 玩法风险
+
+- **设计精度与玩家体验脱节**：60 个技能的资格、中断、归属写得非常细，但没有任何一个进入可玩状态。玩家侧无法验证“这套设计好不好玩”。
+- **反应系统未批准**：六属性共存但没有正式反应规则，意味着“属性”目前只是标签，不是玩法。
+- **平衡无依据**：C3 全胜、命中率固定 1.0、HP 截断，这些都已由上一轮审计记录，不能作为平衡依据。
+
+---
+
+## 5. Agent 架构审查
+
+### 5.1 工作流
+
+V2 生产路由：概念检索与选择 → Planner → Naming → 冻结 Spec → V2 Generator → Canon 校验 → 有界 Repair → Evaluation。入口统一为 `CharacterGenerationApplication`（`src/web/services/character_generation_v2_production.py:350`），CLI、Studio、Web API 共用。
+
+**做得好的地方**
+
+- 阶段职责清晰，`CharacterGenerationCallAccounting` 显式区分 planner / canon / repair / evaluation 调用次数，不把 repair 和 B1C 混在一起。
+- Canon 校验是硬边界，`AUTHORING-GUIDELINE-001` 作为独立 system prompt 段落传入，不作为 B1B 证据或字段授权（`current_state.md:44-49`）。
+- Repair 有 `HardConstraintDomain`、`RepairScope`、`RepairEvidence`，不是无脑重写。
+- live 执行有 90 秒单调时钟 deadline、队列等待归因、provider 尝试记录（`current_state.md:30-42`）。
+
+**问题**
+
+- **P2｜Legacy 双轨未退役**：`src/agents/character_generation.py` 157KB，仍是 research / benchmark / historical-test 的调用方；CLI、Web API、Studio 生产链不调用它，但物理退役被推迟。这会造成“两套生成逻辑、两套测试期望”的长期维护成本。
+- **P2｜单文件过大**：`canon_checker.py` 80KB、`character_repair.py` 55KB、`character_generation.py` 157KB，超出可维护范围，修改风险高。
+- **P3｜Repair 改变原始意图的风险**：Repair 有硬约束与证据，但“修复到通过”仍可能把有创意的表达改成安全模板。建议对 Repair 前后的差异做定期人工抽检，而不是只看“是否通过”。
+- **P3｜评估与生成的耦合**：`_evaluate` 在同一个 application 内，评估标准与生成目标由同一套代码定义，存在“自己评自己”的风险；离线 fixture 能证明流程，但不能证明质量。
+
+**正面判断**：Agent 架构的“fail-closed + 显式审计 + 人工审批边界”是可信的，不是装饰。问题在遗留代码和单文件规模，不在设计原则。
+
+---
+
+## 6. 工程架构审查
+
+### 6.1 规模
+
+- 181 个 Python 文件、134 个测试文件、176 个文档、36 个战斗文档、46 个 Wiki 实验页。
+- CI 四个 job：quality（pre-commit + 运行时数据校验）、ekl-portability（知识层可移植性）、test（全量 pytest + 运行时边界覆盖）、platform-smoke。
+- 测试配置 `testpaths = ["tests"]`，CI 跑全量。
+
+### 6.2 问题
+
+**P2｜工作区状态复杂，基线不明。**
+
+92 个已跟踪文件被修改、80 个未跟踪目录项，包括 `AGENTS.md`、`CONTEXT.md`、`canon_checker.py`、`character_generation.py`、`story_state_v0.1.md`、`knowledge/project_graph.yaml`。这不是错误（项目明确说工作区在演进），但它意味着：**任何人（包括下一个 Agent）都无法仅凭 Git 判断“当前哪一版是权威”。** 交付前必须做一次明确的状态登记。
+
+**P2｜项目记忆与仓库不一致。**
+
+`current_state.md` 的 HEAD 与 Faction 数量都已过期（见 3.1）。项目记忆的用途就是给下一个 Agent 提供基线，它一旦过期，比没有更危险。
+
+**P3｜Wiki 索引失效链接**（见 3.1）。
+
+**P3｜`.pytest_cache` 过期失败记录。**
+
+`lastfailed` 中 4 条测试 ID 已不存在于当前测试树（测试文件被重命名/重构），缓存未被清理。它会让“快速检查”误以为当前有 4 个失败。属于缓存卫生问题，但会浪费排查时间。
+
+**P3｜文档膨胀。**
+
+36 个 combat 文档、46 个实验 Wiki 页、多个版本并存（V1.0/V1.2/V1.3、C0–C3、V0.6-B phase1–5）。每一份都有价值，但**检索成本已经超过单个人能维护的范围**。建议合并为“当前权威版 + 历史归档”两层，而不是继续按版本累加。
+
+### 6.3 技术债判断
+
+- 最大技术债不是代码质量，而是**“状态分散”**：Git、`current_state.md`、Wiki、决策清单、候选稿各自记录一部分状态，彼此不一致。
+- 第二大技术债是**单文件规模**与 **Legacy 双轨**。
+- 测试数量不少，但测试主要保护“契约与流程”，不保护“内容质量”；这不是缺陷，但要知道测试通过不等于游戏好玩。
+
+---
+
+## 7. 跨模块一致性
+
+| 链路 | 状态 | 说明 |
+|---|---|---|
+| World Bible → Character | **一致** | 13 名角色、9 个组织归属、偏置规则都能对应 |
+| Character → Story | **一致** | 唐栖/余弦/Milo 在《散场之后》的参与与角色卡一致 |
+| Story → Combat Design | **断裂** | 角色没有 SkillKit，12 原型不对应角色 |
+| Combat Design → Runtime | **断裂** | Runtime 是 C3 实验层，正式规则未批准 |
+| Runtime → Agent | **弱耦合** | Agent 只读 `combat_design_v1.yaml`，不写；生成路由不受影响 |
+| Agent → Web/Studio | **双轨** | V2 生产路由清晰，Legacy 仍被研究/测试调用 |
+| Canon → 项目记忆 | **不一致** | HEAD、Faction 数量过期 |
+
+**最关键断点在“Story → Combat Design → Runtime”**：世界观和剧情已经能支撑一个可玩序章，但战斗系统还无法接到任何正式角色身上。这意味着**即使现在做关卡，也只能做无战斗的探索/对话关卡**。
+
+---
+
+## 8. 问题清单
+
+### P0
+
+**无。** 未发现会直接破坏核心事实、数据安全或关键生产行为的证据。
+
+### P1
+
+| ID | 模块 | 问题 | 证据 | 类型 | 建议 |
+|---|---|---|---|---|---|
+| A-01 | 剧情 | 正式 Story 与候选稿对序章结局给出不兼容答案，未裁决 | `story_canon.yaml:220,236`；`story_definitions.yaml:64,119`；候选稿 §6、§7 | FACTUAL_CONTRADICTION（待裁决） | 由用户裁决采用哪一版；若采用候选稿，必须同步迁移 StoryDefinition、StoryState flags、`player_protagonist.yaml:23` |
+| A-02 | 战斗 | 角色→原型→Runtime 三级断裂，正式 SkillKit 为 0 | `current_state.md:13`；`combat_design_v1.yaml`；C3 roadmap 段 | DESIGN_RISK | 先定“首个可玩角色 → 原型 → 实验 Runtime”的映射，再做平衡 |
+
+### P2
+
+| ID | 模块 | 问题 | 证据 | 类型 |
+|---|---|---|---|---|
+| A-03 | 剧情 | “信比人先到了”与“信在主角手中”矛盾 | 主角稿 `:77`；候选稿 `:427`；全库无“提前转达”说明 | FACTUAL_CONTRADICTION |
+| A-04 | 剧情 | 灾难现场张力偏轻，无不可逆代价 | 候选稿 ZE-1–ZE-4 | CONTENT_QUALITY |
+| A-05 | 工程 | `current_state.md` HEAD 与 Faction 数量过期 | `current_state.md:4,51` vs 实际 | DOCUMENTATION_DRIFT |
+| A-06 | 工程 | 92 个已跟踪修改未提交，基线不明 | `git status` | DESIGN_RISK（协作） |
+| A-07 | Agent | Legacy 157KB 双轨未退役 | `src/agents/character_generation.py` | IMPLEMENTATION_DEFECT（维护） |
+| A-08 | 战斗 | 决策清单全部 `PENDING_HUMAN_REVIEW` | 决策清单全文 | DESIGN_RISK |
+
+### P3
+
+| ID | 模块 | 问题 | 证据 | 类型 |
+|---|---|---|---|---|
+| A-09 | 文档 | Wiki 索引引用不存在的架构页 | `wiki/index.md:19,22` | DOCUMENTATION_DRIFT |
+| A-10 | 工程 | `.pytest_cache` 过期失败记录 | `lastfailed` 4 条测试已不存在 | 缓存卫生 |
+| A-11 | 剧情 | 见证者/影像/同城四重巧合 | 候选稿 ZE-5 | CONTENT_QUALITY |
+| A-12 | 剧情 | 玩家选择无后续分支 | 候选稿 ZE-3 | DESIGN_RISK（低） |
+| A-13 | 文档 | 36 个 combat 文档 / 46 个实验页，检索成本高 | 目录统计 | 可维护性 |
+| A-14 | 战斗 | V1.1 反应与 V1.3 多候选选择未在决策清单登记 | 反应稿 §5；V1.3 `:33` | 记录缺口 |
+
+---
+
+## 9. 过度工程化分析
+
+### 值得保留的复杂性
+
+- **Canon 状态机**（established / historical / candidate / unknown）：这是项目最值钱的资产，不应简化。
+- **异偏体系的因果边界**：四个形成条件、三种结果，防止了廉价怪物设定。
+- **知识权限 fail-closed**：`KnowledgeResolver` 不因为组织身份自动授权，这是对的。
+- **实验与生产隔离**：C0–C3 都明确“不是平衡批准”，这个纪律要保留。
+- **Agent 的审计与 deadline**：可观测性是真实收益，不是装饰。
+
+### 可以简化或暂停的
+
+1. **继续增加圣遗物机制实验**：12 套已经够用，C3 的辨识力问题不解决，再加实验不会产生新结论。先把实验设计修好，再谈扩展。
+2. **继续堆叠版本号**：V1.0/V1.2/V1.3、C0–C3、phase1–5 并存，建议收敛为“当前权威 + 历史归档”两层。
+3. **继续增加 Agent 抽象**：V2 已经有完整的 8 阶段链路，Legacy 退役比新增能力更急。
+4. **继续写 Wiki 实验页**：46 个实验页的边际价值已经很低，应该转向“决策记录 + 结论摘要”。
+
+### “复杂度增长 > 内容增长”的证据
+
+- 36 个战斗文档、46 个实验 Wiki 页、181 个 Python 文件、134 个测试；
+- 对应可玩内容：2 个 Story（其中一个五节点序章），0 个正式 SkillKit，0 个正式关卡，0 场正式战斗；
+- 最近两周新增：Canon 恢复、异偏体系、主角序章稿、战斗 V1.3、反应 V1.1——**全部是文档与设计，没有一项是可运行的游戏内容**。
+
+这个判断不是否定实验的价值，而是提醒：**再往前一步，必须开始“把一份设计接进可玩状态”，否则复杂度会继续膨胀而体验不变。**
+
+---
+
+## 10. 建议的后续优先级
+
+### 立即修复（本周，阻塞后续一切）
+
+1. **裁决《第零号出口》版本**：采用候选稿（顺叙 + 门口结束）还是正式 Story（回忆 + 报到结束）。这是一切实现的前提。
+2. **同步项目记忆**：修正 `current_state.md` 的 HEAD 与 Faction 数量，补一句“当前工作区基线以 `git rev-parse HEAD` 为准”。
+3. **登记工作区基线**：明确 92 个 modified 文件中哪些是本任务产生、哪些是历史遗留，避免下一个 Agent 误判。
+
+### 近期建设（2–4 周）
+
+4. **选定首个可玩角色 → 战斗原型 → 实验 Runtime 的映射**，只做一个，不做十二个。
+5. **从决策清单挑 3 个 P0 项**（输入资格、动作提交与中断、来源归属），完成人工批准并写进正式契约。
+6. **修“信比人先到了”**，二选一：补提前转达说明，或改台词。
+7. **退役 Legacy**：把研究/测试调用方迁移到 V2 或标记为 frozen，停止双轨。
+
+### 长期研究（1–2 个月）
+
+8. 反应系统的正式批准（六种反应、多候选选择规则）。
+9. 12 套圣遗物的平衡实验重做（先修实验设计，再谈数值）。
+10. 序章灾难的张力强化（在不违反 UNKNOWN 的前提下增加具体代价）。
+
+### 暂缓开发
+
+11. 新增圣遗物机制、新增战斗原型、新增 Agent 抽象层、新增实验 Wiki 页。
+12. 南栈 N1 空间包（已归档，等 Story 与战斗稳定后再启动）。
+
+---
+
+## 最终结论
+
+**PROJECT_WIDE_AUDIT_PARTIAL**
+
+> 说明：8 个主要模块（世界观、组织、角色、剧情、战斗、Agent、工程、跨模块）均已覆盖，关键风险已定位；但未运行全量测试、未进入 worktree、未验证 Web/Studio 运行时、未逐份阅读全部 176 个文档，因此不声称“彻底审完整个仓库”。
+
+**AUDIT_ONLY: YES**
+**FILES_MODIFIED: NO**
+**CANON_MODIFIED: NO**
+**CODEX_HANDOFF_REQUIRED: YES**
+
+---
+
+**交接提示（给 Codex / 后续任务）**
+
+- 本次审查**未修改任何文件**，未创建提交，未推送。
+- 最高优先级是 A-01（Story 版本裁决）与 A-02（角色→原型→Runtime 映射），这两项决定“接下来能不能开始做可玩内容”。
+- A-03 至 A-08 可以在一个批次内处理，不需要架构变更。
+- 所有修复建议均以“最小修改”为原则，不要求重写、不要求新增测试体系。
