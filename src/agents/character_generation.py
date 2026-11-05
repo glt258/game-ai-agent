@@ -547,6 +547,16 @@ def school_history_must_remain_unspecified(request: CharacterDesignRequest) -> b
     return any(marker.casefold() in text for marker in _SCHOOL_HISTORY_UNSPECIFIED_MARKERS)
 
 
+def _requested_legal_age_status(request: CharacterDesignRequest) -> str | None:
+    text = " ".join((*request.hard_constraints, request.brief))
+    match = re.search(
+        r"\blegal_age_status\s*[:=]\s*(minor|adult|unknown)\b",
+        text,
+        flags=re.IGNORECASE,
+    )
+    return match.group(1).lower() if match else None
+
+
 def _character_narrative_fields(draft: CharacterDraft) -> tuple[tuple[str, str], ...]:
     fields: list[tuple[str, str]] = []
     for field_name in (
@@ -618,18 +628,22 @@ def age_information_preservation_violations(
 
     This is a preservation check, not an age classifier.  It only activates
     for an explicit ambiguity requirement and only recognizes self-referential
-    claims in authored text.  A validated Canon source may support the
-    structured exact/legal age fields; it does not authorize inventing a
-    relative life-stage history.
+    claims in authored text. A validated Canon source may establish the legal
+    status, but it does not authorize inventing a relative life-stage history.
     """
 
     violations: list[str] = []
     if age_must_remain_unspecified(request):
-        if not canon_age_supported and (draft.age is not None or draft.age_range is not None):
-            violations.append("exact_age")
+        requested_status = _requested_legal_age_status(request)
         for _field_name, text in _character_narrative_fields(draft):
             kind = _self_age_claim_kind(text, draft.name)
-            if kind is not None and not (canon_age_supported and kind in {"exact_age", "legal_age_status"}):
+            if kind is not None and not (
+                (canon_age_supported and kind in {"exact_age", "legal_age_status"})
+                or (
+                    kind == "legal_age_status"
+                    and requested_status == draft.legal_age_status
+                )
+            ):
                 violations.append(kind)
     if school_history_must_remain_unspecified(request):
         for _field_name, text in _character_narrative_fields(draft):
@@ -654,7 +668,7 @@ def _json_safe_relationship_value(value: Any) -> Any:
 class CharacterAuthoringKnowledgeContext:
     principal: str = "character_authoring"
     allowed_scopes: frozenset[str] = frozenset(
-        {"world_rules", "factions", "lore", "characters", "story_context"}
+        {"world_rules", "factions", "lore", "characters", "story_context", "player_protagonist"}
     )
     allow_restricted_lore: bool = True
 
@@ -712,8 +726,13 @@ class CharacterAuthoringToolbox:
             {"type": "object", "properties": {"character_id": {"type": "string", "pattern": r"^char_[A-Za-z0-9_]+$"}}, "required": ["character_id"], "additionalProperties": False},
         ),
         ToolDefinition(
+            "get_player_protagonist",
+            "Retrieve the independent player protagonist Canon record; never treat it as a pullable character.",
+            {"type": "object", "properties": {"protagonist_id": {"type": "string", "const": "player_defined_protagonist"}}, "required": ["protagonist_id"], "additionalProperties": False},
+        ),
+        ToolDefinition(
             "get_world_rules",
-            "Retrieve deterministic World Rules and Forbidden Patterns summary.",
+            "Retrieve hard World Rules, Forbidden Patterns, and authoring-only guidance separately.",
             {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
         ),
         ToolDefinition(
@@ -781,6 +800,7 @@ class CharacterAuthoringToolbox:
             "get_lore": ("lore_id", "lore"),
             "get_faction": ("faction_id", "factions"),
             "get_character": ("character_id", "characters"),
+            "get_player_protagonist": ("protagonist_id", "player_protagonist"),
             "get_story_context": ("context_id", "story_context"),
         }[tool_name]
         key, scope = expected
@@ -830,6 +850,13 @@ class CharacterAuthoringToolbox:
             if record is None:
                 raise AgentToolError(f"Unknown character ID: {value}")
             return {"status": "ok", "result": self._character_view(record)}, {value: "character"}
+        if name == "get_player_protagonist":
+            record = self.resolver.player_protagonist
+            if record is None or record.get("id") != value:
+                raise AgentToolError(f"Unknown player protagonist ID: {value}")
+            result = dict(record)
+            result.update({"source_id": value, "source_type": "player_protagonist"})
+            return {"status": "ok", "result": result}, {value: "player_protagonist"}
         result = self._context_by_id(value)
         if result is None:
             raise AgentToolError(f"Unknown story context ID: {value}")
@@ -940,7 +967,16 @@ class CharacterAuthoringToolbox:
         name = record.get("name", {})
         basic = record.get("basic_profile", {})
         identity = record.get("identity", {})
-        return {"id": record.get("id"), "source_id": record.get("id"), "source_type": "character", "name": name.get("display_name", record.get("id", "")), "age": basic.get("age"), "occupation": basic.get("occupation", ""), "faction_id": identity.get("faction_id"), "tags": record.get("tags", [])}
+        return {
+            "id": record.get("id"),
+            "source_id": record.get("id"),
+            "source_type": "character",
+            "name": name.get("display_name", record.get("id", "")),
+            "legal_age_status": basic.get("legal_age_status", "unknown"),
+            "occupation": basic.get("occupation", ""),
+            "faction_id": identity.get("faction_id"),
+            "tags": record.get("tags", []),
+        }
 
     @classmethod
     def _character_view(cls, record: Mapping[str, Any]) -> dict[str, Any]:
@@ -953,12 +989,43 @@ class CharacterAuthoringToolbox:
         path = data_resource("canon", "world_bible.md")
         text = path.read_text(encoding="utf-8")
         rules = re.findall(r"- \*\*(RULE-\d+)：\*\*\s*(.+)", text)
+        guideline_match = re.search(
+            r"(?ms)^## 15\. 创作规范：底层规则严格，局部表现自由\s*$.*?(?=^## World Scope / Geographic Scope\s*$)",
+            text,
+        )
+        if guideline_match is None:
+            raise ValueError("World Bible is missing AUTHORING-GUIDELINE-001.")
+        guideline_text = guideline_match.group(0).strip()
+        guideline_id = re.search(r"(?m)^- \*\*ID：\*\* `([^`]+)`$", guideline_text)
+        guideline_class = re.search(r"(?m)^- \*\*分类：\*\* `([^`]+)`$", guideline_text)
+        if guideline_id is None or guideline_class is None:
+            raise ValueError("AUTHORING-GUIDELINE-001 metadata is incomplete.")
         forbidden_section = text.split("## 13. Forbidden Patterns", 1)
         forbidden: list[str] = []
         if len(forbidden_section) == 2:
             forbidden_body = forbidden_section[1].split("\n## ", 1)[0]
             forbidden = [line[2:].strip() for line in forbidden_body.splitlines() if line.startswith("- ")]
-        return {"status": "ok", "result": {"source_id": "world_rules", "source_type": "world_rules", "rules": [{"id": item[0], "statement": item[1].strip()} for item in rules], "forbidden_patterns": forbidden, "scope_summary": "World rules and forbidden patterns are read-only Canon constraints."}}
+        return {
+            "status": "ok",
+            "result": {
+                "source_id": "world_rules",
+                "source_type": "world_rules",
+                "rules": [
+                    {"id": item[0], "statement": item[1].strip()}
+                    for item in rules
+                ],
+                "forbidden_patterns": forbidden,
+                "authoring_guideline": {
+                    "id": guideline_id.group(1),
+                    "classification": guideline_class.group(1),
+                    "text": guideline_text,
+                },
+                "scope_summary": (
+                    "Hard Canon rules, forbidden patterns, and authoring guidance are "
+                    "projected separately; authoring guidance is not an in-world fact."
+                ),
+            },
+        }
 
     @staticmethod
     def world_rules_view() -> dict[str, Any]:
@@ -979,10 +1046,16 @@ Every existing Canon claim must be represented by a canon_basis source ID return
 
 CHARACTER_SYSTEM_CONTRACT += """
 
+When a successful world-rules observation includes AUTHORING-GUIDELINE-001, use it as author-facing creative and review guidance. Keep it separate from hard RULE-* constraints: it is not an in-world fact and cannot override established Canon.
+"""
+
+CHARACTER_SYSTEM_CONTRACT += """
+
 Generation quality requirements for playable briefs:
 - Treat an explicit request for a playable, roster, gacha, five-star, or combat-role character as a request for playable agency. Keep the ordinary occupation and social identity ordinary; do not turn the person into a secret fighter, elite operative, or hidden-organization member merely to justify playability.
 - When playability is requested, use `background` or `story_hook` to explain why this ordinary person can plausibly enter dangerous scenes. Do not make them important solely because they are playable.
 - When playability is requested, `ability_concept` must answer at a conceptual level: what the player imagines doing during combat, what support/control/burst contribution occurs, how the ability translates the person's identity into action, what visible or spatial feedback the player can understand, and what the play rhythm is. Non-damage support and control are valid, but “only talks” or “does nothing in combat” is insufficient.
+- For a playable character, design `weapon_design` as a free-form signature combat medium. Include its name, form, category, operation, concrete combat expression, special properties, character connection and limits. Do not use a fixed weapon-family enum, derive the medium from occupation alone, invent numeric balance, or claim formal approval; draft status is `UNREVIEWED`. NPCs may leave `weapon_design` null. A requested redesign may replace the entire previous medium unless the user explicitly asks to preserve part of it.
 - Do not invent elemental classes, weapon taxonomies, damage types, damage multipliers, critical-rate systems, cooldown or energy systems, numeric balance, or other unestablished combat systems. Describe combat fantasy, not a complete game kit.
 - If the brief is NPC-only or does not request playability, do not force combat fantasy or a combat role; preserve the ordinary-character principle.
 
@@ -991,9 +1064,10 @@ Character hook requirements:
 - Derive the hook from the brief's identity, personality, routine, ability, or conflict. Ordinary hooks are valid; the hook is not a marketing gimmick and must not be a generic hidden past.
 
 Age, life-stage, and social-position requirements:
-- Treat exact Canon age, age presentation, life/social position, and authority as separate concepts. `age: null` and `age_range: null` are valid and preferred when the brief and Canon do not establish an exact age or supported range.
-- Never infer an exact age, age range, or legal-age label from height, face, voice, body proportions, clothing, behavior, or youthful/mature presentation. Do not turn age presentation into biological or legal speculation.
-- When the brief explicitly keeps age unknown, do not invent self-referential historical age claims such as `十几岁时`, `少年时期`, `小时候`, or `成年后`. Unknown age includes unsupported past life-stage facts; do not add them merely to make the biography feel complete.
+- Keep legal_age_status as minor, adult, or unknown. Use unknown when the request and Canon do not establish the legal status; unknown is not adult.
+- Never infer legal-age status from height, face, voice, body proportions, clothing, rarity, behavior, occupation, or youthful/mature presentation.
+- Exact age, age band, lifespan, and birth time are not structured CharacterDraft fields. Do not guess or add them to complete a profile. If the request or supported Canon makes one necessary, describe it only in the relevant narrative field.
+- When the brief explicitly keeps age unknown, do not invent self-referential historical age claims such as `十几岁时`, `少年时期`, `小时候`, or `成年后`. Do not add unsupported past life-stage facts merely to make the biography feel complete.
 - Do not map life stage mechanically to occupation or story importance: youthful presentation does not imply student, adulthood does not imply formal employment, and mature presentation does not imply mentor, parent, retired master, or veteran.
 - Do not infer school attendance from youthful presentation alone. A current non-student constraint does not automatically ban ordinary past school history; if the brief explicitly keeps past school history unknown, do not invent `离开学校后` or equivalent self-history. If school is not supported by the brief or Canon, choose among several plausible everyday, occupational, community, family, itinerant, freelance, or independent positions.
 - A younger-presenting or age-ambiguous character may hold a dangerous-world occupation when the world and brief support it. Explain how practical experience, apprenticeship, family trade, survival experience, local knowledge, or bounded training makes the work plausible; state limits, support, and missing authority. Do not reject the role solely because presentation is young.
@@ -1274,7 +1348,7 @@ _FINALIZATION_SAFE_PAYLOAD_KEYS = {
     ),
     "character": (
         "name",
-        "age",
+        "legal_age_status",
         "occupation",
         "faction_id",
         "tags",
@@ -1299,6 +1373,21 @@ _FINALIZATION_SAFE_PAYLOAD_KEYS = {
         "summary",
         "story_refs",
         "related_case_ids",
+    ),
+    "player_protagonist": (
+        "title",
+        "summary",
+        "identity",
+        "current_status",
+        "ability",
+        "history",
+        "motivation",
+        "official_contact",
+        "office_entry",
+        "longitudinal_state",
+        "unknowns",
+        "canon_constraints",
+        "canon_sources",
     ),
 }
 _FINALIZATION_ALLOWED_SOURCE_TYPES = frozenset(_FINALIZATION_SAFE_PAYLOAD_KEYS)
@@ -2832,6 +2921,11 @@ class CharacterGenerationAgent:
             *self.resolver.cases,
             *self.resolver.incidents,
             *self.story_repository.canon,
+            *(
+                (self.resolver.player_protagonist["id"],)
+                if self.resolver.player_protagonist is not None
+                else ()
+            ),
         }
 
     def _known_canon_source_types(self) -> Mapping[str, str]:
@@ -2842,6 +2936,9 @@ class CharacterGenerationAgent:
         source_types.update({source_id: "story" for source_id in self.story_repository.canon})
         source_types.update({source_id: "case" for source_id in self.resolver.cases})
         source_types.update({source_id: "incident" for source_id in self.resolver.incidents})
+        if self.resolver.player_protagonist is not None:
+            protagonist_id = self.resolver.player_protagonist["id"]
+            source_types[protagonist_id] = "player_protagonist"
         return source_types
 
     def _known_canon_source_aliases(self) -> Mapping[str, tuple[str, ...]]:
@@ -2874,6 +2971,17 @@ class CharacterGenerationAgent:
             add(source_id, record.get("name"))
         for source_id, record in self.story_repository.canon.items():
             add(source_id, record.get("title"), record.get("name"))
+        if self.resolver.player_protagonist is not None:
+            record = self.resolver.player_protagonist
+            add(
+                record["id"],
+                record.get("title"),
+                "玩家主角",
+                "主角",
+                "player protagonist",
+                "第零号出口主角",
+                record["id"],
+            )
         return {source_id: tuple(sorted(values)) for source_id, values in aliases.items()}
 
     @staticmethod
@@ -2886,11 +2994,10 @@ class CharacterGenerationAgent:
         known_source_ids: set[str] | frozenset[str] | None = None,
         known_source_aliases: Mapping[str, Sequence[str]] | None = None,
     ) -> None:
-        age_bounds = CharacterGenerationAgent._age_bounds(request)
         canon_age_supported = any(
             entry.source_id in source_ids
             and any(
-                support.casefold() in {"age", "age_range", "legal_age_status", "age_status"}
+                support.casefold() in {"legal_age_status", "age_status"}
                 for support in entry.supports
             )
             for entry in draft.canon_basis
@@ -2905,8 +3012,6 @@ class CharacterGenerationAgent:
                 "Draft age-preservation violation despite an explicit unspecified-age constraint: "
                 + ", ".join(age_violations)
             )
-        if draft.age is not None and age_bounds is not None and not age_bounds[0] <= draft.age <= age_bounds[1]:
-            raise AgentExecutionError(f"Draft age {draft.age} violates hard constraint {age_bounds[0]}-{age_bounds[1]}")
         if draft.faction_id is not None:
             if draft.faction_id not in source_ids or source_types.get(draft.faction_id) != "faction":
                 raise _grounding_failure(
@@ -2969,25 +3074,6 @@ class CharacterGenerationAgent:
         forbidden = [item for item in forbidden_terms if item and item in " ".join((*draft.new_design_elements, *draft.proposed_new_content))]
         if forbidden:
             raise AgentExecutionError(f"Draft proposes forbidden content: {', '.join(forbidden)}")
-
-    @staticmethod
-    def _age_bounds(request: CharacterDesignRequest) -> tuple[int, int] | None:
-        text = " ".join((*request.hard_constraints, request.brief))
-        return _age_bounds_from_text(text)
-
-
-def _age_bounds_from_text(text: str) -> tuple[int, int] | None:
-    """Extract an explicit numeric age range from the authoring request."""
-
-    match = re.search(r"(\d+)\s*[～至到\-]\s*(\d+)\s*岁?", text)
-    if match:
-        return int(match.group(1)), int(match.group(2))
-    match = re.search(r"(\d+)\s*岁左右", text)
-    if match:
-        value = int(match.group(1))
-        return value - 2, value + 2
-    return None
-
 
 class DeterministicCharacterGenerationModel:
     """Offline model used by tests, evals and the demo; no network required."""
@@ -3147,12 +3233,6 @@ class DeterministicCharacterGenerationModel:
             faction_contexts.get(selected_faction or "", prompt.runtime.affiliation_context),
             profile,
         )
-        age = 23 if "23" in brief else 22
-        age_range = "20-25"
-        age_bounds = _age_bounds_from_text(brief)
-        if age_bounds is not None:
-            age = (age_bounds[0] + age_bounds[1]) // 2
-            age_range = f"{age_bounds[0]}-{age_bounds[1]}"
         basis = [{"source_id": "world_rules", "supports": ["world_rules"]}]
         if selected_faction:
             basis.append({"source_id": selected_faction, "supports": ["faction_id", "occupation", "social_role"]})
@@ -3165,8 +3245,7 @@ class DeterministicCharacterGenerationModel:
             "status": "draft",
             "name": "顾澄",
             "canonical_character_id": None,
-            "age": age,
-            "age_range": age_range,
+            "legal_age_status": "unknown",
             "gender": "女性",
             "faction_id": selected_faction,
             "occupation": grounded_identity["occupation"] if grounded_identity else "临洲大学学生助理",

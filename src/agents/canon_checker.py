@@ -8,7 +8,7 @@ findings.  It never calls a model and never mutates the draft or repositories.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -56,6 +56,7 @@ class CanonFindingCode(str, Enum):
     EXISTING_CHARACTER_CONFLICT = "EXISTING_CHARACTER_CONFLICT"
     DUPLICATE_CHARACTER_CONCEPT = "DUPLICATE_CHARACTER_CONCEPT"
     HARD_CONSTRAINT_VIOLATION = "HARD_CONSTRAINT_VIOLATION"
+    LEGAL_AGE_STATUS_UNRESOLVED = "LEGAL_AGE_STATUS_UNRESOLVED"
     AMBIGUOUS_NEW_CANON = "AMBIGUOUS_NEW_CANON"
     INVALID_STORY_LINK = "INVALID_STORY_LINK"
     INVALID_FACTION_ROLE = "INVALID_FACTION_ROLE"
@@ -491,6 +492,7 @@ class CanonChecker:
         request: CharacterDesignRequest | None,
         *,
         system_owned_exact_values: Mapping[str, Sequence[Any]] | None = None,
+        checked_fields: frozenset[str] | None = None,
     ) -> Iterable[CanonFinding]:
         del request
         source_ids = {
@@ -508,6 +510,8 @@ class CanonChecker:
             source_ids,
             system_owned_exact_values=system_owned_exact_values,
         ):
+            if checked_fields is not None and field_path not in checked_fields:
+                continue
             code = (
                 CanonFindingCode.NEW_DESIGN_DECLARATION_MISSING
                 if not evidence_ids
@@ -530,11 +534,24 @@ class CanonChecker:
         request: CharacterDesignRequest | None = None,
         field_authorization_policy: FieldAuthorizationPolicy | None = None,
         bounded_canon_evidence: Sequence[BoundedGenerationEvidenceV1] = (),
+        existing_character_update_id: str | None = None,
+        existing_character_update_fields: Sequence[str] = (),
     ) -> CanonCheckReport:
         if not isinstance(draft, CharacterDraft):
             raise TypeError("draft must be a CharacterDraft")
         if request is not None and not isinstance(request, CharacterDesignRequest):
             raise TypeError("request must be a CharacterDesignRequest or None")
+        if existing_character_update_id is not None and (
+            not isinstance(existing_character_update_id, str)
+            or not existing_character_update_id
+        ):
+            raise ValueError("existing_character_update_id must be a non-empty ID")
+        if isinstance(existing_character_update_fields, (str, bytes, Mapping)) or not isinstance(
+            existing_character_update_fields, Sequence
+        ) or any(not isinstance(field, str) for field in existing_character_update_fields):
+            raise TypeError("existing_character_update_fields must be a sequence of field names")
+        if existing_character_update_id is None and existing_character_update_fields:
+            raise ValueError("update fields require an existing-character update target")
         if field_authorization_policy is not None and not isinstance(
             field_authorization_policy, FieldAuthorizationPolicy
         ):
@@ -554,15 +571,65 @@ class CanonChecker:
             raise ValueError(
                 "bounded Canon evidence requires its B1A field authorization policy"
             )
+        if existing_character_update_id is not None and field_authorization_policy is not None:
+            raise ValueError(
+                "existing-character updates cannot use new-character field authorization"
+            )
 
         findings: list[CanonFinding] = []
-        additional_source_ids: tuple[str, ...] = ()
+        check_draft = draft
+        if existing_character_update_id is not None:
+            if existing_character_update_id not in self.context.resolver.characters:
+                findings.append(
+                    self._finding(
+                        CanonFindingCode.INVALID_CANON_REFERENCE,
+                        FindingSeverity.ERROR,
+                        "canonical_character_id",
+                        "The existing Character update target does not exist in Canon.",
+                        (existing_character_update_id,),
+                    )
+                )
+            if draft.canonical_character_id != existing_character_update_id:
+                findings.append(
+                    self._finding(
+                        CanonFindingCode.INVALID_DRAFT_STATUS,
+                        FindingSeverity.ERROR,
+                        "canonical_character_id",
+                        "The CharacterDraft target ID does not match the existing Canon update target.",
+                    )
+                )
+            # Normal draft rules forbid canonical IDs because they validate new
+            # characters. This explicit mode verifies the target first, then
+            # excludes only that ID from the new-character collision rule.
+            check_draft = replace(draft, canonical_character_id=None)
+        additional_source_ids: tuple[str, ...] = (
+            (existing_character_update_id,)
+            if existing_character_update_id is not None
+            else ()
+        )
         if field_authorization_policy is None:
-            for rule in self._rules:
-                findings.extend(rule(draft, request))
+            for index, rule in enumerate(self._rules):
+                if index == len(self._rules) - 1 and existing_character_update_id is not None:
+                    findings.extend(
+                        self._check_existing_character_collision(
+                            check_draft,
+                            request,
+                            excluded_character_id=existing_character_update_id,
+                        )
+                    )
+                elif index == 1 and existing_character_update_id is not None:
+                    findings.extend(
+                        self._check_field_grounding(
+                            check_draft,
+                            request,
+                            checked_fields=frozenset(existing_character_update_fields),
+                        )
+                    )
+                else:
+                    findings.extend(rule(check_draft, request))
         else:
             structured_sources = self._structured_canon_field_sources(
-                draft,
+                check_draft,
                 field_authorization_policy,
                 evidence,
             )
@@ -582,30 +649,39 @@ class CanonChecker:
                 )
                 for field_name, source_ids in structured_sources.items()
             }
-            findings.extend(self._check_references(draft, request))
+            findings.extend(self._check_references(check_draft, request))
             findings.extend(
                 self._check_field_grounding(
-                    draft,
+                    check_draft,
                     request,
                     system_owned_exact_values=system_owned_exact_values,
                 )
             )
             findings.extend(
                 self._check_structured_canon_field_claims(
-                    draft,
+                    check_draft,
                     field_authorization_policy,
                     structured_sources,
                 )
             )
             findings.extend(
                 self._check_canon_support(
-                    draft,
+                    check_draft,
                     request,
                     structured_canon_field_sources=structured_sources,
                 )
             )
-            for rule in self._rules[3:]:
-                findings.extend(rule(draft, request))
+            for index, rule in enumerate(self._rules[3:], start=3):
+                if index == len(self._rules) - 1 and existing_character_update_id is not None:
+                    findings.extend(
+                        self._check_existing_character_collision(
+                            check_draft,
+                            request,
+                            excluded_character_id=existing_character_update_id,
+                        )
+                    )
+                else:
+                    findings.extend(rule(check_draft, request))
         ordered = self._deduplicate_and_sort(findings)
         summary = CanonCheckSummary(
             errors=sum(item.severity == FindingSeverity.ERROR for item in ordered),
@@ -625,7 +701,7 @@ class CanonChecker:
             draft.draft_id,
             status,
             ordered,
-            self._checked_source_ids(draft, additional_source_ids),
+            self._checked_source_ids(check_draft, additional_source_ids),
             summary,
         )
 
@@ -910,6 +986,14 @@ class CanonChecker:
                 "A minor draft claims a professional high-risk frontline occupation without a Canon-established exception.",
                 ("world_rules",),
             )
+        elif "RULE-024" in rules and self._unknown_age_frontline_occupation(draft):
+            yield self._finding(
+                CanonFindingCode.LEGAL_AGE_STATUS_UNRESOLVED,
+                FindingSeverity.WARNING,
+                "legal_age_status",
+                "Legal-age status is unknown for a professional high-risk frontline occupation; do not assume the character is an adult.",
+                ("world_rules",),
+            )
 
         for pattern in self.context.world_rules.get("forbidden_patterns", []):
             if not isinstance(pattern, str):
@@ -1073,13 +1157,16 @@ class CanonChecker:
         if request is None:
             return
         hard_text = " ".join((*request.hard_constraints, request.brief))
-        bounds = self._age_bounds(hard_text)
-        if bounds and draft.age is not None and not bounds[0] <= draft.age <= bounds[1]:
+        required_legal_age_status = self._requested_legal_age_status(hard_text)
+        if (
+            required_legal_age_status is not None
+            and draft.legal_age_status != required_legal_age_status
+        ):
             yield self._finding(
                 CanonFindingCode.HARD_CONSTRAINT_VIOLATION,
                 FindingSeverity.ERROR,
-                "age",
-                f"Draft age {draft.age} violates required range {bounds[0]}-{bounds[1]}.",
+                "legal_age_status",
+                "Draft legal_age_status does not match the explicit request.",
                 (request.request_id,),
             )
 
@@ -1158,6 +1245,8 @@ class CanonChecker:
         self,
         draft: CharacterDraft,
         request: CharacterDesignRequest | None,
+        *,
+        excluded_character_id: str | None = None,
     ) -> Iterable[CanonFinding]:
         del request
         if draft.canonical_character_id in self.context.resolver.characters:
@@ -1171,6 +1260,8 @@ class CanonChecker:
         draft_name = self._normalize(draft.name)
         draft_occupation = self._normalize(draft.occupation)
         for character_id, character in self.context.resolver.characters.items():
+            if character_id == excluded_character_id:
+                continue
             name = character.get("name", {})
             display_name = name.get("display_name", "") if isinstance(name, Mapping) else ""
             profile = character.get("basic_profile", {})
@@ -1204,6 +1295,11 @@ class CanonChecker:
         ):
             if source_id in registry:
                 return source_type
+        if (
+            source_id == "player_defined_protagonist"
+            and resolver.player_protagonist is not None
+        ):
+            return "player_protagonist"
         return None
 
     def _source_record(self, source_id: str) -> Mapping[str, Any] | None:
@@ -1219,6 +1315,8 @@ class CanonChecker:
             return self._toolbox._character_view(resolver.characters[source_id])
         if source_type == "story":
             return self.context.story_repository.canon[source_id]
+        if source_type == "player_protagonist":
+            return resolver.player_protagonist
         if source_type == "case":
             return resolver.cases[source_id]
         if source_type == "incident":
@@ -1475,7 +1573,13 @@ class CanonChecker:
 
     @classmethod
     def _minor_frontline_occupation(cls, draft: CharacterDraft) -> bool:
-        return draft.age is not None and draft.age < 18 and cls._contains_any(
+        return draft.legal_age_status == "minor" and cls._contains_any(
+            draft.occupation, _FRONTLINE_OCCUPATIONS
+        )
+
+    @classmethod
+    def _unknown_age_frontline_occupation(cls, draft: CharacterDraft) -> bool:
+        return draft.legal_age_status == "unknown" and cls._contains_any(
             draft.occupation, _FRONTLINE_OCCUPATIONS
         )
 
@@ -1968,15 +2072,13 @@ class CanonChecker:
         return None
 
     @staticmethod
-    def _age_bounds(text: str) -> tuple[int, int] | None:
-        match = re.search(r"(\d+)\s*[～至到\-]\s*(\d+)\s*岁?", text)
-        if match:
-            return int(match.group(1)), int(match.group(2))
-        match = re.search(r"(\d+)\s*岁左右", text)
-        if match:
-            value = int(match.group(1))
-            return value - 2, value + 2
-        return None
+    def _requested_legal_age_status(text: str) -> str | None:
+        match = re.search(
+            r"\blegal_age_status\s*[:=]\s*(minor|adult|unknown)\b",
+            text,
+            flags=re.IGNORECASE,
+        )
+        return match.group(1).lower() if match else None
 
     @staticmethod
     def _finding(

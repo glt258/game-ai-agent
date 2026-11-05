@@ -61,6 +61,9 @@ class OpenAIChatClient(ProviderChatClient):
             "response_format",
             "extra_headers",
             "tool_choice",
+            "max_tokens",
+            "max_completion_tokens",
+            "max_output_tokens",
         }
         if reserved & set(self.request_options):
             raise ValueError(
@@ -86,6 +89,7 @@ class OpenAIChatClient(ProviderChatClient):
         tools: Sequence[Mapping[str, Any]],
         timeout_seconds: float,
         response_contract: NegotiatedResponseContract = TEXT_NEGOTIATED_RESPONSE,
+        max_output_tokens: int | None = None,
         response_mode: str | None = None,
         tool_choice: str | None = None,
         thinking: str | None = None,
@@ -113,6 +117,10 @@ class OpenAIChatClient(ProviderChatClient):
                 "timeout": timeout_seconds,
             }
         )
+        if max_output_tokens is not None:
+            if isinstance(max_output_tokens, bool) or not isinstance(max_output_tokens, int) or max_output_tokens < 1:
+                raise ValueError("max_output_tokens must be a positive integer")
+            request["max_tokens"] = max_output_tokens
         if tools:
             request["tools"] = list(tools)
         if tool_choice is not None:
@@ -161,8 +169,37 @@ class OpenAIChatClient(ProviderChatClient):
             request["extra_headers"] = {
                 "x-opencode-session": context.provider_session_id,
             }
+        response_http_status: int | None = None
         try:
-            completion = self._client.chat.completions.create(**request)
+            completions = self._client.chat.completions
+            raw_create = getattr(
+                getattr(completions, "with_raw_response", None), "create", None
+            )
+            if callable(raw_create):
+                raw_response = raw_create(**request)
+                candidate_status = getattr(raw_response, "status_code", None)
+                if (
+                    isinstance(candidate_status, int)
+                    and not isinstance(candidate_status, bool)
+                    and 100 <= candidate_status <= 599
+                ):
+                    response_http_status = candidate_status
+                completion = raw_response.parse()
+            else:
+                completion = completions.create(**request)
+        except openai.APIResponseValidationError as error:
+            metadata = _safe_sdk_error_metadata(error)
+            status = response_http_status
+            if status is None:
+                candidate_status = getattr(getattr(error, "response", None), "status_code", None)
+                if isinstance(candidate_status, int) and not isinstance(candidate_status, bool):
+                    status = candidate_status
+            raise ProviderClientError(
+                "malformed_response",
+                retryable=False,
+                status_code=status,
+                provider_request_id=metadata["request_id"],
+            ) from None
         except openai.AuthenticationError:
             raise ProviderClientError(
                 "authentication", retryable=False, status_code=401
@@ -220,7 +257,14 @@ class OpenAIChatClient(ProviderChatClient):
             choice = completion.choices[0]
             message = choice.message
         except (AttributeError, IndexError, TypeError):
-            raise ProviderClientError("malformed_response", retryable=False) from None
+            raise ProviderClientError(
+                "malformed_response",
+                retryable=False,
+                status_code=response_http_status,
+                provider_request_id=safe_provider_metadata(
+                    getattr(completion, "_request_id", None)
+                ),
+            ) from None
         calls = tuple(
             ProviderToolCall(
                 id=getattr(call, "id", None),
@@ -243,4 +287,5 @@ class OpenAIChatClient(ProviderChatClient):
             finish_reason=choice.finish_reason,
             usage=usage,
             request_id=safe_provider_metadata(getattr(completion, "_request_id", None)),
+            http_status=response_http_status,
         )

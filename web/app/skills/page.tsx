@@ -1,5 +1,5 @@
-import {SkillPlayground} from "../../features/skill-playground/SkillPlayground";
+import {CombatDesigner} from "../../features/combat-designer/CombatDesigner";
 
 export default function SkillsPage() {
-  return <SkillPlayground />;
+  return <CombatDesigner />;
 }

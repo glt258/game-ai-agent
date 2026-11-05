@@ -74,3 +74,27 @@ htmlcov/
 /evals/results/character_skill_s2_shadow_compact_contract_v2_output_stepdown_o2_local_structure_compact_opencode_go_pro_case_13_run_01_v0.2.0.json
 /evals/results/character_skill_s2_shadow_compact_contract_v2_output_stepdown_o1_5_entry_only_opencode_go_pro_case_13_run_01_v0.3.0.json
 /evals/results/character_skill_s2_shadow_compact_contract_v2_output_stepdown_o2_minimal_guidance_opencode_go_pro_case_13_run_01_v0.3.0.json
+
+# Private repositories and local Canon data never enter the public framework history.
+/private/
+
+# Local runtime and review outputs are never an implicit source-code allowlist.
+# These rules do not remove already tracked files or material from Git history.
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+/artifacts/
+/audit-output/
+/output/
+/tmp/
+/test-results/
+/web/test-results/
+/web/playwright-report/
+# Retained private numeric response, used only by explicitly opted-in local replay.
+/tests/fixtures/combat_numeric_decision_replay.json

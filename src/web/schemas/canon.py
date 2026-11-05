@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
+
+from pydantic import Field
 
 from .common import WebModel
 
@@ -24,6 +26,8 @@ class CanonEntitySummaryDTO(WebModel):
     tags: list[str]
     relation_count: int
     visibility: Literal["public"]
+    playable: bool | None = None
+    rarity: str | None = None
 
 
 class CanonEntityListDTO(WebModel):
@@ -81,6 +85,7 @@ class CanonCharacterSectionDTO(WebModel):
     combat_role: str | None
     public_reputation: str | None
     tags: list[str]
+    profile: dict[str, Any] = Field(default_factory=dict)
 
 
 class CanonRegistrySectionDTO(WebModel):
@@ -134,6 +139,7 @@ class CanonEntityDetailDTO(WebModel):
     summary: str
     tags: list[str]
     visibility: Literal["public"]
+    source_fingerprint: str
     sections: CanonSectionsDTO
     relationships: list[CanonRelationshipDTO]
     provenance: list[CanonProvenanceDTO]

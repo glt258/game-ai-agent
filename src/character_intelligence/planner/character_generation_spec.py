@@ -27,9 +27,7 @@ from ..field_authorization import (
     FieldAuthorizationState,
 )
 from ..intent import (
-    ExplicitAgeRequirement,
     ExplicitGenderRequirement,
-    parse_explicit_age_requirement,
     parse_explicit_gender_requirement,
 )
 from ..naming_design import (
@@ -301,7 +299,6 @@ class ResolvedCharacterGenerationSpecV1:
     non_blocking_relationship_hints: tuple[object, ...] = ()
     naming_design: CharacterNamingDesignV1 | None = None
     gender_requirement: ExplicitGenderRequirement | None = None
-    age_requirement: ExplicitAgeRequirement | None = None
     requested_affiliation_id: str | None = None
 
     def __post_init__(self) -> None:
@@ -348,10 +345,6 @@ class ResolvedCharacterGenerationSpecV1:
             self.gender_requirement, ExplicitGenderRequirement
         ):
             raise TypeError("gender_requirement must be ExplicitGenderRequirement or None")
-        if self.age_requirement is not None and not isinstance(
-            self.age_requirement, ExplicitAgeRequirement
-        ):
-            raise TypeError("age_requirement must be ExplicitAgeRequirement or None")
         if self.requested_affiliation_id is not None:
             affiliation_id = _text(
                 self.requested_affiliation_id,
@@ -396,9 +389,6 @@ class ResolvedCharacterGenerationSpecV1:
             "naming_design": self.naming_design.to_dict() if self.naming_design else None,
             "gender_requirement": (
                 self.gender_requirement.to_dict() if self.gender_requirement else None
-            ),
-            "age_requirement": (
-                self.age_requirement.to_dict() if self.age_requirement else None
             ),
             "requested_affiliation_id": self.requested_affiliation_id,
         }
@@ -739,7 +729,6 @@ def freeze_resolved_character_generation_spec(
     hard = _strings(request.hard_constraints, "hard_requirements", sort=True)
     gender_text = "\n".join((request.brief, *request.hard_constraints))
     gender_requirement = parse_explicit_gender_requirement(gender_text)
-    age_requirement = parse_explicit_age_requirement(gender_text)
     planning_intents = (
         planning_context.intent,
         planning_context.plan_v1.parsed_intent,
@@ -756,17 +745,6 @@ def freeze_resolved_character_generation_spec(
             )
         hard = _strings(
             (*hard, gender_requirement.to_hard_requirement()),
-            "hard_requirements",
-            sort=True,
-        )
-    if age_requirement is not None:
-        if any(item.age_requirement != age_requirement for item in planning_intents):
-            raise _fail(
-                GenerationSpecValidationReason.INVALID_SPEC,
-                "explicit age requirement was not preserved through Planner context",
-            )
-        hard = _strings(
-            (*hard, age_requirement.to_hard_requirement()),
             "hard_requirements",
             sort=True,
         )
@@ -956,7 +934,6 @@ def freeze_resolved_character_generation_spec(
         ),
         naming_design=plan.naming_design,
         gender_requirement=gender_requirement,
-        age_requirement=age_requirement,
         requested_affiliation_id=expected_affiliation_id,
     )
     digest = _digest(draft.semantic_dict())

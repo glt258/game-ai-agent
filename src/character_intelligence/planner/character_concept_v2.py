@@ -48,23 +48,49 @@ class CharacterConceptSeedStatus(str, Enum):
 class CharacterConceptV2Error(ValueError):
     """Raised when concept search or selection violates its contract."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason_code: str = "concept_response_contract_invalid",
+        field_path: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+        self.field_path = field_path
+        self.response_format: str | None = None
+        self.failed_phase: str | None = None
+        self.model_invocations: tuple[object, ...] = ()
+
 
 def _text(value: object, field_name: str) -> str:
     if not isinstance(value, str) or not value.strip():
-        raise CharacterConceptV2Error(f"{field_name} must be a non-empty string")
+        raise CharacterConceptV2Error(
+            f"{field_name} must be a non-empty string",
+            reason_code="concept_field_invalid",
+            field_path=field_name,
+        )
     return value.strip()
 
 
 def _strings(value: object, field_name: str) -> tuple[str, ...]:
     if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
-        raise CharacterConceptV2Error(f"{field_name} must be an array of strings")
+        raise CharacterConceptV2Error(
+            f"{field_name} must be an array of strings",
+            reason_code="concept_field_invalid",
+            field_path=field_name,
+        )
     result: list[str] = []
     for item in value:
         cleaned = _text(item, f"{field_name}[]")
         if cleaned not in result:
             result.append(cleaned)
     if not result:
-        raise CharacterConceptV2Error(f"{field_name} must not be empty")
+        raise CharacterConceptV2Error(
+            f"{field_name} must not be empty",
+            reason_code="concept_field_invalid",
+            field_path=field_name,
+        )
     return tuple(result)
 
 

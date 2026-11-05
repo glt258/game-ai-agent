@@ -13,6 +13,7 @@ from agents import (
     AgentPrompt,
     ConversationMessage,
     ModelInvocationAudit,
+    ModelMalformedResponseError,
     ModelTurn,
     NpcCharacterView,
     NpcRuntimeView,
@@ -247,8 +248,22 @@ def run_concept_search_v2(
     model: AgentModel,
 ) -> ConceptSearchResult:
     prompt = build_concept_search_prompt(context)
-    turn = model.generate(prompt)
-    seeds = validate_character_concept_search_response(_structured_output(turn))
+    try:
+        turn = model.generate(prompt)
+    except ModelMalformedResponseError as error:
+        error.phase = "concept_search"
+        error.response_format = prompt.response_format
+        raise
+    try:
+        seeds = validate_character_concept_search_response(_structured_output(turn))
+    except CharacterConceptV2Error as error:
+        _attach_response_failure_context(
+            error,
+            prompt=prompt,
+            turn=turn,
+            failed_phase="concept_search",
+        )
+        raise
     distinct_axes = tuple(
         axis
         for axis in (
@@ -279,16 +294,32 @@ def run_concept_selector_v2(
 ) -> ConceptSelectionResult:
     valid_seeds = validate_concept_seed_set(seeds)
     prompt = build_concept_selector_prompt(context, valid_seeds)
-    turn = model.generate(prompt)
-    selection = validate_character_concept_selection(
-        _structured_output(turn), valid_seeds
-    )
-    selected_seed = next(
-        seed for seed in valid_seeds if seed.concept_id == selection.selected_concept_id
-    )
-    selected = selected_seed.with_status(CharacterConceptSeedStatus.SELECTED)
-    if selected.to_provider_dict() != selected_seed.to_provider_dict():
-        raise CharacterConceptV2Error("Selector altered the selected seed")
+    try:
+        turn = model.generate(prompt)
+    except ModelMalformedResponseError as error:
+        error.phase = "selector"
+        error.response_format = prompt.response_format
+        raise
+    try:
+        selection = validate_character_concept_selection(
+            _structured_output(turn), valid_seeds
+        )
+        selected_seed = next(
+            seed
+            for seed in valid_seeds
+            if seed.concept_id == selection.selected_concept_id
+        )
+        selected = selected_seed.with_status(CharacterConceptSeedStatus.SELECTED)
+        if selected.to_provider_dict() != selected_seed.to_provider_dict():
+            raise CharacterConceptV2Error("Selector altered the selected seed")
+    except CharacterConceptV2Error as error:
+        _attach_response_failure_context(
+            error,
+            prompt=prompt,
+            turn=turn,
+            failed_phase="selector",
+        )
+        raise
     return ConceptSelectionResult(
         seeds=valid_seeds,
         selection=selection,
@@ -334,6 +365,34 @@ def _structured_output(turn: ModelTurn) -> object:
         return json.loads(turn.text)
     except json.JSONDecodeError as error:
         raise CharacterConceptV2Error("Concept model returned malformed JSON") from error
+
+
+def _attach_response_failure_context(
+    error: CharacterConceptV2Error,
+    *,
+    prompt: AgentPrompt,
+    turn: ModelTurn,
+    failed_phase: str,
+) -> None:
+    """Keep the rejected response's contract and invocation audit on the error."""
+
+    error.response_format = prompt.response_format
+    error.failed_phase = failed_phase
+    if error.field_path:
+        field_path = error.field_path.removesuffix("[]")
+        if failed_phase == "concept_search" and not field_path.startswith("concepts"):
+            field_path = f"concepts[*].{field_path}"
+        elif failed_phase == "selector" and not field_path.startswith("selection"):
+            field_path = f"selection.{field_path}"
+        error.field_path = field_path
+    elif failed_phase == "concept_search":
+        error.field_path = "concepts"
+    else:
+        error.field_path = "selection"
+    if isinstance(turn, ModelTurn) and isinstance(
+        turn.invocation, ModelInvocationAudit
+    ):
+        error.model_invocations = (turn.invocation,)
 
 
 def _prompt(

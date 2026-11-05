@@ -151,65 +151,6 @@ class ExplicitGenderRequirement:
 
 
 @dataclass(frozen=True)
-class ExplicitAgeRequirement:
-    """A user-stated exact age or bounded age range for the generated character."""
-
-    preferred_age: int
-    minimum_age: int
-    maximum_age: int
-    approximate: bool = False
-
-    def __post_init__(self) -> None:
-        for field_name in ("preferred_age", "minimum_age", "maximum_age"):
-            value = getattr(self, field_name)
-            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 150:
-                raise ValueError(f"{field_name} must be an integer from 0 through 150")
-        if self.minimum_age > self.maximum_age:
-            raise ValueError("minimum_age must not exceed maximum_age")
-        if not self.minimum_age <= self.preferred_age <= self.maximum_age:
-            raise ValueError("preferred_age must fall within the requested age range")
-        if not isinstance(self.approximate, bool):
-            raise TypeError("approximate must be a boolean")
-
-    def satisfied_by(self, value: int | None) -> bool:
-        """Return whether a generated exact age satisfies the user range."""
-
-        return (
-            isinstance(value, int)
-            and not isinstance(value, bool)
-            and self.minimum_age <= value <= self.maximum_age
-        )
-
-    def to_dict(self) -> dict[str, int | bool]:
-        return {
-            "preferred_age": self.preferred_age,
-            "minimum_age": self.minimum_age,
-            "maximum_age": self.maximum_age,
-            "approximate": self.approximate,
-        }
-
-    @classmethod
-    def from_mapping(cls, payload: Mapping[str, Any]) -> "ExplicitAgeRequirement":
-        if not isinstance(payload, Mapping):
-            raise TypeError("ExplicitAgeRequirement must be a mapping")
-        expected = {"preferred_age", "minimum_age", "maximum_age", "approximate"}
-        if set(payload) != expected:
-            raise ValueError("ExplicitAgeRequirement has missing or unsupported fields")
-        return cls(
-            preferred_age=payload["preferred_age"],
-            minimum_age=payload["minimum_age"],
-            maximum_age=payload["maximum_age"],
-            approximate=payload["approximate"],
-        )
-
-    def to_hard_requirement(self) -> str:
-        return (
-            "Explicit age requirement: CharacterDraft.age must be between "
-            f"{self.minimum_age} and {self.maximum_age}; preferred age is {self.preferred_age}."
-        )
-
-
-@dataclass(frozen=True)
 class CharacterDesignIntent:
     """A stable, serializable, advisory interpretation of a natural-language brief.
 
@@ -230,7 +171,6 @@ class CharacterDesignIntent:
     element: str | None = None
     raw_request: str = ""
     gender_requirement: ExplicitGenderRequirement | None = None
-    age_requirement: ExplicitAgeRequirement | None = None
     combat_role_profile: CombatRoleProfile | None = None
     requested_affiliation_id: str | None = None
 
@@ -255,10 +195,6 @@ class CharacterDesignIntent:
             self.gender_requirement, ExplicitGenderRequirement
         ):
             raise TypeError("gender_requirement must be ExplicitGenderRequirement or None")
-        if self.age_requirement is not None and not isinstance(
-            self.age_requirement, ExplicitAgeRequirement
-        ):
-            raise TypeError("age_requirement must be ExplicitAgeRequirement or None")
         if self.requested_affiliation_id is not None:
             if not isinstance(self.requested_affiliation_id, str) or not self.requested_affiliation_id.strip():
                 raise ValueError("requested_affiliation_id must be a non-empty string or None")
@@ -301,8 +237,6 @@ class CharacterDesignIntent:
         }
         if self.gender_requirement is not None:
             result["gender_requirement"] = self.gender_requirement.to_dict()
-        if self.age_requirement is not None:
-            result["age_requirement"] = self.age_requirement.to_dict()
         return result
 
     @classmethod
@@ -326,9 +260,6 @@ class CharacterDesignIntent:
         gender_raw = payload.get("gender_requirement")
         if gender_raw is not None and not isinstance(gender_raw, Mapping):
             raise TypeError("CharacterDesignIntent.gender_requirement must be a mapping or None")
-        age_raw = payload.get("age_requirement")
-        if age_raw is not None and not isinstance(age_raw, Mapping):
-            raise TypeError("CharacterDesignIntent.age_requirement must be a mapping or None")
         return cls(
             role_type=payload.get("role_type", "character"),
             rarity=payload.get("rarity"),
@@ -341,11 +272,6 @@ class CharacterDesignIntent:
             gender_requirement=(
                 ExplicitGenderRequirement.from_mapping(gender_raw)
                 if gender_raw is not None
-                else None
-            ),
-            age_requirement=(
-                ExplicitAgeRequirement.from_mapping(age_raw)
-                if age_raw is not None
                 else None
             ),
             combat_role_profile=profile,

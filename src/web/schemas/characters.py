@@ -94,18 +94,30 @@ class RelationshipDTO(WebModel):
     type: str | None = None
 
 
+class CharacterWeaponDesignDTO(WebModel):
+    name: str
+    form: str
+    category: str
+    operation: str
+    combat_expression: str
+    special_properties: str
+    character_connection: str
+    limitations: str
+    design_status: Literal["UNREVIEWED", "CONFIRMED"] = "UNREVIEWED"
+
+
 class CharacterDraftDTO(WebModel):
     draft_id: str
     status: str
     name: str
     canonical_character_id: str | None = None
-    age: int | None = None
-    age_range: str | None = None
+    legal_age_status: Literal["minor", "adult", "unknown"] = "unknown"
     gender: str | None = None
     faction_id: str | None = None
     occupation: str
     social_role: str
     combat_role_profile: CombatRoleProfileDTO
+    weapon_design: CharacterWeaponDesignDTO | None = None
     design_pitch: str
     personality: list[str]
     background: str
@@ -119,6 +131,95 @@ class CharacterDraftDTO(WebModel):
     constraint_notes: list[str]
     story_link: StoryLinkDTO | None = None
     proposed_new_content: list[str]
+
+
+class ProposalFieldIssueDTO(WebModel):
+    field_path: str
+    code: str
+    expected_type: str | None = None
+
+
+class CharacterEditProposalHistoryDTO(WebModel):
+    proposal_id: str
+    request: str
+    scope: list[str] = Field(default_factory=list)
+    suggested_changes: dict[str, Any] = Field(default_factory=dict)
+    proposal_only_changes: dict[str, Any] = Field(default_factory=dict)
+    field_decisions: dict[str, Literal["PENDING", "ACCEPTED", "REJECTED"]] = Field(
+        default_factory=dict
+    )
+    decision: Literal["PENDING", "ACCEPTED", "REJECTED"] = "PENDING"
+    created_at: str
+    naming_intent: Literal["NEW", "REDESIGN", "POLISH"] | None = None
+    original_name: str | None = None
+    name_candidates: list[dict[str, Any]] = Field(default_factory=list)
+    naming_warnings: list[str] = Field(default_factory=list)
+    name_edits: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class CharacterEditRevisionHistoryDTO(WebModel):
+    revision: int = Field(ge=1)
+    saved_at: str
+    accepted_changes: dict[str, Any] = Field(default_factory=dict)
+    proposal_only_changes: dict[str, Any] = Field(default_factory=dict)
+
+
+class CharacterEditFormalUpdateDTO(WebModel):
+    status: Literal["PENDING", "APPLIED", "FAILED"]
+    attempt_id: str
+    source_fingerprint_before: str = Field(pattern=r"^[a-f0-9]{64}$")
+    patch_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    source_fingerprint_after: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    updated_fields: list[str] = Field(default_factory=list)
+    canon_status: Literal["NOT_RUN", "PASSED", "WARNING"] = "NOT_RUN"
+    error_code: str | None = None
+    updated_at: str
+
+
+class CharacterDraftEditContextDTO(WebModel):
+    target_character_id: str
+    target_name: str
+    source_fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+    accepted_changes: dict[str, Any] = Field(default_factory=dict)
+    proposal_only_changes: dict[str, Any] = Field(default_factory=dict)
+    ai_history: list[CharacterEditProposalHistoryDTO] = Field(default_factory=list)
+    revision_history: list[CharacterEditRevisionHistoryDTO] = Field(default_factory=list)
+    formal_update: CharacterEditFormalUpdateDTO | None = None
+
+
+class CharacterDraftProposalDTO(WebModel):
+    draft_id: str
+    proposal_version: Literal["character_draft_proposal_v1"]
+    mode: Literal["NEW_CHARACTER", "EXISTING_CHARACTER_EDIT"] = "NEW_CHARACTER"
+    generation_status: Literal["GENERATED_DRAFT", "REJECTED"] | None = None
+    review_status: Literal["REVIEW_REQUIRED", "VALIDATED", "REJECTED"]
+    canon_status: Literal["NOT_RUN", "PASSED", "WARNING", "FAILED"]
+    edit_context: CharacterDraftEditContextDTO | None = None
+    frozen_name: str | None = None
+    name: str | None = None
+    legal_age_status: Literal["minor", "adult", "unknown"] = "unknown"
+    gender: str | None = None
+    playable: bool | None = None
+    rarity: Literal["A", "S"] | None = None
+    faction_id: str | None = None
+    combat_role_profile: CombatRoleProfileDTO = Field(default_factory=CombatRoleProfileDTO)
+    weapon_design: CharacterWeaponDesignDTO | None = None
+    occupation: str | None = None
+    social_role: str | None = None
+    design_pitch: str | None = None
+    personality: list[str] = Field(default_factory=list)
+    background: str | None = None
+    story_hook: str | None = None
+    ability_concept: str | None = None
+    knowledge_scope: str | None = None
+    relationship_ideas: list[str] = Field(default_factory=list)
+    visual_direction: str | None = None
+    missing_fields: list[str] = Field(default_factory=list)
+    optional_missing_fields: list[str] = Field(default_factory=list)
+    field_issues: list[ProposalFieldIssueDTO] = Field(default_factory=list)
+    unmapped_fields: dict[str, Any] = Field(default_factory=dict)
+    normalized_fields: list[str] = Field(default_factory=list)
+    new_design_fields: list[str] = Field(default_factory=list)
 
 
 class CharacterIntentDTO(WebModel):
@@ -225,10 +326,29 @@ class CharacterGenerationResponseDTO(WebModel):
     raw_data: RawCharacterResultDTO
 
 
+class CharacterGenerationProposalResponseDTO(WebModel):
+    schema_version: Literal["web-character-generation-proposal/0.1"]
+    status: Literal["review_required", "rejected"]
+    request: CharacterGenerationRequestDTO
+    proposal: CharacterDraftProposalDTO
+    plan: CharacterPlanDTO | None
+    validators: list[ValidatorResultDTO]
+    model_invocations: list[ModelInvocationDTO]
+    usage_summary: ModelUsageSummaryDTO
+    pipeline: list[PipelineStepDTO]
+    audit: dict[str, Any]
+
+
 __all__ = [
     "CANONICAL_COMBAT_ROLES",
     "CanonBasisDTO",
     "CharacterGenerationRequestDTO",
+    "CharacterEditProposalHistoryDTO",
+    "CharacterEditFormalUpdateDTO",
+    "CharacterEditRevisionHistoryDTO",
+    "CharacterDraftProposalDTO",
+    "CharacterDraftEditContextDTO",
+    "CharacterGenerationProposalResponseDTO",
     "CharacterGenerationResponseDTO",
     "CharacterPlanDTO",
     "CombatDTO",

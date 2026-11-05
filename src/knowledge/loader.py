@@ -52,6 +52,11 @@ def load_canon(data_dir: Resource | str | None = None) -> dict[str, Any]:
         "characters": _records(
             load_yaml(join_resource(root, "characters", "characters.yaml")), "characters"
         ),
+        "player_protagonist": load_yaml(
+            join_resource(root, "characters", "player_protagonist.yaml")
+        )
+        if join_resource(root, "characters", "player_protagonist.yaml").is_file()
+        else None,
         "lore": _records(load_yaml(join_resource(root, "lore", "lore.yaml")), "lore"),
         # Keep the complete policy document: resolver validation needs its vocabulary.
         "knowledge_rules": load_yaml(join_resource(root, "knowledge", "knowledge_rules.yaml")),

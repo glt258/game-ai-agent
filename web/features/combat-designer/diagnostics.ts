@@ -1,0 +1,683 @@
+import type {CombatSkillKitGenerationRunV2, CombatSkillSlotV2} from "../../lib/api/types";
+
+export type RepairCenterSection = "open" | "automatic" | "gaps" | "history";
+export type RepairCenterStatus =
+  | "REQUESTED"
+  | "SUGGESTED"
+  | "AWAITING_ACCEPTANCE"
+  | "STALE"
+  | "APPLIED"
+  | "REVALIDATED"
+  | "REVALIDATION_FAILED"
+  | "REJECTED";
+
+export type DiagnosticTarget = {
+  kind: "skill" | "action" | "condition" | "constellation" | "number" | "task";
+  source: "stage_b" | "stage_c" | "authoring" | "task";
+  slot?: CombatSkillSlotV2;
+  index?: number;
+  fieldPath?: string;
+};
+
+export type RepairDiagnostic = {
+  id: string;
+  title: string;
+  explanation: string;
+  possibleCause: string;
+  draftImpact: string;
+  severity: "ERROR" | "GAP" | "INFO";
+  scope: "FAILED_PROPOSAL" | "CURRENT_DRAFT" | "SYSTEM" | "MECHANISM_GAP" | "REPAIR_HISTORY";
+  target: DiagnosticTarget;
+  suggestedActions: string[];
+  repairEligibility: "AI_SKILL" | "MANUAL_STAGE_B" | "MANUAL_AUTHORING" | "MANUAL_STAGE_C" | "SYSTEM_ONLY" | "NONE";
+  repairStatus: string;
+  autoRepairReason: string;
+  technicalDetails: Record<string, unknown>;
+};
+
+export type RepairDiagnosticGroup = {
+  id: string;
+  title: string;
+  summary: string;
+  possibleCause: string;
+  issueIds: string[];
+};
+
+export type CurrentDraftValidation = {
+  contract: "combat_authoring_draft_v1";
+  status: "PASSED" | "INCOMPLETE";
+  revision: number;
+  issues: Array<{field_path: string; rule_code: string; message: string}>;
+};
+
+export type RepairCenterModel = {
+  issues: RepairDiagnostic[];
+  groups: RepairDiagnosticGroup[];
+  history: RepairDiagnostic[];
+  hasSystemFailure: boolean;
+};
+
+const SLOT_LABELS: Record<CombatSkillSlotV2, string> = {
+  basic_attack: "普通攻击",
+  passive: "被动技能",
+  e: "E 技能",
+  q: "Q 技能",
+  support: "Support 支援技能",
+  r: "R 技能",
+};
+
+const FIELD_LABELS: Record<string, string> = {
+  skills: "技能组",
+  basic_attack: "普通攻击",
+  passive: "被动技能",
+  e: "E 技能",
+  q: "Q 技能",
+  support: "Support 支援技能",
+  r: "R 技能",
+  actions: "技能动作",
+  conditions: "触发条件",
+  resource_gain: "资源获取",
+  resource_spend: "资源消耗",
+  kind_ref: "资源类型",
+  reference_id: "关联资源或状态",
+  constellations: "命座",
+  values: "数值参数",
+  growth_curve_overrides: "成长曲线",
+  anchors: "成长锚点",
+  character_id: "角色关联",
+  display_name: "角色名称",
+  schema_version: "技能数据格式",
+  source_fingerprint: "角色资料版本",
+  name: "名称",
+  description: "描述",
+  trigger: "触发方式",
+  input_type: "输入方式",
+  target: "作用目标",
+  detail: "效果说明",
+  unit: "数值单位",
+  states: "状态效果",
+  state_id: "状态标识",
+  resource_id: "资源标识",
+  operation: "效果操作",
+  mechanic_program: "机制执行定义",
+  feature_bindings: "机制关联证据",
+  rules: "机制规则",
+  operation_ids: "机制操作关联",
+  acceptance_expectation_ids: "验证目标",
+};
+
+const RULE_EXPLANATIONS: Record<string, {title: string; explanation: string; cause: string}> = {
+  FIELD_REQUIRED: {
+    title: "缺少必需内容",
+    explanation: "当前技能设计少了一项必需内容，因此系统无法按本阶段的规则继续校验。",
+    cause: "可能是生成结果漏掉了该项，也可能是生成阶段与校验契约不一致；现有信息不足以确认具体原因。",
+  },
+  FIELD_NOT_ALLOWED: {
+    title: "配置位置与技能格式不匹配",
+    explanation: "这项配置出现在当前技能格式不接受的位置。原提案没有被应用。",
+    cause: "可能是输出使用了其他阶段的字段结构，或该动作类型不支持此配置；需要结合实际字段和响应契约判断。",
+  },
+  SCHEMA_RULE_NOT_CLASSIFIED: {
+    title: "技能数据结构暂时无法归类",
+    explanation: "技能数据没有满足当前结构约束，但系统没有足够证据解释具体业务原因。",
+    cause: "原因尚未确认。请查看安全技术详情或由系统侧检查响应契约。",
+  },
+  FIELD_TYPE_STRING: {
+    title: "内容类型不符合要求",
+    explanation: "此处需要填写文本内容。",
+    cause: "可能是模型返回了不符合当前字段类型的数据；需要按实际字段修正。",
+  },
+  FIELD_TYPE_NUMBER: {
+    title: "数值格式不符合要求",
+    explanation: "此处需要有效数值，当前内容无法按数值规则校验。",
+    cause: "可能是数值格式错误，或字段与当前阶段的数值契约不匹配。",
+  },
+  FIELD_TYPE_OBJECT: {
+    title: "技能结构不完整",
+    explanation: "此处需要一组有明确字段的内容，当前结构无法通过校验。",
+    cause: "可能是输出遗漏了结构层级；现有诊断不能确认应补入哪些业务内容。",
+  },
+  FIELD_TYPE_LIST: {
+    title: "动作或条件列表格式不符合要求",
+    explanation: "此处需要按顺序组织的动作或条件列表。",
+    cause: "可能是输出把单项内容放在了列表字段，或列表结构与当前契约不一致。",
+  },
+  FIELD_VALUE_NOT_ALLOWED: {
+    title: "选项不在支持范围内",
+    explanation: "当前选项不属于此字段允许的取值。",
+    cause: "可能是模型使用了未支持的动作类型或枚举值。",
+  },
+};
+
+const AUTOMATIC_REPAIR_REASONS: Record<string, string> = {
+  PROVIDER_OR_INTERNAL_FAILURE_NOT_REPAIRABLE: "这是 Provider 或系统运行故障，不属于可安全改写的模型结构错误，因此自动修复未启动。",
+  LEGACY_RUN_NOT_AUTHORIZED: "该任务使用旧版流程，历史任务没有授权自动纠错，因此未发起额外调用。",
+  AUTO_REPAIR_LIMIT_REACHED: "本阶段已达到自动纠错次数上限，没有继续调用模型。",
+  CANCELLED_BEFORE_REPAIR: "任务在自动纠错调用前被取消，没有发起额外调用。",
+  AUTO_REPAIR_ARTIFACT_STORE_UNAVAILABLE: "本机加密响应不可用，系统没有原始失败内容可供安全修复。",
+  AUTO_REPAIR_INTERNAL_ERROR: "自动纠错流程发生内部错误，系统保留了原始失败状态。",
+};
+
+type PathToken = {kind: "field"; value: string} | {kind: "index"; value: number};
+
+function parseFieldPath(path: string): PathToken[] {
+  const tokens: PathToken[] = [];
+  const expression = /([A-Za-z_][A-Za-z0-9_-]*)|\[(\d+)\]/g;
+  for (const match of path.matchAll(expression)) {
+    if (match[1]) tokens.push({kind: "field", value: match[1]});
+    else if (match[2]) tokens.push({kind: "index", value: Number(match[2])});
+  }
+  return tokens;
+}
+
+function fieldLabel(field: string): string | null {
+  return FIELD_LABELS[field] ?? null;
+}
+
+function firstField(tokens: PathToken[], value: string): number {
+  return tokens.findIndex((token) => token.kind === "field" && token.value === value);
+}
+
+function stageBRepairSource(run: CombatSkillKitGenerationRunV2): DiagnosticTarget["source"] {
+  const responseContract = typeof run.error?.details.response_contract === "string"
+    ? run.error.details.response_contract
+    : null;
+  if (responseContract === "combat_skillkit_authoring_ir_v1" || responseContract === "combat_authoring_skill_ir_v1") {
+    return "authoring";
+  }
+  if (responseContract === "combat_skillkit_skill_ir_v2" || (!responseContract && run.pipeline_version === 3)) {
+    return "stage_b";
+  }
+  return "task";
+}
+
+function targetForPath(path: string, run: CombatSkillKitGenerationRunV2): {
+  target: DiagnosticTarget;
+  location: string;
+} {
+  const tokens = parseFieldPath(path);
+  const skillRoot = firstField(tokens, "skills");
+  const stage = run.current_stage;
+  const isProductDraftPath = run.workflow_mode === "product_workbench_vnext"
+    && ["skills", "numeric", "core_concept"].includes(tokens[0]?.kind === "field" ? tokens[0].value : "");
+  const source: DiagnosticTarget["source"] = isProductDraftPath
+    ? "authoring"
+    : stage === "numeric_constellations"
+      ? "stage_c"
+      : stage === "skill_mechanics"
+        ? stageBRepairSource(run)
+        : "task";
+
+  if (skillRoot >= 0) {
+    const slotToken = tokens[skillRoot + 1];
+    const slot = slotToken?.kind === "field" && slotToken.value in SLOT_LABELS
+      ? slotToken.value as CombatSkillSlotV2
+      : undefined;
+    const slotLabel = slot ? SLOT_LABELS[slot] : "技能组";
+    const actionsIndex = firstField(tokens, "actions");
+    const conditionsIndex = firstField(tokens, "conditions");
+    if (actionsIndex >= 0 && tokens[actionsIndex + 1]?.kind === "index") {
+      const index = (tokens[actionsIndex + 1] as Extract<PathToken, {kind: "index"}>).value;
+      const suffix = tokens.slice(actionsIndex + 2).flatMap((token) => {
+        if (token.kind === "index") return [`第 ${token.value + 1} 项`];
+        const label = fieldLabel(token.value);
+        return label && token.value !== slot ? [label] : [];
+      });
+      return {
+        target: {kind: "action", source, slot, index, fieldPath: path},
+        location: `${slotLabel} · 第 ${index + 1} 个动作${suffix.length ? ` · ${suffix.join(" · ")}` : ""}`,
+      };
+    }
+    if (conditionsIndex >= 0 && tokens[conditionsIndex + 1]?.kind === "index") {
+      const index = (tokens[conditionsIndex + 1] as Extract<PathToken, {kind: "index"}>).value;
+      return {
+        target: {kind: "condition", source, slot, index, fieldPath: path},
+        location: `${slotLabel} · 第 ${index + 1} 个触发条件`,
+      };
+    }
+    const knownSuffix = tokens.slice(skillRoot + 2).flatMap((token) => {
+      if (token.kind === "index") return [`第 ${token.value + 1} 项`];
+      const label = fieldLabel(token.value);
+      return label ? [label] : [];
+    });
+    return {
+      target: {kind: "skill", source, slot, fieldPath: path},
+      location: `${slotLabel}${knownSuffix.length ? ` · ${knownSuffix.join(" · ")}` : ""}`,
+    };
+  }
+
+  const constellationIndex = firstField(tokens, "constellations");
+  if (constellationIndex >= 0) {
+    const indexToken = tokens[constellationIndex + 1];
+    const index = indexToken?.kind === "index" ? indexToken.value : undefined;
+    const label = index === undefined ? "命座" : `C${index + 1} 命座`;
+    return {
+      target: {kind: "constellation", source, index, fieldPath: path},
+      location: label,
+    };
+  }
+
+  const valuesIndex = firstField(tokens, "values");
+  if (valuesIndex >= 0 || /(^|\.)(numeric|values)(\.|\[|$)/.test(path)) {
+    return {
+      target: {kind: "number", source, index: undefined, fieldPath: path},
+      location: "数值与成长参数",
+    };
+  }
+
+  const root = tokens.find((token): token is Extract<PathToken, {kind: "field"}> => token.kind === "field");
+  const rootLabel = root ? fieldLabel(root.value) : null;
+  if (rootLabel && ["character_id", "display_name", "schema_version", "source_fingerprint"].includes(root!.value)) {
+    return {
+      target: {kind: "task", source: "task", fieldPath: path},
+      location: `角色与响应关联信息 · ${rootLabel}`,
+    };
+  }
+  return {target: {kind: "task", source: "task", fieldPath: path}, location: "任务响应结构"};
+}
+
+function isSystemFailure(run: CombatSkillKitGenerationRunV2): boolean {
+  const code = run.error?.code ?? "";
+  const reason = run.error?.reason_code ?? "";
+  const failureCategory = typeof run.error?.details.failure_category === "string"
+    ? run.error.details.failure_category
+    : "";
+  return /INTERNAL_ERROR|ROUTE|DISPATCH|CONTRACT_MISMATCH|VALIDATOR_INTERNAL/i.test(`${code} ${reason}`)
+    || failureCategory === "system";
+}
+
+function ruleExplanation(ruleCode: string | null, path: string, location: string): {
+  title: string;
+  explanation: string;
+  cause: string;
+} {
+  if (ruleCode === "FIELD_REQUIRED" && location.includes("资源")) {
+    return {
+      title: "缺少资源引用",
+      explanation: `${location}缺少必需的资源类型引用。请从角色已定义的资源中选择，并重新校验。`,
+      cause: "可能是动作类型与资源配置不匹配，或引用在响应中遗漏；现有信息不足以确认是哪一种。",
+    };
+  }
+  if (ruleCode === "FIELD_REQUIRED" && location.includes("命座")) {
+    return {
+      title: "命座内容不完整",
+      explanation: `${location}缺少必需内容；数值提案没有因此覆盖已有草稿。`,
+      cause: "可能是命座名称或效果内容遗漏；应按实际设计补全后重新校验。",
+    };
+  }
+  if (ruleCode === "FIELD_REQUIRED" && location.includes("动作")) {
+    return {
+      title: "技能动作缺少必需内容",
+      explanation: `${location}缺少当前动作所需内容，系统无法按本阶段的规则继续校验。`,
+      cause: "可能是动作输出不完整，也可能是动作类型与对应字段不匹配；根因尚未确认。",
+    };
+  }
+  if (ruleCode && RULE_EXPLANATIONS[ruleCode]) return RULE_EXPLANATIONS[ruleCode];
+  if (ruleCode?.includes("REFERENCE")) {
+    return {
+      title: "资源或状态引用未能匹配",
+      explanation: `${location} 中的引用无法与当前角色已定义的资源或状态对应。原提案没有被应用。`,
+      cause: "可能是引用标识与角色定义不一致；需要用已定义资源或状态重新选择，并重新校验。",
+    };
+  }
+  if (ruleCode?.includes("CONSTELLATION") || path.includes("constellations")) {
+    return {
+      title: "命座结构需要检查",
+      explanation: "命座内容没有通过当前数值阶段的结构校验；其他已保存内容没有因此被覆盖。",
+      cause: "可能是命座标识、效果内容或数值结构不完整；请查看具体定位后再修改。",
+    };
+  }
+  return {
+    title: "技能数据出现了暂时无法归类的结构问题",
+    explanation: "系统无法从已保存的诊断信息安全判断具体业务原因。原有草稿保持不变。",
+    cause: "原因尚未确认。请查看定位信息和安全技术详情；不要据此删除有效技能或机制。",
+  };
+}
+
+function autoRepairStatus(run: CombatSkillKitGenerationRunV2): {status: string; reason: string} {
+  const details = run.error?.details ?? {};
+  const status = typeof details.automatic_repair_status === "string"
+    ? details.automatic_repair_status
+    : "NOT_ATTEMPTED";
+  const reasonCode = typeof details.automatic_repair_reason === "string"
+    ? details.automatic_repair_reason
+    : status === "FAILED" ? "ATTEMPTED_FAILED" : "NOT_RECORDED";
+  if (status === "SUCCEEDED") return {status: "已尝试并通过阶段校验", reason: "自动纠错结果已通过该阶段的严格结构校验；机制执行仍需单独验证。"};
+  if (status === "FAILED") return {status: "已尝试，但仍未通过校验", reason: "系统已用完本阶段允许的一次自动纠错；失败提案未覆盖原有草稿。"};
+  if (status === "IN_PROGRESS") return {status: "执行中", reason: "系统已为本阶段保留一次自动纠错额度。"};
+  if (status === "NOT_ATTEMPTED") {
+    return {
+      status: "未执行",
+      reason: AUTOMATIC_REPAIR_REASONS[reasonCode] ?? (reasonCode === "NOT_RECORDED"
+        ? "历史诊断没有记录未执行原因；系统不能安全推断。"
+        : "当前失败类型没有满足自动纠错条件；详细原因保留在技术诊断中。"),
+    };
+  }
+  return {status: "状态未知", reason: "任务没有保存足够信息确认自动纠错是否执行。"};
+}
+
+function asSafeObject(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+function countSchemaOutliers(issues: RepairDiagnostic[]): boolean {
+  if (issues.length < 5) return false;
+  const eligible = issues.filter((issue) =>
+    ["FIELD_REQUIRED", "FIELD_NOT_ALLOWED", "SCHEMA_RULE_NOT_CLASSIFIED"].includes(String(issue.technicalDetails.rule_code)),
+  );
+  if (eligible.length < 5) return false;
+  const roots = new Set(eligible.map((issue) => {
+    const path = String(issue.technicalDetails.field_path ?? "");
+    return parseFieldPath(path).find((item): item is Extract<PathToken, {kind: "field"}> => item.kind === "field")?.value ?? "unknown";
+  }));
+  return roots.size >= 3 || eligible.length >= 8;
+}
+
+export function buildRepairCenterModel(
+  run: CombatSkillKitGenerationRunV2,
+  capabilityGaps: Array<Record<string, unknown>> = [],
+  currentDraftValidation: CurrentDraftValidation | null = null,
+): RepairCenterModel {
+  const error = run.error;
+  if (!error) return {issues: [], groups: [], history: [], hasSystemFailure: false};
+
+  const systemFailure = isSystemFailure(run);
+  const details = error.details;
+  const rawFieldErrors = Array.isArray(details.field_errors)
+    ? details.field_errors.map(asSafeObject).filter((item): item is Record<string, unknown> => item !== null)
+    : [];
+  const fieldErrors: Record<string, unknown>[] = rawFieldErrors.length > 0
+    ? rawFieldErrors
+    : Array.isArray(details.field_paths)
+      ? details.field_paths.filter((path): path is string => typeof path === "string").map((field_path) => ({field_path, error_type: "validation_error", rule_code: "SCHEMA_RULE_NOT_CLASSIFIED"}))
+      : [];
+  const autoRepair = autoRepairStatus(run);
+  const failedStageWasRevalidated = Boolean(error.stage && run.stage_status[error.stage] === "SUCCEEDED");
+  const hasCurrentDraftValidation = currentDraftValidation?.contract === "combat_authoring_draft_v1"
+    && Number.isInteger(currentDraftValidation.revision);
+  const issues: RepairDiagnostic[] = fieldErrors.map((field, index) => {
+    const path = typeof field.field_path === "string" ? field.field_path : "";
+    const location = targetForPath(path, run);
+    const ruleCode = typeof field.rule_code === "string" ? field.rule_code : null;
+    const unsupportedStageBContract = run.current_stage === "skill_mechanics" && stageBRepairSource(run) === "task";
+    const explanation = unsupportedStageBContract
+      ? {
+          title: "当前响应契约没有可用的修复入口",
+          explanation: "此失败响应与现有离线修复工作区的契约不匹配。系统保留了原始响应和当前草稿，不要求你填写内部字段。",
+          cause: "当前阶段返回的响应契约没有对应的安全修复路径；需要检查生成契约与修复工作区的版本路由。",
+        }
+      : ruleExplanation(ruleCode, path, location.location);
+    const repairStatus = typeof field.automatic_repair === "string"
+      ? field.automatic_repair === "ATTEMPTED_FAILED" ? "自动纠错已尝试但未通过" : field.automatic_repair === "NOT_ATTEMPTED" ? "自动纠错未执行" : field.automatic_repair
+      : autoRepair.status;
+    const isSystemTarget = systemFailure || unsupportedStageBContract || location.target.kind === "task" || location.target.source === "task";
+    const currentDraftIsCurrent = hasCurrentDraftValidation && !isSystemTarget;
+    const isHistorical = failedStageWasRevalidated || currentDraftIsCurrent;
+    const canEditStageB = !isSystemTarget && location.target.source === "stage_b" && Boolean(location.target.slot);
+    const canEditAuthoring = !isSystemTarget && location.target.source === "authoring" && Boolean(location.target.slot);
+    const canEditStageC = !isSystemTarget && location.target.source === "stage_c" && ["number", "constellation"].includes(location.target.kind);
+    const canRequestAi = !isSystemTarget && Boolean(location.target.slot)
+      && ["stage_b", "authoring"].includes(location.target.source)
+      && location.target.kind !== "condition";
+    return {
+      id: `field-${index}-${path || "unknown"}`,
+      title: explanation.title,
+      explanation: explanation.explanation,
+      possibleCause: explanation.cause,
+      draftImpact: currentDraftIsCurrent
+        ? currentDraftValidation.status === "PASSED"
+          ? `当前 Authoring Draft 修订 ${currentDraftValidation.revision} 已通过 combat_authoring_draft_v1 校验；此条生成提案失败保留为历史，不能据此认定旧 Stage B 记录成功。`
+          : `当前 Authoring Draft 修订 ${currentDraftValidation.revision} 未通过校验；请查看“当前草稿校验”的剩余字段。此条生成提案失败仍作为历史保留。`
+        : failedStageWasRevalidated
+          ? "该阶段已由后续修复副本通过严格结构校验；此条原始字段诊断仅保留为历史记录。机制执行与 GAP 状态仍需单独判断。"
+        : "这是最近一次生成提案的诊断，不代表当前已保存的技能草稿校验失败。失败提案未覆盖原有草稿。",
+      severity: isHistorical ? "INFO" : "ERROR",
+      scope: isSystemTarget ? "SYSTEM" : isHistorical ? "REPAIR_HISTORY" : "FAILED_PROPOSAL",
+      target: location.target,
+      suggestedActions: isHistorical
+        ? ["查看当前草稿校验结果", "在任务历史中保留原生成失败记录"]
+        : isSystemTarget
+        ? ["打开任务技术诊断", "保留原有草稿并检查系统路由"]
+        : canEditStageB
+          ? ["定位到对应技能或动作", "查看离线修复建议", "使用可视化编辑后重新校验"]
+          : canEditAuthoring
+            ? ["定位到创作草稿中的对应技能", "按现有设计修改可编辑内容", "保存后重新读取并检查草稿"]
+          : canEditStageC
+            ? ["定位到对应数值或命座", "查看修复差异", "重新运行严格结构校验"]
+            : ["查看定位信息", "保留原有草稿", "查看安全技术详情"],
+      repairEligibility: isSystemTarget
+        ? "SYSTEM_ONLY"
+        : isHistorical
+          ? "NONE"
+        : canEditStageB
+          ? "MANUAL_STAGE_B"
+          : canEditAuthoring
+            ? "MANUAL_AUTHORING"
+            : canEditStageC
+              ? "MANUAL_STAGE_C"
+              : "NONE",
+      repairStatus: currentDraftIsCurrent
+        ? currentDraftValidation.status === "PASSED" ? "当前草稿已通过 · 原生成失败为历史" : "原生成失败为历史 · 当前草稿仍有问题"
+        : failedStageWasRevalidated ? "已通过后续严格结构复核 · 原诊断保留历史" : repairStatus,
+      autoRepairReason: autoRepair.reason,
+      technicalDetails: {
+        field_path: path || null,
+        error_type: field.error_type ?? null,
+        rule_code: ruleCode,
+        expected_type: field.expected_type ?? null,
+        actual_type: field.actual_type ?? null,
+        validation_rule_id: field.validation_rule_id ?? null,
+        response_contract: details.response_contract ?? null,
+        run_id: run.run_id,
+      },
+    };
+  });
+
+  for (const [index, validationIssue] of (currentDraftValidation?.issues ?? []).entries()) {
+    const mapped = targetForPath(validationIssue.field_path, run);
+    const target: DiagnosticTarget = validationIssue.field_path.startsWith("skills.")
+      ? {...mapped.target, source: "authoring"}
+      : mapped.target;
+    const slotName = target.slot ? SLOT_LABELS[target.slot] : "角色创作";
+    const currentLocation = target.slot ? `${slotName} · ${mapped.location.split(" · ").slice(1).join(" · ")}`.replace(/ · $/, "") : mapped.location;
+    issues.push({
+      id: `current-draft-${currentDraftValidation?.revision ?? 0}-${validationIssue.field_path}`,
+      title: target.slot ? `${slotName}内容不完整` : "当前创作草稿内容不完整",
+      explanation: validationIssue.message,
+      possibleCause: "这是当前保存的 Authoring Draft 校验结果，不是历史生成阶段的错误。",
+      draftImpact: `当前草稿修订 ${currentDraftValidation?.revision ?? 0} 仍有此项未通过；保存的新内容不会被标成已通过。`,
+      severity: "ERROR",
+      scope: "CURRENT_DRAFT",
+      target,
+      suggestedActions: target.slot
+        ? [`检查${currentLocation}`, "保存后由系统重新校验当前草稿"]
+        : ["检查当前草稿字段", "保存后由系统重新校验当前草稿"],
+      repairEligibility: target.slot ? "MANUAL_AUTHORING" : "NONE",
+      repairStatus: "当前草稿校验未通过",
+      autoRepairReason: "这是本地契约校验；查看或重新校验不会发起 Provider 调用。",
+      technicalDetails: {
+        field_path: validationIssue.field_path,
+        rule_code: validationIssue.rule_code,
+        response_contract: currentDraftValidation?.contract ?? null,
+        draft_revision: currentDraftValidation?.revision ?? null,
+        run_id: run.run_id,
+      },
+    });
+  }
+
+  if (fieldErrors.length === 0) {
+    const systemTitle = systemFailure ? "系统处理或校验路由发生故障" : "任务未能完成";
+    const currentDraftIsHistorical = hasCurrentDraftValidation && !systemFailure;
+    issues.push({
+      id: `run-${run.run_id}`,
+      title: systemTitle,
+      explanation: systemFailure
+        ? "这条诊断指向系统运行或契约路由，不是某项技能内容缺失。请不要通过手工填写技术字段来绕过。"
+        : "任务没有保存可定位到业务字段的诊断。系统不会虚构具体技能原因。",
+      possibleCause: systemFailure
+        ? "系统已记录内部运行或路由故障；具体根因需要开发者依据安全技术详情确认。"
+        : "现有信息不足以确认原因。",
+      draftImpact: currentDraftIsHistorical
+        ? `当前 Authoring Draft 修订 ${currentDraftValidation.revision} 具有独立校验结果；本次任务失败仍作为历史记录保留。`
+        : "当前失败属于最近一次生成任务；现有已保存草稿没有因此被覆盖。",
+      severity: currentDraftIsHistorical ? "INFO" : "ERROR",
+      scope: systemFailure ? "SYSTEM" : currentDraftIsHistorical ? "REPAIR_HISTORY" : "FAILED_PROPOSAL",
+      target: {kind: "task", source: "task"},
+      suggestedActions: currentDraftIsHistorical ? ["查看当前草稿校验结果", "保留历史任务审计"] : ["打开任务技术诊断", "保留当前草稿", "由系统侧检查路由和校验契约"],
+      repairEligibility: systemFailure ? "SYSTEM_ONLY" : currentDraftIsHistorical ? "NONE" : "SYSTEM_ONLY",
+      repairStatus: "没有可安全执行的字段修复",
+      autoRepairReason: autoRepair.reason,
+      technicalDetails: {
+        error_code: error.code,
+        reason_code: error.reason_code,
+        stage: error.stage,
+        response_contract: details.response_contract ?? null,
+        run_id: run.run_id,
+      },
+    });
+  }
+
+  const groups: RepairDiagnosticGroup[] = [];
+  const groupableIssues = issues.filter((issue) => !["REPAIR_HISTORY", "MECHANISM_GAP"].includes(issue.scope));
+  if (countSchemaOutliers(groupableIssues)) {
+    groups.push({
+      id: "suspected-contract-mismatch",
+      title: "疑似生成数据结构不匹配",
+      summary: `关联 ${groupableIssues.length} 条字段异常。系统保留了全部字段诊断，可逐项展开查看。`,
+      possibleCause: "可能是 AI 输出了其他阶段的数据，也可能是调用阶段与响应校验契约不匹配。当前证据不足以确认根因，优先由系统检查实际调用阶段和响应契约。",
+      issueIds: groupableIssues.map((item) => item.id),
+    });
+  } else {
+    const targets = new Map<string, RepairDiagnostic[]>();
+    for (const issue of groupableIssues) {
+      const key = issue.target.slot
+        ? `${issue.target.slot}:${issue.target.index ?? ""}`
+        : issue.target.kind === "task" ? "task" : issue.target.kind;
+      targets.set(key, [...(targets.get(key) ?? []), issue]);
+    }
+    if (issues.length > 1) {
+      for (const [key, grouped] of targets) {
+        if (grouped.length < 2) continue;
+        const first = grouped[0];
+        groups.push({
+          id: `target-${key}`,
+          title: first.target.slot ? `${SLOT_LABELS[first.target.slot]}相关问题` : "关联问题",
+          summary: `合并查看 ${grouped.length} 条相关字段异常；每条原始诊断仍可展开。`,
+          possibleCause: "这些异常指向同一技能或动作，但是否由共同原因引起尚未确认。",
+          issueIds: grouped.map((item) => item.id),
+        });
+      }
+    }
+  }
+
+  const gaps: RepairDiagnostic[] = [];
+  const proposal = asSafeObject(run.skill_proposal);
+  const mechanicProgram = asSafeObject(proposal?.mechanic_program);
+  const proposalGaps = Array.isArray(mechanicProgram?.capability_gaps) ? mechanicProgram.capability_gaps : [];
+  const savedGaps = Array.isArray(details.capability_gaps) ? details.capability_gaps : [];
+  const rawGaps = [...proposalGaps, ...savedGaps, ...capabilityGaps];
+  const seenGaps = new Set<string>();
+  for (const [index, rawGap] of rawGaps.entries()) {
+    const gap = asSafeObject(rawGap);
+    if (!gap) continue;
+    const gapId = typeof gap.gap_id === "string" ? gap.gap_id : "机制能力缺口";
+    const gapKey = `${gapId}:${String(gap.feature_id ?? "")}`;
+    if (seenGaps.has(gapKey)) continue;
+    seenGaps.add(gapKey);
+    gaps.push({
+      id: `gap-${index}-${gapId}`,
+      title: "机制能力缺口（GAP）",
+      explanation: typeof gap.description === "string" ? gap.description : "当前机制能力缺口仍被保留；它不是已确认的错误设计。",
+      possibleCause: "现有机制解释器无法证明该行为，不代表角色设计应删除这项机制。",
+      draftImpact: "GAP 保持未验证状态；不会自动删除技能或机制，也不会伪装成通过。",
+      severity: "GAP",
+      scope: "MECHANISM_GAP",
+      target: {kind: "task", source: "task"},
+      suggestedActions: ["查看机制验证说明", "保留该 GAP 并由系统评估能力支持情况"],
+      repairEligibility: "NONE",
+      repairStatus: "仍为 GAP · 未验证",
+      autoRepairReason: "能力缺口不进入自动格式纠错。",
+      technicalDetails: {gap_id: gapId, feature_id: gap.feature_id ?? null, run_id: run.run_id},
+    });
+  }
+  issues.push(...gaps);
+
+  const auditHistory = run.audits
+    .filter((audit) => ["AI_REPAIR", "USER_SKILL_PROPOSAL", "USER_SKILL_REPAIR", "USER_NUMERIC_PROPOSAL"].includes(String(audit.attempt_kind)))
+    .map((audit, index) => {
+      const rawSlot = audit.target_slot;
+      const slot = typeof rawSlot === "string" && rawSlot in SLOT_LABELS ? rawSlot as CombatSkillSlotV2 : null;
+      const target = slot
+        ? `${SLOT_LABELS[slot]}技能`
+        : typeof audit.target_authoring_id === "string"
+          ? `数值 ${audit.target_authoring_id}`
+          : typeof audit.target_constellation_id === "string"
+            ? `${audit.target_constellation_id} 命座`
+            : "数值与六命座";
+      const outcome = String(audit.outcome ?? audit.attempt_state ?? "UNKNOWN");
+      const applied = audit.proposal_applied === true;
+      const title = audit.attempt_kind === "AI_REPAIR"
+        ? "自动纠错"
+        : audit.attempt_kind === "USER_NUMERIC_PROPOSAL"
+          ? `${target}提案`
+          : `${target}局部建议`;
+      const statusLabel = applied
+        ? `已接受并保存 · r${String(audit.applied_draft_revision ?? "?")}`
+        : outcome === "SUCCEEDED"
+          ? "已生成 · 尚未保存"
+          : outcome === "FAILED"
+            ? "未通过"
+            : "结果未知";
+      return {
+        id: `audit-${index}-${String(audit.attempt_id ?? "repair")}`,
+        title,
+        explanation: applied
+          ? `该提案已保存到草稿修订 ${String(audit.applied_draft_revision ?? "未知")}；原生成任务状态保持不变。`
+          : outcome === "SUCCEEDED"
+            ? "Provider 返回了通过对应创作契约的提案；当前草稿尚未记录它已被接受。旧记录若没有提案正文，不会自动再次调用。"
+            : outcome === "FAILED"
+              ? "本次提案未通过对应校验；已保存的草稿内容保持不变。"
+              : "本次调用结果未知；系统没有将它标记为成功或自动再次执行。",
+        possibleCause: "这是任务历史记录，不会作为当前草稿的待修复问题。",
+        draftImpact: applied
+          ? `提案已应用到修订 ${String(audit.applied_draft_revision ?? "未知")}。`
+          : "历史记录不会覆盖当前草稿；当前状态以最新草稿校验为准。",
+        severity: "INFO" as const,
+        scope: "REPAIR_HISTORY" as const,
+        target: {kind: "task" as const, source: "task" as const},
+        suggestedActions: ["查看该次调用的状态和用量审计"],
+        repairEligibility: "NONE" as const,
+        repairStatus: statusLabel,
+        autoRepairReason: "历史记录。",
+        technicalDetails: {
+          stage: audit.stage ?? null,
+          attempt_kind: audit.attempt_kind ?? null,
+          outcome: audit.outcome ?? null,
+          provider_call_status: audit.provider_call_status ?? null,
+          usage: audit.usage ?? null,
+        },
+      };
+    });
+
+  const fieldHistory = issues.filter((issue) => issue.scope === "REPAIR_HISTORY");
+  const history = [...fieldHistory, ...auditHistory];
+  return {issues, groups, history, hasSystemFailure: systemFailure};
+}
+
+export function describeDiagnosticPath(path: string, run: CombatSkillKitGenerationRunV2): string {
+  return targetForPath(path, run).location;
+}
+
+export function issueSection(issue: RepairDiagnostic): RepairCenterSection {
+  if (issue.scope === "MECHANISM_GAP") return "gaps";
+  if (issue.scope === "REPAIR_HISTORY") return "history";
+  return issue.repairStatus.includes("已尝试并通过阶段校验") || issue.repairStatus === "SUCCEEDED" || issue.repairStatus === "IN_PROGRESS"
+    ? "automatic"
+    : "open";
+}
+
+export function skillLabel(slot: CombatSkillSlotV2): string {
+  return SLOT_LABELS[slot];
+}

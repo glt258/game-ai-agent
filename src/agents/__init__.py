@@ -54,6 +54,7 @@ from .character_repair import (
     classify_hard_constraints,
     validate_hard_constraints_preserved,
 )
+from .combat_design_tools import CombatDesignToolExecution, CombatDesignToolbox
 from .demo_model import DeterministicDemoModel
 from .errors import (
     AgentError,
@@ -244,6 +245,8 @@ __all__ = [
     "CharacterAuthoringKnowledgeContext",
     "CharacterAuthoringToolbox",
     "CharacterGenerationToolbox",
+    "CombatDesignToolExecution",
+    "CombatDesignToolbox",
     "CharacterGenerationContext",
     "CharacterDesignBrief",
     "CharacterDesignRequest",

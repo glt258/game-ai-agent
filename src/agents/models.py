@@ -85,6 +85,7 @@ class ModelAttemptAudit:
     remaining_budget_at_start_ms: float | None = None
     effective_attempt_timeout_ms: float | None = None
     retry_reason: str | None = None
+    http_status: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -92,6 +93,18 @@ class ModelAttemptAudit:
             "provider_request_id",
             safe_provider_metadata(self.provider_request_id),
         )
+        status = self.http_status
+        if (
+            isinstance(status, bool)
+            or not isinstance(status, int)
+            or not 100 <= status <= 599
+        ):
+            object.__setattr__(self, "http_status", None)
+        finish_reason = self.finish_reason
+        if finish_reason not in {"stop", "tool_calls", "length", "content_filter", "null"}:
+            object.__setattr__(
+                self, "finish_reason", "other" if finish_reason is not None else None
+            )
 
 
 class ActionPhase(str, Enum):
@@ -286,6 +299,12 @@ class ModelInvocationAudit:
         object.__setattr__(self, "provider_status_code", status_code)
         object.__setattr__(self, "upstream_status", status_code)
         object.__setattr__(self, "provider_retryable", retryable)
+        if self.finish_reason not in {"stop", "tool_calls", "length", "content_filter", "null"}:
+            object.__setattr__(
+                self,
+                "finish_reason",
+                "other" if self.finish_reason is not None else None,
+            )
         for name in (
             "upstream_error_type",
             "upstream_error_code",
@@ -581,12 +600,20 @@ class AgentPrompt:
     # Provider-neutral action intent.  ``optional`` preserves provider auto
     # selection; only semantically action-required turns map to ``required``.
     tool_invocation: str = "optional"
+    # Optional per-invocation output cap used by staged structured generators.
+    max_output_tokens: int | None = None
 
     def __post_init__(self) -> None:
         if self.tool_invocation not in {"required", "optional", "disabled"}:
             raise ValueError(
                 "tool_invocation must be required, optional, or disabled"
             )
+        if self.max_output_tokens is not None and (
+            isinstance(self.max_output_tokens, bool)
+            or not isinstance(self.max_output_tokens, int)
+            or not 1 <= self.max_output_tokens <= 384_000
+        ):
+            raise ValueError("max_output_tokens must be an integer from 1 to 384000")
 
 
 @dataclass(frozen=True)

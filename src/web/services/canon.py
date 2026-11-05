@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import copy
 from dataclasses import dataclass
+from datetime import date, datetime
 from typing import Any, Mapping
 
 from knowledge import KnowledgeResolver
@@ -83,7 +87,21 @@ class CanonReadApplication:
             self._summary(record),
             self._relationships(record),
             self._provenance(record),
+            _record_fingerprint(record.data),
         )
+
+    def replace_character_record(
+        self,
+        entity_id: str,
+        data: Mapping[str, Any],
+    ) -> None:
+        """Refresh one existing resolver record after a verified Canon file write."""
+
+        if entity_id not in self.resolver.characters:
+            raise CanonEntityNotFoundError(entity_id)
+        record_data = copy.deepcopy(dict(data))
+        self.resolver.characters[entity_id] = record_data
+        self._records[entity_id] = _CanonRecord(entity_id, "character", record_data)
 
     def _build_public_index(self) -> dict[str, _CanonRecord]:
         records: dict[str, _CanonRecord] = {}
@@ -113,6 +131,9 @@ class CanonReadApplication:
         aliases = self._aliases(record)
         summary = self._summary_text(record)
         tags = self._tags(record)
+        gameplay = record.data.get("gameplay", {}) if record.entity_type == "character" else {}
+        playable = gameplay.get("playable") if isinstance(gameplay, Mapping) else None
+        rarity = gameplay.get("rarity") if isinstance(gameplay, Mapping) else None
         return {
             "entity_id": record.entity_id,
             "entity_type": record.entity_type,
@@ -122,6 +143,8 @@ class CanonReadApplication:
             "tags": tags,
             "relation_count": len(self._relationships(record)),
             "visibility": "public",
+            "playable": playable if isinstance(playable, bool) else None,
+            "rarity": rarity if isinstance(rarity, str) else None,
         }
 
     def _name(self, record: _CanonRecord) -> str:
@@ -311,4 +334,31 @@ class CanonReadApplication:
         return [{"source_type": source_types[record.entity_type], "references": []}]
 
 
-__all__ = ["CanonEntityNotFoundError", "CanonReadApplication"]
+def _record_fingerprint(data: Mapping[str, Any]) -> str:
+    """Hash a stable JSON representation for edit-draft source comparisons."""
+
+    encoded = json.dumps(
+        data,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=_json_default,
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+canon_record_fingerprint = _record_fingerprint
+
+
+def _json_default(value: Any) -> str:
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    raise TypeError(f"Canon data contains a non-JSON value: {type(value).__name__}")
+
+
+__all__ = [
+    "CanonEntityNotFoundError",
+    "CanonReadApplication",
+    "canon_record_fingerprint",
+]

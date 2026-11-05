@@ -16,6 +16,8 @@ from ..schemas.characters import (
     CanonBasisDTO,
     CharacterAffiliationContextDTO,
     CharacterDraftDTO,
+    CharacterDraftProposalDTO,
+    CharacterGenerationProposalResponseDTO,
     CharacterGenerationRequestDTO,
     CharacterGenerationResponseDTO,
     CharacterIntentDTO,
@@ -41,11 +43,13 @@ from ..schemas.common import (
 from ..schemas.validation import (
     CanonValidationDTO,
     CanonValidationSummaryDTO,
+    CharacterDraftProposalValidationResponseDTO,
     CharacterValidationResponseDTO,
     ValidationSummaryDTO,
 )
 from ..services.character_generation_v2_production import (
     CharacterGenerationApplicationResult,
+    CharacterGenerationProposalApplicationResult,
 )
 from ..services.character_validation import CharacterValidationApplicationResult
 
@@ -72,6 +76,7 @@ def to_model_invocation(value: ModelInvocationAudit) -> ModelInvocationDTO:
         tool_call_count=value.tool_call_count,
         usage=_usage(value.usage),
         purpose=value.purpose,
+        response_contract=value.response_contract,
         provider_status_code=value.provider_status_code,
         provider_retryable=value.provider_retryable,
         provider_request_id=value.provider_request_id,
@@ -92,6 +97,7 @@ def to_model_invocation(value: ModelInvocationAudit) -> ModelInvocationDTO:
                 latency_ms=item.latency_ms,
                 error_code=item.error_code,
                 provider_request_id=item.provider_request_id,
+                http_status=item.http_status,
                 finish_reason=item.finish_reason,
                 usage=_usage(item.usage),
                 logical_invocation_index=item.logical_invocation_index,
@@ -131,7 +137,6 @@ def _plan(value: Any) -> CharacterPlanDTO | None:
     # Keep the established public V1 plan DTO stable; V2's typed constraints
     # remain in the audit's raw plan projection and the generated draft.
     intent_payload.pop("gender_requirement", None)
-    intent_payload.pop("age_requirement", None)
     return CharacterPlanDTO(
         parsed_intent=CharacterIntentDTO.model_validate(intent_payload),
         combat_role_profile=payload["combat_role_profile"],
@@ -232,6 +237,14 @@ def _pipeline(result: CharacterGenerationApplicationResult) -> list[PipelineStep
     repair = result.authoring.repair_result
     canon = result.authoring.final_check.status
     evaluation = result.evaluation.outcome
+    naming_warnings = _naming_quality_validators(result)
+    naming_detail = "Planner naming design was unavailable."
+    if result.naming_design is not None:
+        naming_detail = f"硬约束通过；{result.naming_design.owner.value} 拥有冻结名字。"
+        if naming_warnings:
+            naming_detail += f" {len(naming_warnings)} 项 DESIGN_WARNING，质量待人工审阅。"
+        else:
+            naming_detail += " 命名质量仍待人工审阅。"
     repair_status = (
         "skipped"
         if not repair.repair_attempted
@@ -262,11 +275,7 @@ def _pipeline(result: CharacterGenerationApplicationResult) -> list[PipelineStep
             id="naming",
             label="Naming Design",
             status="passed",
-            detail=(
-                f"{result.naming_design.owner.value} owns the frozen name."
-                if result.naming_design is not None
-                else "Planner naming design was unavailable."
-            ),
+            detail=naming_detail,
         ),
         PipelineStepDTO(
             id="spec_freeze",
@@ -316,10 +325,36 @@ def _pipeline(result: CharacterGenerationApplicationResult) -> list[PipelineStep
     ]
 
 
+def _naming_quality_validators(
+    result: CharacterGenerationApplicationResult | CharacterGenerationProposalApplicationResult,
+) -> list[ValidatorResultDTO]:
+    if result.naming_design is None:
+        return []
+    return [
+        ValidatorResultDTO(
+            name="naming_design",
+            status="warning",
+            code="NAMING_DESIGN_WARNING",
+            severity="warning",
+            blocking=False,
+            field_path=(
+                item.dimension
+                if item.dimension.startswith("character_naming.")
+                else "character_naming.candidates"
+            ),
+            message=item.observation,
+        )
+        for item in result.naming_design.quality_observations
+        if item.status == "DESIGN_WARNING"
+    ]
+
+
 def _to_character_generation_response(
     payload: CharacterGenerationRequestDTO,
-    result: CharacterGenerationApplicationResult,
-) -> CharacterGenerationResponseDTO:
+    result: CharacterGenerationApplicationResult | CharacterGenerationProposalApplicationResult,
+) -> CharacterGenerationResponseDTO | CharacterGenerationProposalResponseDTO:
+    if isinstance(result, CharacterGenerationProposalApplicationResult):
+        return _to_character_generation_proposal_response(payload, result)
     draft = result.authoring.final_draft
     draft_dto = _draft(draft)
     repair = _repair(result)
@@ -364,6 +399,7 @@ def _to_character_generation_response(
         ),
         *_evaluation_validators(result.evaluation),
         *_canon_validators(result.authoring.final_check),
+        *_naming_quality_validators(result),
     ]
     authoring_audit = {
         "initial_check": result.authoring.initial_check.to_dict(),
@@ -418,9 +454,143 @@ def _to_character_generation_response(
 
 def to_character_generation_response(
     payload: CharacterGenerationRequestDTO,
-    result: CharacterGenerationApplicationResult,
-) -> CharacterGenerationResponseDTO:
+    result: CharacterGenerationApplicationResult | CharacterGenerationProposalApplicationResult,
+) -> CharacterGenerationResponseDTO | CharacterGenerationProposalResponseDTO:
     return _to_character_generation_response(payload, result)
+
+
+def _to_character_generation_proposal_response(
+    payload: CharacterGenerationRequestDTO,
+    result: CharacterGenerationProposalApplicationResult,
+) -> CharacterGenerationProposalResponseDTO:
+    proposal = result.proposal
+    rejected = proposal.generation_status.value == "REJECTED"
+    pipeline_status = "failed" if rejected else "passed"
+    naming_warnings = _naming_quality_validators(result)
+    naming_detail = "命名硬约束已通过；质量仍待人工审阅。"
+    if naming_warnings:
+        naming_detail = (
+            f"命名硬约束已通过；{len(naming_warnings)} 项 DESIGN_WARNING，"
+            "质量待人工审阅。"
+        )
+    pipeline = [
+        PipelineStepDTO(id="input", label="设计需求", status="passed", detail="设计需求已解析。"),
+        PipelineStepDTO(id="concept_search", label="Concept Search", status="passed"),
+        PipelineStepDTO(id="concept_selector", label="Concept Selector", status="passed"),
+        PipelineStepDTO(id="planner", label="Planner", status="passed"),
+        PipelineStepDTO(
+            id="naming",
+            label="Naming",
+            status="passed",
+            detail=naming_detail,
+        ),
+        PipelineStepDTO(id="spec_freeze", label="Frozen Generation Spec", status="passed"),
+        PipelineStepDTO(
+            id="generation",
+            label="V2 Proposal Generator",
+            status=pipeline_status,
+            detail=(
+                "内容未达到最低提案要求，未形成可审核角色草案。"
+                if rejected
+                else "已生成角色提案；正式 CharacterDraft 尚未创建。"
+            ),
+        ),
+        PipelineStepDTO(
+            id="canon",
+            label="Canon Check",
+            status="skipped",
+            detail="提案阶段未运行 CanonChecker。",
+        ),
+        PipelineStepDTO(
+            id="repair",
+            label="Repair",
+            status="skipped",
+            detail="提案阶段不自动修补创作内容。",
+        ),
+        PipelineStepDTO(
+            id="evaluation",
+            label="Evaluation",
+            status="skipped",
+            detail="正式角色草案尚未提交审核。",
+        ),
+        PipelineStepDTO(
+            id="final",
+            label="Validated CharacterDraft",
+            status="skipped",
+            detail="需人工补充并提交正式校验。",
+        ),
+    ]
+    validators = [
+        ValidatorResultDTO(
+            name="proposal_review",
+            status="failed" if rejected else "warning",
+            code="PROPOSAL_REJECTED" if rejected else "HUMAN_REVIEW_REQUIRED",
+            severity="error" if rejected else "warning",
+            blocking=rejected,
+            message=(
+                "提案内容不足或违反字段权限，不能进入正式角色草案。"
+                if rejected
+                else "提案待人工补充和审核；Canon 与设计评估尚未运行。"
+            ),
+        )
+    ]
+    validators.extend(
+        ValidatorResultDTO(
+            name="proposal_field_review",
+            status="failed" if item.code.startswith("UNAUTHORIZED_") or item.code == "CANON_VALUE_MISMATCH" else "warning",
+            code=item.code,
+            severity="error" if item.code.startswith("UNAUTHORIZED_") or item.code == "CANON_VALUE_MISMATCH" else "warning",
+            blocking=item.code.startswith("UNAUTHORIZED_") or item.code == "CANON_VALUE_MISMATCH",
+            field_path=item.field_path,
+            message=f"提案字段需要人工处理：{item.code}。",
+        )
+        for item in proposal.field_issues
+    )
+    validators.extend(_naming_quality_validators(result))
+    plan = _plan(result.design_plan)
+    audit = {
+        "route": result.route.value,
+        "generation_status": result.generator_result.status.value,
+        "proposal_version": proposal.proposal_version,
+        "initial_call_count": result.generator_result.audit.initial_call_count,
+        "recovery_call_count": result.generator_result.audit.recovery_call_count,
+        "planning_model_invocation_count": len(result.workflow_audit.planning_model_invocations),
+        "spec_id": result.workflow_audit.spec_id,
+        "spec_digest": result.workflow_audit.spec_digest,
+        "call_accounting": result.call_accounting.__dict__,
+        "canon_checker_run": False,
+        "evaluation_run": False,
+    }
+    status = "rejected" if rejected else "review_required"
+    return CharacterGenerationProposalResponseDTO(
+        schema_version="web-character-generation-proposal/0.1",
+        status=status,
+        request=payload,
+        proposal=CharacterDraftProposalDTO.model_validate(proposal.to_dict()),
+        plan=plan,
+        validators=validators,
+        model_invocations=[to_model_invocation(item) for item in result.model_invocations],
+        usage_summary=to_usage_summary(result.model_invocations),
+        pipeline=pipeline,
+        audit=audit,
+    )
+
+
+def to_character_draft_proposal_validation_response(
+    *,
+    status: str,
+    missing_fields: tuple[str, ...] = (),
+    draft: CharacterDraft | None = None,
+    validation: CharacterValidationApplicationResult | None = None,
+) -> CharacterDraftProposalValidationResponseDTO:
+    validated = status == "VALIDATED"
+    return CharacterDraftProposalValidationResponseDTO(
+        schema_version="web-character-draft-proposal-validation/0.1",
+        status="VALIDATED" if validated else "REVIEW_REQUIRED",
+        missing_fields=list(missing_fields),
+        draft=_draft(draft) if validated and draft is not None else None,
+        validation=to_character_validation_response(validation) if validation is not None else None,
+    )
 
 
 def to_error_response(error: WebApplicationError) -> ErrorResponseDTO:
@@ -433,6 +603,7 @@ def to_error_response(error: WebApplicationError) -> ErrorResponseDTO:
     return ErrorResponseDTO(
         error=ErrorBodyDTO(
             code=error.code,
+            status_code=error.status_code,
             message=error.message,
             stage=error.stage,
             retryable=error.retryable,

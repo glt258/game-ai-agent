@@ -22,8 +22,8 @@ from ..naming_design import (
     CharacterNamingDesignV1,
     CharacterNamingOwner,
     NamingDesignError,
-    naming_design_schema,
-    validate_character_naming_design,
+    NamingIntent,
+    naming_generation_guidance,
 )
 from .character_concept_v2 import CharacterConceptSeedV2
 from .character_plan_v2 import (
@@ -35,6 +35,7 @@ from .character_plan_v2 import (
     CharacterPlanV2RelationshipStrategy,
     CharacterPlanV2Source,
 )
+from .naming_proposal_v2 import naming_proposal_v2_schema, validate_naming_proposal_v2
 
 PLANNER_V1_RESPONSE_FORMAT = "character_planner_proposal"
 PLANNER_V1_INVOCATION_PURPOSE = "character_planner_v1"
@@ -58,13 +59,19 @@ PLANNING RULES
 - Preserve USER HARD REQUIREMENT, PROJECT CANON, DETERMINISTIC PROJECT SEMANTICS, and explicit PROJECT ROSTER/RELATION DATA.
 - A USER SOFT PREFERENCE is weaker than a hard requirement. REFERENCE PRECEDENT is precedent, not project truth. Your proposal is the lowest-authority layer.
 - Missing context is uncertainty, never permission to fabricate repository facts. State limits in coverage notes or risks.
+- Naming output uses the versioned `naming_proposal_v2` contract. Set `proposal_version` to exactly `naming_proposal_v2`; provide `candidates` and a one-based `selected_candidate_index`. `selection_rationale` and `rejected_candidates` are optional when you have no supported content to report.
+- Each candidate object must contain exactly `name` and `identity_kind`, with optional `identity_rationale`, `form`, and `tradeoffs`. Do not output `candidate_id`; the program assigns IDs from candidate order. In this version, `form` is the canonical concise name-style description and is frozen as `naming_style`; do not output `naming_style` or extra candidate keys.
+- A rejection object contains a one-based `candidate_index` and an optional `reason`; do not repeat the candidate's name or ID. List only candidates you explicitly considered and rejected. An unselected candidate is not automatically a failed or invalid name.
+- `selection_rationale` is one concise string, not an array. If a rationale, style, or tradeoff is unknown, omit it rather than inventing it; the resulting Naming Design will retain an explicit `REVIEW_REQUIRED` observation.
+- The compact contract does not collect separate `cultural_inspiration`, `phonetic_rationale`, or `character_alignment` fields. Those dimensions remain `REVIEW_REQUIRED` for human review; do not insert them into the Proposal or fabricate supporting facts.
+- `coverage_notes` belongs only in `reference_basis` as an array of concise notes. Keep Naming output limited to its versioned fields.
 - Existing Canon relationships are facts. Relationship opportunities are proposals only and must remain in their separate output fields.
 - Reuse the supplied CombatRoleProfile. Do not assign or rename canonical combat roles.
 - Product positioning is unavailable unless explicitly supplied as a user requirement. Do not invent rarity, banner, sales, release, or commercial placement.
 - Reference Corpus is for contrast and structural precedent. Do not copy or name-drop reference characters in the in-universe proposal.
 - Before naming, separate the character's occupation, organization, and social identity from the character's individual identity using the supplied request and evidence.
 - Infer naming culture only from explicit user, setting, or Canon evidence. A Chinese-language brief or Chinese-script name is not evidence of Chinese cultural origin; name script, display language, nationality, family background, and naming culture are separate facts. Never invent a Canon constraint, nationality, origin, or localized-name source; leave unsupported facts unknown.
-- Treat each candidate's name as the proposed player-facing display name that will become selected_name and then CharacterDraft.name. It may differ from an evidenced native, legal, or source-language name. Use the existing cultural_inspiration, naming_style, and tradeoffs fields to explain only distinctions supported by the supplied evidence; do not present a proposed localization as established without its source or current use, and do not invent a missing counterpart name.
+- Treat each candidate's name as the proposed player-facing display name that will become selected_name and then CharacterDraft.name. It may differ from an evidenced native, legal, or source-language name. Use `form` and `tradeoffs` only for distinctions supported by the supplied evidence; do not present a proposed localization as established without its source or current use, and do not invent a missing counterpart name.
 - In an open naming context, do not default to a realistic Chinese surname-plus-given-name form solely because the brief is in Chinese or project material is Chinese. Such names remain fully valid when they suit the character and setting; do not reject them or give another script automatic preference.
 - Do not construct a Chinese name by joining personality, occupation, ability, or visual-keyword characters or nouns just because those concepts appear in the brief. Treat them as character context, not a default name recipe. Word-based or coined candidates remain eligible when they work independently as a natural, memorable person-level display name.
 - Consider genuinely different naming possibilities that fit this person and world. Style families are open descriptions, not a checklist: do not require a fixed count, proportion, or rotation of Chinese, foreign-language, coined, word-based, alias, or title forms. Do not force cross-language or cross-cultural names to manufacture variety. When evidence truly constrains naming, identify that evidence; do not invent a cultural restriction.
@@ -72,16 +79,17 @@ PLANNING RULES
 - Produce three to five meaningfully different character-name candidates. Each must identify a particular person, not merely describe who holds a job. A place, rank, contract, assignment, or incident modifier does not turn a job description into an independent name; if another person could take the same role and use the same label, classify it as OCCUPATION_DESCRIPTION.
 - Compare the candidates' actual forms and person-level identities, not only their different style labels. If they share essentially the same name structure, do not describe label changes as meaningful diversity; explore another suitable form when one naturally fits, without forcing a template.
 - Give each candidate an identity_kind from PERSONAL_NAME, ALIAS, CODENAME, HONORIFIC_TITLE, OCCUPATION_DESCRIPTION, or PLACEHOLDER. A formal title or codename is allowed when it functions as this character's own recognizable identity, rather than a duty label.
-- For every candidate, provide identity_rationale: cite a concrete person-level anchor from the supplied brief, Canon, or selected concept, and explain why the name identifies this character independently of their occupation. A generic claim that the name is distinctive, attractive, or fitting is not enough. Do not invent Canon support or etymology.
-- Also include a concise form description, cultural inspiration, phonetic rationale, character alignment, and tradeoffs. Use the phonetic rationale for a plausible spoken reading and cadence, and state when the reading or origin is uncertain. These are reasons for review, not verified origins or proof of quality. A name need not explain the character's personality, carry a literary allusion, or have a symbolic interpretation; do not invent one to make a candidate sound meaningful.
-- Select only a candidate that meets the person-identity requirement. Compare how naturally each candidate reads aloud, how easily players can recall and distinguish it from the roster, its fit with available cultural/world evidence, and its actual advantage over the alternatives. Consider obvious same-sounding or confusing names of well-known real people, but do not invent matches or claim an exhaustive external search; record unresolved reading or association risks for human review. An appealing meaning, personality symbolism, novelty, rarity, or foreign appearance cannot rescue an awkward spoken name. If selecting a conventional Chinese surname-plus-given-name form in an open naming context, state its concrete advantage over the available candidates rather than relying only on generic fit or symbolism. List considered but rejected candidates with concise reasons. If no candidate is acceptable, set selected_candidate_id to NO_VALID_CANDIDATE and explain that the pool contains no independent person name; do not select the least-bad role description. User-explicit names are preserved deterministically after your proposal.
+- When supported, identity_rationale should cite a concrete person-level anchor from the supplied brief, Canon, or selected concept, and explain why the name identifies this character independently of their occupation. A generic claim that the name is distinctive, attractive, or fitting is not enough. Do not invent Canon support or etymology; omit unsupported rationale for human review.
+- Provide a substantive `tradeoffs` note when the evidence supports one. Missing tradeoffs or style detail is review-required, not permission to fabricate it. A name need not explain the character's personality, carry a literary allusion, or have a symbolic interpretation; do not invent one to make a candidate sound meaningful.
+- Missing depth or compact Proposal explanation remains explicitly REVIEW_REQUIRED for human review; never invent an explanation or a name to avoid a review state. Identity fields, name ownership, Canon conflicts, candidate count, and candidate references remain hard constraints.
+- Select only a candidate that meets the person-identity requirement. Compare how naturally each candidate reads aloud, how easily players can recall and distinguish it from the roster, its fit with available cultural/world evidence, and its actual advantage over the alternatives. Consider obvious same-sounding or confusing names of well-known real people, but do not invent matches or claim an exhaustive external search. An appealing meaning, personality symbolism, novelty, rarity, or foreign appearance cannot rescue an awkward spoken name. If selecting a conventional Chinese surname-plus-given-name form in an open naming context, state its concrete advantage over the available candidates rather than relying only on generic fit or symbolism. Record rejected candidates only with their one-based candidate reference; include a concise reason only when supported. User-explicit names are preserved deterministically after your proposal.
 - If a selected concept seed is supplied, preserve its dramatic axis and player hook while elaborating it. Do not silently replace the selected direction.
 - Do not output biography prose, dialogue, voice lines, a complete skill kit, an image prompt, Canon facts, or relationship writes.
 - Keep field values concise: use short phrases or brief sentences, not essay-length explanations.
 - Do not restate input context, repeat Canon evidence, or duplicate GAP descriptions unnecessarily.
 
 OUTPUT CONTRACT
-Return one JSON object with optional sections narrative_role, character_core, relationship_strategy, gameplay_identity, visual_identity, arc_seed, reference_basis, and risks, plus the required character_naming section.
+Return one JSON object with optional sections narrative_role, character_core, relationship_strategy, gameplay_identity, visual_identity, arc_seed, reference_basis, and risks, plus the required `character_naming` section. Its Proposal version is `naming_proposal_v2`; required keys are `proposal_version`, `candidates`, and `selected_candidate_index`.
 Use only the field names supplied in the request contract. Omit unresolved fields; do not output nulls. Do not output status, intent, request_id, constraints, product_roster_positioning, combat_role_profile, canon_grounded_relationships, requested_relationships, or reference IDs.
 Relationship entries contain only target and description. Descriptions explain a useful tension or complementary need and are proposals, not existing facts.
 All risk values are advisory string arrays; do not output scores or percentages.
@@ -188,6 +196,24 @@ _PROPOSAL_FIELDS = frozenset((*_SECTION_FIELDS, "character_naming"))
 
 class CharacterPlannerV1Error(ValueError):
     """Raised when one bounded Planner response cannot satisfy its contract."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason_code: str = "planner_response_contract_invalid",
+        field_path: str | None = None,
+        validation_stage: str | None = None,
+        validation_rule_id: str | None = None,
+        audit: ModelInvocationAudit | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+        self.field_path = field_path
+        self.validation_stage = validation_stage
+        self.validation_rule_id = validation_rule_id
+        self.response_format = PLANNER_V1_RESPONSE_FORMAT
+        self.audit = audit
 
 
 @dataclass(frozen=True)
@@ -355,7 +381,7 @@ def build_character_planner_proposal_schema() -> dict[str, Any]:
             "additionalProperties": False,
             "properties": section_properties,
         }
-    properties["character_naming"] = naming_design_schema()
+    properties["character_naming"] = naming_proposal_v2_schema()
     return {
         "type": "object",
         "additionalProperties": False,
@@ -559,8 +585,20 @@ def build_character_planner_prompt(
     ):
         raise TypeError("selected_concept_seed must be a CharacterConceptSeedV2")
     payload = _context_payload(context, selected_concept_seed)
+    # WHY: Planner negotiates JSON Object mode, so the nested field schema must
+    # stay visible in the prompt instead of relying on transport enforcement.
+    naming_schema_text = json.dumps(
+        naming_proposal_v2_schema(),
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
     return AgentPrompt(
-        system_contract=PLANNER_V1_SYSTEM_CONTRACT,
+        system_contract=(
+            f"{PLANNER_V1_SYSTEM_CONTRACT}\n\n{naming_generation_guidance(NamingIntent.NEW)}\n\n"
+            "Authoritative JSON Schema for character_naming only:\n"
+            f"{naming_schema_text}"
+        ),
         character=NpcCharacterView(
             "planner_v1",
             "Character Planner v1",
@@ -766,10 +804,15 @@ def run_character_planner_v1(
         selected_concept_seed=selected_concept_seed,
     )
     turn = model.generate(prompt)
-    proposal = _parse_provider_proposal_output(turn)
+    try:
+        proposal = _parse_provider_proposal_output(turn)
+    except CharacterPlannerV1Error as error:
+        if isinstance(turn, ModelTurn) and turn.invocation is not None:
+            error.audit = turn.invocation
+        raise
     raw_naming = proposal.get("character_naming")
     try:
-        naming = validate_character_naming_design(
+        naming = validate_naming_proposal_v2(
             raw_naming,
             user_texts=(
                 context.intent.raw_request,
@@ -801,8 +844,15 @@ def run_character_planner_v1(
             ),
         )
     except NamingDesignError as error:
+        # Naming validation follows the parsed proposal. Preserve that invocation
+        # without publishing candidate text or guessing which naming rule failed.
         raise CharacterPlannerV1Error(
-            "Planner naming proposal failed hard candidate validation: " + str(error)
+            "Planner naming proposal failed hard candidate validation: " + str(error),
+            reason_code=error.reason_code,
+            field_path=error.field_path,
+            validation_stage="naming",
+            validation_rule_id=error.validation_rule_id,
+            audit=turn.invocation,
         ) from error
     proposal["character_naming"] = naming.to_dict()
     plan = _merge_plan(shadow_plan, context, proposal, selected_concept_seed)

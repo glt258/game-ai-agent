@@ -37,6 +37,7 @@ def validate_story_canon(
     city_ids: set[str],
     faction_ids: set[str],
     character_ids: set[str],
+    player_protagonist_ids: set[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     _, records = _document(data, "stories")
     result: dict[str, dict[str, Any]] = {}
@@ -93,6 +94,11 @@ def validate_story_canon(
             raise StoryConfigurationError(f"{story_id}: player must not receive a Character ID in v0.1")
         if player.get("player_identity_integration") != "deferred":
             raise StoryConfigurationError(f"{story_id}: Player Identity integration must remain deferred")
+        player_entity_id = player.get("player_entity_id")
+        if player_entity_id is not None and (
+            player_protagonist_ids is None or player_entity_id not in player_protagonist_ids
+        ):
+            raise StoryConfigurationError(f"{story_id}: unknown player protagonist reference")
         result[story_id] = dict(record)
     return result
 

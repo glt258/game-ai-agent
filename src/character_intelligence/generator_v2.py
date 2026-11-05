@@ -1,7 +1,8 @@
 """Thin V2 character realization over the shared model and B1C boundaries.
 
-This module accepts only B1B's frozen finalization input. It performs no
-planning, retrieval, action/tool loop, Canon checking, or application routing.
+This module accepts B1B's frozen finalization input and a separately supplied
+authoring-only guideline. It performs no planning, retrieval, action/tool
+loop, Canon checking, or application routing.
 """
 
 from __future__ import annotations
@@ -31,8 +32,14 @@ from .draft_output import (
     inspect_character_draft_output,
     merge_character_draft_recovery,
 )
+from .draft_proposal_v1 import (
+    CHARACTER_DRAFT_PROPOSAL_V1,
+    CHARACTER_DRAFT_PROPOSAL_V1_PROMPT_CONTRACT,
+    CharacterDraftProposalError,
+    CharacterDraftProposalV1,
+)
 from .finalization_input import CharacterFinalizationInputV1
-from .intent import ExplicitAgeRequirement, ExplicitGenderRequirement
+from .intent import ExplicitGenderRequirement
 from .naming_design import is_occupation_as_name
 
 CHARACTER_GENERATION_V2_SYSTEM_CONTRACT = """Realize the frozen character-generation semantics in the provided B1B finalization input.
@@ -45,6 +52,11 @@ that exact player-facing display name to CharacterDraft.name. The selected
 name is frozen Planner- or user-owned input; do not translate, transliterate,
 expand, or substitute another name form or an occupation/title.
 
+An authoring-only guideline is appended separately from the B1B input. Apply
+it as creative and review guidance, not as an in-world fact or source of field
+authority. It does not change hard Canon, field authorization, or the frozen
+generation semantics.
+
 For field authorization, create new semantic content only when the field is
 NEW_DESIGN_AUTHORIZED. For CANON_GROUNDED_ONLY fields, choose only an
 authorized exact value; do not paraphrase or invent one. Do not create new
@@ -56,9 +68,16 @@ or the existing unspecified value, and avoid any explicitly forbidden value.
 When no explicit gender requirement is present, do not infer gender from a
 name, appearance, clothing, or occupation; retain the existing creative freedom.
 
-Honor spec.age_requirement within its exact minimum_age and maximum_age bounds.
 When requested_affiliation_id is present, set faction_id to that exact Canon
 faction ID; do not substitute a different organization or invent an affiliation.
+
+Character age, age band, lifespan, and birth time are not structured output
+fields. Do not guess or add them merely to complete the profile. If the request
+or supported Canon makes one of those details necessary, place it only in the
+relevant narrative field. Set legal_age_status to minor, adult, or unknown;
+use unknown when the request or Canon does not establish it. Never infer
+adult status from appearance, height, rarity, behavior, or occupation. Unknown
+does not mean adult, and known minor protections remain in force.
 
 Record authorship in the existing new_design_elements array. For each
 non-empty narrative field that contains newly authored content and is
@@ -95,6 +114,35 @@ Do not reinterpret a raw request, re-plan, search, retrieve, or call tools.
 Return only a root JSON object containing the requested missing fields."""
 
 
+CHARACTER_GENERATION_V2_PROPOSAL_SYSTEM_CONTRACT = """Create an editable character proposal from the frozen B1B input.
+
+The frozen input is the only semantic authority. Do not reinterpret the raw
+request, re-plan, search, retrieve, call tools, add outside facts, or exceed
+field_authorization_policy. Preserve explicit user constraints. Use only
+authorized exact values for CANON_GROUNDED_ONLY fields and do not create
+content for UNAUTHORIZED fields.
+
+Respect naming_design.selected_name exactly when it is present. Preserve any
+explicit gender requirement exactly; do not infer gender from a name,
+appearance, clothing, or occupation. requested_affiliation_id and the
+combat-role structure are program-owned from the frozen input and must not be
+invented or returned as generated identifiers.
+
+Do not output exact age, age range, age band, lifespan, or birth time. Use
+legal_age_status only as minor, adult, or unknown; use unknown unless the
+request or supported Canon establishes a different value. Unknown never means
+adult, and known minor protections remain in force.
+
+Missing creative fields are acceptable and remain for human review. Do not
+fill omissions with placeholders or fabricated Canon basis. Relationship
+ideas are prose proposals, not formal relationships or references. Visual
+direction is an unvalidated proposal. The program will create IDs, structure,
+default collections, and review diagnostics.
+
+Return only the versioned JSON root object described by the Proposal contract.
+Do not add markdown or surrounding prose."""
+
+
 class CharacterGenerationV2Status(str, Enum):
     """Finite outcomes from one V2 generation orchestration."""
 
@@ -113,6 +161,7 @@ class CharacterGenerationV2FailureReason(str, Enum):
     FIELD_AUTHORIZATION_VIOLATION = "FIELD_AUTHORIZATION_VIOLATION"
     NAMING_VALIDATION_FAILURE = "NAMING_VALIDATION_FAILURE"
     HARD_REQUIREMENT_VIOLATION = "HARD_REQUIREMENT_VIOLATION"
+    PROPOSAL_CONTRACT_FAILURE = "PROPOSAL_CONTRACT_FAILURE"
 
 
 @dataclass(frozen=True)
@@ -128,6 +177,9 @@ class CharacterGenerationV2Audit:
     draft_output_audit: CharacterDraftOutputAudit | None = None
     draft_output_inspection: CharacterDraftStructureInspection | None = None
     naming_enforcement: str = "NOT_APPLICABLE"
+    proposal_failure_code: str | None = None
+    proposal_failure_path: str | None = None
+    proposal_version: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "model_invocations", tuple(self.model_invocations))
@@ -139,6 +191,8 @@ class CharacterGenerationV2Audit:
             raise ValueError("a recovery call requires one initial logical call")
         if self.logical_call_count > 2 or len(self.model_invocations) > 2:
             raise ValueError("V2 generation audit exceeds its two-call bound")
+        if (self.proposal_failure_code is None) != (self.proposal_failure_path is None):
+            raise ValueError("proposal failure code and field path must be recorded together")
 
     @property
     def logical_call_count(self) -> int:
@@ -155,41 +209,70 @@ class CharacterGenerationV2Audit:
 
 @dataclass(frozen=True)
 class CharacterGenerationV2Result:
-    """One completed shared CharacterDraft or one finite terminal failure."""
+    """One formal draft, one review-first proposal, or a finite failure."""
 
     status: CharacterGenerationV2Status
     audit: CharacterGenerationV2Audit
     draft: CharacterDraft | None = None
+    proposal: CharacterDraftProposalV1 | None = None
     failure_reason: CharacterGenerationV2FailureReason | None = None
 
     def __post_init__(self) -> None:
         if self.status is CharacterGenerationV2Status.COMPLETED:
-            if not isinstance(self.draft, CharacterDraft) or self.failure_reason is not None:
-                raise ValueError("COMPLETED result requires only a shared CharacterDraft")
+            has_draft = isinstance(self.draft, CharacterDraft)
+            has_proposal = isinstance(self.proposal, CharacterDraftProposalV1)
+            if has_draft == has_proposal or self.failure_reason is not None:
+                raise ValueError("COMPLETED result requires exactly one draft or proposal")
         elif self.status is CharacterGenerationV2Status.FAILED:
-            if self.draft is not None or self.failure_reason is None:
-                raise ValueError("FAILED result requires a finite reason and no draft")
+            if self.draft is not None or self.proposal is not None or self.failure_reason is None:
+                raise ValueError("FAILED result requires a finite reason and no output")
         else:
             raise ValueError("unsupported V2 generation result status")
 
 
 class CharacterGenerationV2Generator:
-    """Invoke one injected shared model and delegate all draft structure to B1C."""
+    """Generate either a legacy offline fixture draft or a Live review proposal."""
 
-    def __init__(self, model: AgentModel) -> None:
+    def __init__(
+        self,
+        model: AgentModel,
+        *,
+        authoring_guideline: Mapping[str, object],
+        proposal_mode: bool = False,
+    ) -> None:
+        if not isinstance(proposal_mode, bool):
+            raise TypeError("proposal_mode must be a boolean")
+        if not isinstance(authoring_guideline, Mapping):
+            raise TypeError("authoring_guideline must be a mapping")
+        if authoring_guideline.get("id") != "AUTHORING-GUIDELINE-001":
+            raise ValueError("authoring_guideline must identify AUTHORING-GUIDELINE-001")
+        if authoring_guideline.get("classification") != "AUTHORING_GUIDELINE":
+            raise ValueError("authoring_guideline must remain authoring-only guidance")
+        guideline_text = authoring_guideline.get("text")
+        if not isinstance(guideline_text, str) or not guideline_text.strip():
+            raise ValueError("authoring_guideline text must be non-empty")
+
         self._model = model
+        self._authoring_guideline = guideline_text.strip()
+        self._proposal_mode = proposal_mode
 
     def generate(self, finalization_input: CharacterFinalizationInputV1) -> CharacterGenerationV2Result:
-        """Generate once, with at most one B1C-authorized missing-only recovery."""
+        """Generate one Live proposal or a strict draft with bounded recovery."""
 
         if not isinstance(finalization_input, CharacterFinalizationInputV1):
             raise TypeError("finalization_input must be CharacterFinalizationInputV1")
+
+        if self._proposal_mode:
+            return self._generate_proposal(finalization_input)
 
         model_invocations: list[ModelInvocationAudit] = []
         initial_call_count = 1
         try:
             turn = self._model.generate(
-                _generation_prompt(finalization_input)
+                _generation_prompt(
+                    finalization_input,
+                    authoring_guideline=self._authoring_guideline,
+                )
             )
         except ModelMalformedResponseError as error:
             _append_error_audit(model_invocations, error)
@@ -264,7 +347,12 @@ class CharacterGenerationV2Generator:
         # one B1C RECOVERY_REQUIRED result; no loop or semantic retry exists.
         recovery_call_count = 1
         try:
-            recovery_turn = self._model.generate(_recovery_prompt(recovery_input))
+            recovery_turn = self._model.generate(
+                _recovery_prompt(
+                    recovery_input,
+                    authoring_guideline=self._authoring_guideline,
+                )
+            )
         except ModelError as error:
             _append_error_audit(model_invocations, error)
             return _failed(
@@ -316,13 +404,142 @@ class CharacterGenerationV2Generator:
             output_inspection=recovered.inspection,
         )
 
+    def _generate_proposal(
+        self,
+        finalization_input: CharacterFinalizationInputV1,
+    ) -> CharacterGenerationV2Result:
+        """Make one Live call; missing optional proposal content never retries."""
 
-def _generation_prompt(finalization_input: CharacterFinalizationInputV1) -> AgentPrompt:
-    """Build a deterministic prompt from B1B's semantic projection only."""
+        model_invocations: list[ModelInvocationAudit] = []
+        try:
+            turn = self._model.generate(
+                _proposal_prompt(
+                    finalization_input,
+                    authoring_guideline=self._authoring_guideline,
+                )
+            )
+        except ModelMalformedResponseError as error:
+            _append_error_audit(model_invocations, error)
+            diagnostics = getattr(error, "finalization_diagnostics", None)
+            contract_reason = (
+                diagnostics.get("contract_reason")
+                if isinstance(diagnostics, Mapping)
+                else None
+            )
+            safe_contract_reasons = {
+                "FINALIZATION_EMPTY",
+                "FINALIZATION_INVALID_JSON",
+                "FINALIZATION_WRONG_TOP_LEVEL",
+            }
+            return _failed(
+                finalization_input,
+                CharacterGenerationV2FailureReason.STRUCTURED_OUTPUT_FAILURE,
+                initial_call_count=1,
+                recovery_call_count=0,
+                model_invocations=model_invocations,
+                proposal_failure_code=(
+                    contract_reason
+                    if isinstance(contract_reason, str)
+                    and contract_reason in safe_contract_reasons
+                    else None
+                ),
+                proposal_failure_path=(
+                    "$"
+                    if isinstance(contract_reason, str)
+                    and contract_reason in safe_contract_reasons
+                    else None
+                ),
+                proposal_version=CHARACTER_DRAFT_PROPOSAL_V1,
+            )
+        except ModelError as error:
+            _append_error_audit(model_invocations, error)
+            return _failed(
+                finalization_input,
+                CharacterGenerationV2FailureReason.PROVIDER_FAILURE,
+                initial_call_count=1,
+                recovery_call_count=0,
+                model_invocations=model_invocations,
+                proposal_version=CHARACTER_DRAFT_PROPOSAL_V1,
+            )
+
+        _append_turn_audit(model_invocations, turn)
+        if not _has_structured_mapping(turn):
+            return _failed(
+                finalization_input,
+                CharacterGenerationV2FailureReason.STRUCTURED_OUTPUT_FAILURE,
+                initial_call_count=1,
+                recovery_call_count=0,
+                model_invocations=model_invocations,
+                proposal_version=CHARACTER_DRAFT_PROPOSAL_V1,
+            )
+        try:
+            proposal = CharacterDraftProposalV1.from_provider_mapping(
+                turn.structured_output,
+                finalization_input,
+            )
+        except CharacterDraftProposalError as error:
+            return _failed(
+                finalization_input,
+                CharacterGenerationV2FailureReason.PROPOSAL_CONTRACT_FAILURE,
+                initial_call_count=1,
+                recovery_call_count=0,
+                model_invocations=model_invocations,
+                proposal_failure_code=error.reason_code,
+                proposal_failure_path=error.field_path,
+                proposal_version=CHARACTER_DRAFT_PROPOSAL_V1,
+            )
+
+        return CharacterGenerationV2Result(
+            status=CharacterGenerationV2Status.COMPLETED,
+            audit=_audit(
+                finalization_input,
+                initial_call_count=1,
+                recovery_call_count=0,
+                model_invocations=model_invocations,
+                output_audit=None,
+                output_inspection=None,
+                naming_enforcement_status="FROZEN_PROPOSAL_NAME",
+                proposal_version=CHARACTER_DRAFT_PROPOSAL_V1,
+            ),
+            proposal=proposal,
+        )
+
+
+def _proposal_prompt(
+    finalization_input: CharacterFinalizationInputV1,
+    *,
+    authoring_guideline: str,
+) -> AgentPrompt:
+    """Request the one-call versioned proposal used by Live generation."""
 
     return _prompt(
         finalization_input,
-        system_contract=CHARACTER_GENERATION_V2_SYSTEM_CONTRACT,
+        system_contract=_with_authoring_guideline(
+            CHARACTER_GENERATION_V2_PROPOSAL_SYSTEM_CONTRACT,
+            authoring_guideline,
+        )
+        + "\n\n"
+        + CHARACTER_DRAFT_PROPOSAL_V1_PROMPT_CONTRACT,
+        payload=finalization_input.to_model_input(),
+        response_format=CHARACTER_DRAFT_PROPOSAL_V1,
+        invocation_purpose="generation",
+        turn_number=1,
+    )
+
+
+def _generation_prompt(
+    finalization_input: CharacterFinalizationInputV1,
+    *,
+    authoring_guideline: str,
+) -> AgentPrompt:
+    """Build the B1B prompt with the separate authoring-only guideline."""
+
+    return _prompt(
+        finalization_input,
+        system_contract=_with_authoring_guideline(
+            CHARACTER_GENERATION_V2_SYSTEM_CONTRACT,
+            authoring_guideline,
+        ),
         payload=finalization_input.to_model_input(),
         response_format="character_draft",
         invocation_purpose="generation",
@@ -330,16 +547,33 @@ def _generation_prompt(finalization_input: CharacterFinalizationInputV1) -> Agen
     )
 
 
-def _recovery_prompt(recovery_input: CharacterDraftRecoveryInputV1) -> AgentPrompt:
-    """Use the B1C recovery projection without rebuilding generation authority."""
+def _recovery_prompt(
+    recovery_input: CharacterDraftRecoveryInputV1,
+    *,
+    authoring_guideline: str,
+) -> AgentPrompt:
+    """Use B1C recovery input and the same non-factual authoring guidance."""
 
     return _prompt(
         recovery_input.finalization_input,
-        system_contract=CHARACTER_DRAFT_RECOVERY_SYSTEM_CONTRACT,
+        system_contract=_with_authoring_guideline(
+            CHARACTER_DRAFT_RECOVERY_SYSTEM_CONTRACT,
+            authoring_guideline,
+        ),
         payload=recovery_input.to_model_input(),
         response_format="character_draft_recovery",
         invocation_purpose="structural_recovery",
         turn_number=2,
+    )
+
+
+def _with_authoring_guideline(system_contract: str, guideline: str) -> str:
+    """Attach the confirmed guidance as prompt policy, separate from Canon evidence."""
+
+    return (
+        system_contract
+        + "\n\nAUTHORING_GUIDELINE-001 (authoring method, not an in-world fact):\n\n"
+        + guideline
     )
 
 
@@ -487,34 +721,6 @@ def _completed(
                 output_audit=output_audit,
                 output_inspection=output_inspection,
             )
-    age_requirement_data = finalization_input.semantic.get("age_requirement")
-    if age_requirement_data is not None:
-        try:
-            if not isinstance(age_requirement_data, Mapping):
-                raise TypeError("age_requirement must be a mapping")
-            age_requirement = ExplicitAgeRequirement.from_mapping(
-                age_requirement_data
-            )
-        except (TypeError, ValueError):
-            return _failed(
-                finalization_input,
-                CharacterGenerationV2FailureReason.HARD_REQUIREMENT_VIOLATION,
-                initial_call_count=initial_call_count,
-                recovery_call_count=recovery_call_count,
-                model_invocations=model_invocations,
-                output_audit=output_audit,
-                output_inspection=output_inspection,
-            )
-        if not age_requirement.satisfied_by(draft.age):
-            return _failed(
-                finalization_input,
-                CharacterGenerationV2FailureReason.HARD_REQUIREMENT_VIOLATION,
-                initial_call_count=initial_call_count,
-                recovery_call_count=recovery_call_count,
-                model_invocations=model_invocations,
-                output_audit=output_audit,
-                output_inspection=output_inspection,
-            )
     requested_affiliation_id = finalization_input.semantic.get(
         "requested_affiliation_id"
     )
@@ -557,6 +763,9 @@ def _failed(
     output_audit: CharacterDraftOutputAudit | None = None,
     output_inspection: CharacterDraftStructureInspection | None = None,
     naming_enforcement_status: str = "NOT_APPLICABLE",
+    proposal_failure_code: str | None = None,
+    proposal_failure_path: str | None = None,
+    proposal_version: str | None = None,
 ) -> CharacterGenerationV2Result:
     return CharacterGenerationV2Result(
         status=CharacterGenerationV2Status.FAILED,
@@ -569,6 +778,9 @@ def _failed(
             output_audit,
             output_inspection,
             naming_enforcement_status,
+            proposal_failure_code=proposal_failure_code,
+            proposal_failure_path=proposal_failure_path,
+            proposal_version=proposal_version,
         ),
     )
 
@@ -581,6 +793,10 @@ def _audit(
     output_audit: CharacterDraftOutputAudit | None,
     output_inspection: CharacterDraftStructureInspection | None,
     naming_enforcement_status: str = "NOT_APPLICABLE",
+    *,
+    proposal_failure_code: str | None = None,
+    proposal_failure_path: str | None = None,
+    proposal_version: str | None = None,
 ) -> CharacterGenerationV2Audit:
     return CharacterGenerationV2Audit(
         request_id=finalization_input.request_id,
@@ -592,4 +808,7 @@ def _audit(
         draft_output_audit=output_audit,
         draft_output_inspection=output_inspection,
         naming_enforcement=naming_enforcement_status,
+        proposal_failure_code=proposal_failure_code,
+        proposal_failure_path=proposal_failure_path,
+        proposal_version=proposal_version,
     )

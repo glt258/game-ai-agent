@@ -53,6 +53,7 @@ class CharacterGenerationField(str, Enum):
     STORY_HOOK = "story_hook"
     ABILITY_CONCEPT = "ability_concept"
     KNOWLEDGE_SCOPE = "knowledge_scope"
+    WEAPON_DESIGN = "weapon_design"
 
 
 CHARACTER_GENERATION_FIELDS: tuple[CharacterGenerationField, ...] = tuple(

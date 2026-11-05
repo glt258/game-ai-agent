@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from agents import AgentModel, ModelInvocationAudit
+from agents.reliability import generation_phase
 
 from ..context.schema import CharacterPlanningContextV2
 from . import concept_search_v2
@@ -89,8 +90,10 @@ def run_character_planning_v2_phase7(
     ):
         raise DecisionMetadataError("USER_DECIDE requires a structured user command")
 
-    search = concept_search_v2.run_concept_search_v2(context, model)
-    selector = concept_search_v2.run_concept_selector_v2(context, search.seeds, model)
+    with generation_phase("concept_search"):
+        search = concept_search_v2.run_concept_search_v2(context, model)
+    with generation_phase("selector"):
+        selector = concept_search_v2.run_concept_selector_v2(context, search.seeds, model)
     metadata = DecisionMetadataSet.from_selector(
         search.seeds,
         selector.selection,
@@ -111,13 +114,14 @@ def run_character_planning_v2_phase7(
         resolution,
         resolution_input.candidate_set,
     )
-    planner = plan_resolved_character_direction(
-        resolution,
-        resolution_input.candidate_set,
-        context.plan_v2,
-        context,
-        planner_model or model,
-    )
+    with generation_phase("planner"):
+        planner = plan_resolved_character_direction(
+            resolution,
+            resolution_input.candidate_set,
+            context.plan_v2,
+            context,
+            planner_model or model,
+        )
     effective_selection = _effective_selection_result(
         selector,
         resolution,

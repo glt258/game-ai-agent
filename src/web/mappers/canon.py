@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -97,6 +98,7 @@ def _character(data: Mapping[str, Any]) -> CanonCharacterSectionDTO:
     hook = _mapping(data.get("character_hook"))
     social_identity = _mapping(data.get("social_identity"))
     combat = _mapping(data.get("combat"))
+    gameplay = _mapping(data.get("gameplay"))
     return CanonCharacterSectionDTO(
         display_name=_text(name.get("display_name")) or "",
         aliases=_strings(name.get("aliases")),
@@ -106,7 +108,181 @@ def _character(data: Mapping[str, Any]) -> CanonCharacterSectionDTO:
         combat_role=_text(combat.get("tentative_role")),
         public_reputation=_text(social_identity.get("public_reputation")),
         tags=_strings(data.get("tags")),
+        profile={
+            "name": _pick(
+                name,
+                "mode",
+                "display_name",
+                "legal_name",
+                "native_name",
+                "localized_name",
+                "aliases",
+                "codename",
+                "stage_name",
+                "online_handle",
+                "common_address",
+            ),
+            "name_design": _pick(
+                _mapping(data.get("name_design")),
+                "strategy",
+                "references",
+                "linguistic_notes",
+                "thematic_connection",
+                "public_identity_connection",
+                "design_notes",
+            ),
+            "codename_design": _pick(
+                _mapping(data.get("codename_design")),
+                "value",
+                "origin_type",
+                "origin_story",
+                "literal_meaning",
+                "thematic_connection",
+                "current_usage",
+            ),
+            "address_rules": copy.deepcopy(_mapping(data.get("address_rules"))),
+            "basic_profile": _pick(
+                basic_profile,
+                "legal_age_status",
+                "gender",
+                "pronouns",
+                "nationality_or_cultural_background",
+                "occupation",
+                "workplace_or_school",
+            ),
+            "geography": _pick(
+                _mapping(data.get("geography")),
+                "current_city_id",
+                "home_district_id",
+                "primary_activity_areas",
+                "origin_context",
+            ),
+            "phenotype": _pick(
+                _mapping(data.get("phenotype")),
+                "category",
+                "visible_traits",
+                "design_notes",
+                "everyday_accommodations",
+            ),
+            "identity": _pick(
+                identity,
+                "faction_id",
+                "division_ids",
+                "roles",
+                "responsibilities",
+                "assignments",
+                "explicit_grants",
+            ),
+            "weapon_design": (
+                copy.deepcopy(data.get("weapon_design"))
+                if isinstance(data.get("weapon_design"), Mapping)
+                else None
+            ),
+            "character_hook": _pick(hook, "first_impression", "memorable_contrast"),
+            "personality": _pick(
+                _mapping(data.get("personality")),
+                "surface_traits",
+                "underlying_traits",
+                "values",
+                "contradictions",
+                "dislikes",
+                "habits",
+            ),
+            "life": _pick(
+                _mapping(data.get("life")),
+                "current_concerns",
+                "routine",
+                "hobbies",
+            )
+            | {
+                "social_connections": _social_connections(
+                    _mapping(data.get("life")).get("social_connections")
+                )
+            },
+            "narrative": _pick(
+                _mapping(data.get("narrative")),
+                "core_theme",
+                "personal_conflict",
+                "relationship_to_main_conflict",
+                "story_entry_points",
+                "growth_direction",
+            ),
+            "ability": _pick(
+                _mapping(data.get("ability")),
+                "status",
+                "rule",
+                "trigger",
+                "limitation",
+                "everyday_uses",
+                "professional_uses",
+                "risks",
+            ),
+            "gameplay": _pick(gameplay, "playable", "rarity", "release_status"),
+            "agent_profile": _pick(
+                _mapping(data.get("agent_profile")),
+                "knowledge_style",
+                "speech_style",
+                "communication_habits",
+                "default_information_behavior",
+            ),
+            "social_identity": _pick(
+                social_identity,
+                "economic_background",
+                "education_background",
+                "family_context",
+                "housing_context",
+                "public_reputation",
+                "professional_reputation",
+            ),
+            "combat": _pick(
+                combat,
+                "combat_participation_reason",
+                "tentative_role",
+                "notes",
+            ),
+            "canon_constraints": copy.deepcopy(data.get("canon_constraints", [])),
+            "tags": copy.deepcopy(data.get("tags", [])),
+        },
     )
+
+
+def _pick(source: Mapping[str, Any], *keys: str) -> dict[str, Any]:
+    """Project only reviewed, player-facing character profile fields."""
+
+    values: dict[str, Any] = {}
+    for key in keys:
+        if key not in source:
+            continue
+        value = source[key]
+        if isinstance(value, (list, Mapping)):
+            values[key] = copy.deepcopy(value)
+        elif value is None or isinstance(value, (str, bool, int, float)):
+            values[key] = value
+    return values
+
+
+def _social_connections(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    connections: list[dict[str, Any]] = []
+    for item in value:
+        if not isinstance(item, Mapping):
+            continue
+        relation_type = item.get("type")
+        description = item.get("description")
+        target_id = item.get("target_character_id")
+        if not isinstance(relation_type, str) or not isinstance(description, str):
+            continue
+        if target_id is not None and not isinstance(target_id, str):
+            continue
+        connections.append(
+            {
+                "type": relation_type,
+                "target_character_id": target_id,
+                "description": description,
+            }
+        )
+    return connections
 
 
 def _registry(data: Mapping[str, Any]) -> CanonRegistrySectionDTO:
@@ -161,10 +337,12 @@ def to_canon_detail(
     summary: Mapping[str, Any],
     relationships: list[dict[str, Any]],
     provenance: list[dict[str, Any]],
+    source_fingerprint: str,
 ) -> CanonEntityDetailDTO:
     return CanonEntityDetailDTO(
         schema_version="web-canon-entity/0.1",
         **_common_kwargs(summary),
+        source_fingerprint=source_fingerprint,
         sections=_sections(record.entity_type, _mapping(record.data)),
         relationships=[CanonRelationshipDTO(**item) for item in relationships],
         provenance=[CanonProvenanceDTO(**item) for item in provenance],

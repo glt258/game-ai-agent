@@ -1,5 +1,10 @@
 """Storage adapters for durable, domain-owned records."""
 
+from .character_draft_proposals import (
+    CharacterDraftProposalRecord,
+    CharacterDraftProposalRepository,
+    CharacterDraftProposalSummary,
+)
 from .character_persistence import CharacterPersistenceService
 from .character_skill_persistence import (
     BINDING_CONTRACT_VERSION,
@@ -18,7 +23,14 @@ from .characters import (
     PersistedCharacter,
     SavedCharacterSummary,
 )
+from .combat_skillkit_drafts import CombatSkillKitDraftRecord, CombatSkillKitDraftRepository
+from .combat_skillkit_generation_runs import (
+    CombatSkillKitGenerationRun,
+    CombatSkillKitGenerationRunRepository,
+)
 from .errors import (
+    CharacterDraftProposalNotFoundError,
+    CharacterDraftProposalRevisionConflictError,
     CharacterNotFoundError,
     CharacterRevisionConflictError,
     CharacterRevisionNotFoundError,
@@ -38,6 +50,7 @@ from .historical_reports import (
     StoredCharacterSkillAlignmentReport,
     StoredSkillEvaluationReport,
 )
+from .live_acceptance import LiveAcceptanceRepository
 from .skill_artifacts import (
     SkillArtifactRepository,
     StoredSkillArtifact,
@@ -50,6 +63,15 @@ __all__ = [
     "CURRENT_SCHEMA_VERSION",
     "CHARACTER_REVISION_CONTRACT_VERSION",
     "CharacterNotFoundError",
+    "CharacterDraftProposalNotFoundError",
+    "CharacterDraftProposalRecord",
+    "CharacterDraftProposalRepository",
+    "CharacterDraftProposalRevisionConflictError",
+    "CharacterDraftProposalSummary",
+    "CombatSkillKitDraftRecord",
+    "CombatSkillKitDraftRepository",
+    "CombatSkillKitGenerationRun",
+    "CombatSkillKitGenerationRunRepository",
     "CharacterPersistenceService",
     "CharacterRepository",
     "CharacterRevision",
@@ -69,6 +91,7 @@ __all__ = [
     "PersistenceUnitOfWork",
     "PersistenceWriteConflictError",
     "HistoricalReportPersistenceService",
+    "LiveAcceptanceRepository",
     "HistoricalReportRepository",
     "StoredCharacterKitRoleCoverageReport",
     "StoredCharacterSkillAlignmentReport",

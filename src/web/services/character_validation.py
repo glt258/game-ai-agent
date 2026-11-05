@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from agents.canon_checker import CanonChecker, CanonCheckReport
+from agents.canon_checker import CanonChecker, CanonCheckReport, CanonCheckStatus
 from agents.character_generation import (
     CharacterDesignRequest,
     CharacterDraft,
@@ -10,13 +10,21 @@ from agents.character_generation import (
     CharacterGenerationResult,
 )
 from agents.evaluation.context import EvaluationSubject
-from agents.evaluation.models import EvaluationResult
+from agents.evaluation.models import EvaluationOutcome, EvaluationResult
 from agents.evaluation.runner import EvaluationRunner
 from character_intelligence import CharacterDesignIntent, CharacterDesignPlan
+from character_intelligence.draft_proposal_v1 import (
+    CharacterDraftProposalError,
+    CharacterDraftProposalNeedsReview,
+    build_character_draft_from_review,
+)
 
 from ..errors import WebApplicationError, map_validation_exception
-from ..schemas.characters import CharacterGenerationRequestDTO
-from ..schemas.validation import CharacterValidationRequestDTO
+from ..schemas.characters import CharacterDraftDTO, CharacterGenerationRequestDTO
+from ..schemas.validation import (
+    CharacterDraftProposalValidationRequestDTO,
+    CharacterValidationRequestDTO,
+)
 from .character_generation_v2_production import CharacterGenerationApplication
 
 
@@ -26,6 +34,14 @@ class CharacterValidationApplicationResult:
     draft: CharacterDraft
     canon: CanonCheckReport
     evaluation: EvaluationResult
+
+
+@dataclass(frozen=True)
+class CharacterDraftProposalValidationApplicationResult:
+    status: str
+    missing_fields: tuple[str, ...] = ()
+    draft: CharacterDraft | None = None
+    validation: CharacterValidationApplicationResult | None = None
 
 
 def _plan_for_request(request: CharacterDesignRequest, *, factions=None) -> CharacterDesignPlan:
@@ -106,8 +122,57 @@ class CharacterValidationApplication:
                 retryable=False,
             ) from None
 
+    def validate_proposal(
+        self,
+        payload: CharacterDraftProposalValidationRequestDTO,
+    ) -> CharacterDraftProposalValidationApplicationResult:
+        """Create a strict draft only after explicit review and successful checks."""
+
+        if not isinstance(payload, CharacterDraftProposalValidationRequestDTO):
+            raise TypeError(
+                "payload must be CharacterDraftProposalValidationRequestDTO"
+            )
+        try:
+            draft = build_character_draft_from_review(
+                payload.proposal.model_dump(mode="python"),
+                review_confirmed=payload.confirmation == "I_CONFIRM_PROPOSAL_REVIEW",
+            )
+        except CharacterDraftProposalNeedsReview as error:
+            return CharacterDraftProposalValidationApplicationResult(
+                status="REVIEW_REQUIRED",
+                missing_fields=error.missing_fields,
+            )
+        except CharacterDraftProposalError as error:
+            raise WebApplicationError(
+                "CHARACTER_PROPOSAL_REVIEW_INVALID",
+                "The reviewed proposal cannot be converted to a formal draft.",
+                status_code=422,
+                stage="proposal_review",
+                retryable=False,
+                details={
+                    "reason_code": error.reason_code,
+                    "field_path": error.field_path,
+                },
+            ) from None
+
+        validation_request = CharacterValidationRequestDTO(
+            request=payload.request,
+            draft=CharacterDraftDTO.model_validate(draft.to_dict()),
+        )
+        validation = self.validate(validation_request)
+        passed = (
+            validation.canon.status is not CanonCheckStatus.FAIL
+            and validation.evaluation.outcome is not EvaluationOutcome.FAIL
+        )
+        return CharacterDraftProposalValidationApplicationResult(
+            status="VALIDATED" if passed else "REVIEW_REQUIRED",
+            draft=validation.draft if passed else None,
+            validation=validation,
+        )
+
 
 __all__ = [
     "CharacterValidationApplication",
     "CharacterValidationApplicationResult",
+    "CharacterDraftProposalValidationApplicationResult",
 ]
