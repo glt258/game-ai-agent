@@ -74,7 +74,12 @@ def test_projection_fingerprint_uses_only_relevant_character_fields():
 
     assert build_character_skill_design_context(
         request,
-        replace(result.draft, age=(result.draft.age or 0) + 1, name=result.draft.name + "x"),
+        replace(result.draft, legal_age_status="adult"),
+        result.design_plan,
+    ).source_context_fingerprint == context.source_context_fingerprint
+    assert build_character_skill_design_context(
+        request,
+        replace(result.draft, name=result.draft.name + "x"),
         result.design_plan,
     ).source_context_fingerprint != context.source_context_fingerprint
     assert build_character_skill_design_context(
@@ -130,10 +135,17 @@ def test_character_skill_context_is_backend_owned_and_provider_free():
     assert body["character_context_summary"]["ability_concept"] == character["draft"]["ability_concept"]
     assert calls == []
 
-    irrelevant = copy.deepcopy(character)
-    irrelevant["draft"]["age"] = 99
-    irrelevant["draft"]["name"] = "名字改动"
-    assert client.post("/api/characters/skill-context", json=irrelevant).json()["source_context_fingerprint"] != body["source_context_fingerprint"]
+    legal_status_only = copy.deepcopy(character)
+    legal_status_only["draft"]["legal_age_status"] = "adult"
+    assert client.post("/api/characters/skill-context", json=legal_status_only).json()["source_context_fingerprint"] == body["source_context_fingerprint"]
+
+    unsupported_exact_age = copy.deepcopy(character)
+    unsupported_exact_age["draft"]["age"] = 99
+    assert client.post("/api/characters/skill-context", json=unsupported_exact_age).status_code == 422
+
+    renamed = copy.deepcopy(character)
+    renamed["draft"]["name"] = "名字改动"
+    assert client.post("/api/characters/skill-context", json=renamed).json()["source_context_fingerprint"] != body["source_context_fingerprint"]
 
     relevant = copy.deepcopy(character)
     relevant["draft"]["ability_concept"] += "，增加一个明确的控制效果。"
@@ -141,7 +153,7 @@ def test_character_skill_context_is_backend_owned_and_provider_free():
 
 
 def test_character_skill_meta_exposes_ordered_backend_slot_contract():
-    client = TestClient(create_app())
+    client = TestClient(create_app(skill_playground_service=SkillPlaygroundApplication()))
 
     response = client.get("/api/characters/skill-meta")
 
@@ -397,7 +409,7 @@ def test_character_kit_evaluation_rejects_incomplete_or_tampered_artifact_transp
 
 
 def test_character_kit_validation_endpoint_returns_stable_empty_pass():
-    client = TestClient(create_app())
+    client = TestClient(create_app(skill_playground_service=SkillPlaygroundApplication()))
     response = client.post(
         "/api/characters/skill-kit/validate",
         json={

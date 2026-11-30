@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 from persistence import PersistenceUnitOfWork
 from runtime_paths import resolve_app_data_directory
 from web.app import create_app
+from web.services.skill_playground import SkillPlaygroundApplication
 
 
 def _unified_cli_command() -> list[str]:
@@ -129,7 +130,11 @@ def main() -> int:
     _assert_runtime_path_contract()
     with tempfile.TemporaryDirectory(prefix="along-street-platform-测试-") as temp_name:
         database_path = Path(temp_name) / "中文" / "studio.db"
-        app = create_app(database_path=database_path, generation_mode="offline")
+        app = create_app(
+            database_path=database_path,
+            generation_mode="offline",
+            skill_playground_service=SkillPlaygroundApplication(),
+        )
         with TestClient(app) as client:
             _expect(client.get("/api/system/health"), 200, "health")
             _expect(client.get("/openapi.json"), 200, "OpenAPI")

@@ -55,6 +55,7 @@ from ..services.character_skill_design import CharacterSkillDesignApplication
 from ..services.live_jobs import LiveJobRegistry, LiveJobSnapshot
 
 router = APIRouter(prefix="/characters", tags=["characters"])
+character_skill_router = APIRouter(prefix="/characters", tags=["characters"])
 
 
 def _service(request: Request) -> CharacterGenerationApplication:
@@ -193,7 +194,7 @@ def get_generation_job(job_id: str, request: Request) -> LiveJobStatusDTO:
     return _status(_jobs(request).get(job_id))
 
 
-@router.post(
+@character_skill_router.post(
     "/skill-context",
     response_model=CharacterSkillContextResponseDTO,
     responses={422: {"model": ErrorResponseDTO}},
@@ -205,12 +206,12 @@ def get_character_skill_context(
     return _skill_design(request).context(payload)
 
 
-@router.get("/skill-meta", response_model=CharacterSkillMetaDTO)
+@character_skill_router.get("/skill-meta", response_model=CharacterSkillMetaDTO)
 def get_character_skill_meta(request: Request) -> CharacterSkillMetaDTO:
     return _skill_design(request).meta()
 
 
-@router.post(
+@character_skill_router.post(
     "/skill-design",
     response_model=CharacterSkillDesignResponseDTO,
     responses={422: {"model": ErrorResponseDTO}, 503: {"model": ErrorResponseDTO}},
@@ -222,7 +223,7 @@ def design_character_skill(
     return _skill_design(request).design(payload)
 
 
-@router.post(
+@character_skill_router.post(
     "/skill-design/jobs",
     response_model=SkillLiveJobAcceptedDTO,
     status_code=202,
@@ -240,7 +241,7 @@ def submit_character_skill_design_job(
     return _skill_job_accepted(snapshot)
 
 
-@router.get(
+@character_skill_router.get(
     "/skill-design/jobs/{job_id}",
     response_model=SkillLiveJobStatusDTO,
     responses={404: {"model": ErrorResponseDTO}},
@@ -264,7 +265,7 @@ def evaluate_character_kit_role_coverage(
     return _character_kit_evaluation(request).evaluate(payload)
 
 
-@router.post(
+@character_skill_router.post(
     "/skill-kit/validate",
     response_model=CharacterKitValidationResponseDTO,
     responses={422: {"model": ErrorResponseDTO}},

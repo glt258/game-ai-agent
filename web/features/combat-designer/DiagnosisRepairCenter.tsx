@@ -1,6 +1,6 @@
 "use client";
 
-import {useEffect, useMemo, useState} from "react";
+import {useMemo, useState} from "react";
 
 import type {CombatSkillKitGenerationRunV2} from "../../lib/api/types";
 import {
@@ -43,15 +43,38 @@ export function DiagnosisRepairCenter({
     && !issue.repairStatus.includes("已尝试并通过阶段校验")
     && issue.repairStatus !== "SUCCEEDED");
   const firstOpenIssue = openIssues[0];
-  const [section, setSection] = useState<RepairCenterSection>("open");
-  const [selectedId, setSelectedId] = useState(firstOpenIssue?.id ?? "");
-  const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
-
-  useEffect(() => {
-    setSelectedId(firstOpenIssue?.id ?? "");
-    setSelectedGroupId(null);
-    setSection("open");
-  }, [run.run_id, openIssues.length, firstOpenIssue?.id]);
+  const selectionKey = `${run.run_id}:${openIssues.length}:${firstOpenIssue?.id ?? ""}`;
+  const [selection, setSelection] = useState<{
+    key: string;
+    section: RepairCenterSection;
+    selectedId: string;
+    selectedGroupId: string | null;
+  }>(() => ({
+    key: selectionKey,
+    section: "open",
+    selectedId: firstOpenIssue?.id ?? "",
+    selectedGroupId: null,
+  }));
+  const selectionIsCurrent = selection.key === selectionKey;
+  const section = selectionIsCurrent ? selection.section : "open";
+  const selectedId = selectionIsCurrent ? selection.selectedId : firstOpenIssue?.id ?? "";
+  const selectedGroupId = selectionIsCurrent ? selection.selectedGroupId : null;
+  const updateSelection = (patch: Partial<Omit<typeof selection, "key">>) => {
+    setSelection((current) => {
+      const base = current.key === selectionKey
+        ? current
+        : {
+            key: selectionKey,
+            section: "open" as RepairCenterSection,
+            selectedId: firstOpenIssue?.id ?? "",
+            selectedGroupId: null,
+          };
+      return {...base, ...patch};
+    });
+  };
+  const setSection = (value: RepairCenterSection) => updateSelection({section: value});
+  const setSelectedId = (value: string) => updateSelection({selectedId: value});
+  const setSelectedGroupId = (value: string | null) => updateSelection({selectedGroupId: value});
 
   const currentGroup = model.groups.find((group) => group.id === selectedGroupId) ?? null;
   const visibleIssues = section === "open"

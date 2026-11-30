@@ -64,23 +64,25 @@ export function StageCRepairWorkspace({
     setConfirmed(false);
   };
 
-  const loadWorkspace = async () => {
+  useEffect(() => {
+    let active = true;
+    void apiClient.getCombatSkillKitStageCRepairWorkspace(run.run_id).then((next) => {
+      if (active) setFromWorkspace(next);
+    }).catch((reason: unknown) => {
+      if (active) setError(reason instanceof ApiClientError ? reason.message : "无法读取本机加密 Stage C 响应。");
+    }).finally(() => {
+      if (active) setLoading(false);
+    });
+    return () => { active = false; };
+  }, [run.run_id]);
+
+  const refreshWorkspace = () => {
     setLoading(true);
     setError(null);
-    try {
-      setFromWorkspace(await apiClient.getCombatSkillKitStageCRepairWorkspace(run.run_id));
-    } catch (reason) {
+    void apiClient.getCombatSkillKitStageCRepairWorkspace(run.run_id).then(setFromWorkspace).catch((reason: unknown) => {
       setError(reason instanceof ApiClientError ? reason.message : "无法读取本机加密 Stage C 响应。");
-    } finally {
-      setLoading(false);
-    }
+    }).finally(() => setLoading(false));
   };
-
-  useEffect(() => {
-    void loadWorkspace();
-    // The run identity is fixed while this editor is mounted.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [run.run_id]);
 
   useEffect(() => {
     if (!workspace || !focusTarget?.fieldPath) return;
@@ -306,7 +308,7 @@ export function StageCRepairWorkspace({
 
   return (
     <section className="field-card full combat-stage-b-repair" aria-label="Stage C 数值人工修复工作区" data-testid="stage-c-repair-workspace">
-      <header className="combat-stage-b-repair-heading"><div><p className="section-label">Stage C 数值补充 · 离线操作</p><strong>只编辑数值提案，不修改 Stage A、Stage B、当前草稿或 Canon</strong></div><button className="button-secondary" disabled={busy || loading} onClick={() => void loadWorkspace()}>重新读取</button></header>
+      <header className="combat-stage-b-repair-heading"><div><p className="section-label">Stage C 数值补充 · 离线操作</p><strong>只编辑数值提案，不修改 Stage A、Stage B、当前草稿或 Canon</strong></div><button className="button-secondary" disabled={busy || loading} onClick={refreshWorkspace}>重新读取</button></header>
       {loading && <p>正在读取本机加密 Stage C 工件…</p>}
       {error && <p className="error-text" role="alert">{error}</p>}
       {notice && <p className="status-notice" role="status">{notice}</p>}

@@ -1,6 +1,6 @@
 "use client";
 
-import {useCallback, useEffect, useMemo, useRef, useState} from "react";
+import {useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore} from "react";
 
 import {ApiClientError, apiClient} from "../../lib/api/client";
 import {AIReviewFeedback, useAIReviewNavigation, type ReviewFeedback} from "../../lib/use-ai-review-navigation";
@@ -1325,7 +1325,15 @@ function SavedAuthoringDraftEditor({
   const [saving, setSaving] = useState(false);
   const [finalizing, setFinalizing] = useState(false);
   const [compiling, setCompiling] = useState(false);
-  const [acceptRuntimeGaps, setAcceptRuntimeGaps] = useState(false);
+  const runtimeGapAcceptanceKey = record
+    ? `${record.draft_id}:${record.revision}:${record.runtime_gap_digest ?? ""}`
+    : null;
+  const [acceptedRuntimeGapKey, setAcceptedRuntimeGapKey] = useState<string | null>(null);
+  const acceptRuntimeGaps = runtimeGapAcceptanceKey !== null
+    && acceptedRuntimeGapKey === runtimeGapAcceptanceKey;
+  const setAcceptRuntimeGaps = (accepted: boolean) => {
+    setAcceptedRuntimeGapKey(accepted ? runtimeGapAcceptanceKey : null);
+  };
   const [message, setMessage] = useState("");
   const [confirmedMechanicTextSlots, setConfirmedMechanicTextSlots] = useState<string[]>([]);
   const [confirmStatesAsWording, setConfirmStatesAsWording] = useState(false);
@@ -1671,16 +1679,16 @@ function AuthoringDraftPanel({
   const [busy, setBusy] = useState(false);
   const reviewNavigation = useAIReviewNavigation(run.run_id);
   const [formalDesignOpen, setFormalDesignOpen] = useState(false);
-  const [acceptRuntimeGaps, setAcceptRuntimeGaps] = useState(false);
   const [proposal, setProposal] = useState<{attempt_id?: string; slot: string; expected_revision: number; skill: AuthoringDraftSkill; compatibility_status?: "CURRENT" | "STALE"; repairIssueId?: string; repairInstruction?: string; repairFieldPath?: string | null} | null>(null);
+  const [syncedSkillProposalInput, setSyncedSkillProposalInput] = useState<{
+    runId: string;
+    proposals: CombatSkillKitGenerationRunV2["authoring_skill_proposals"];
+  } | null>(null);
   const [numericProposal, setNumericProposal] = useState<AuthoringNumericProposal | null>(null);
   const [numericProposalSelections, setNumericProposalSelections] = useState<Record<string, boolean>>({});
   const [confirmedMechanicTextSlots, setConfirmedMechanicTextSlots] = useState<string[]>([]);
   const [confirmStatesAsWording, setConfirmStatesAsWording] = useState(false);
 
-  useEffect(() => {
-    setAcceptRuntimeGaps(false);
-  }, [record?.revision, record?.runtime_gap_digest]);
   const [proposalConstellationEdits, setProposalConstellationEdits] = useState<Record<string, Partial<{name: string; effect: string}>>>({});
   const [nameProposalOverride, setNameProposalOverride] = useState<AuthoringNameProposal | null>(null);
   const [nameSelections, setNameSelections] = useState<Record<string, number>>({});
@@ -1689,7 +1697,7 @@ function AuthoringDraftPanel({
   const [nameStyleTheme, setNameStyleTheme] = useState("自由发挥");
   const [namePreference, setNamePreference] = useState("");
   const [namingIntent, setNamingIntent] = useState<"REDESIGN" | "POLISH">("REDESIGN");
-  const [requestedProductStep, setRequestedProductStep] = useState<AuthoringProductStep | null>(() => {
+  const initialRequestedProductStep = (() => {
     const pendingName = run.authoring_name_proposals?.[0];
     if (pendingName?.target_type === "constellation" || pendingName?.target_type === "constellation_group") return "constellations";
     if (pendingName || run.authoring_skill_proposals?.length) return "skills";
@@ -1699,7 +1707,9 @@ function AuthoringDraftPanel({
       return "numbers";
     }
     return null;
-  });
+  })();
+  const [requestedProductStepOverride, setRequestedProductStep] = useState<AuthoringProductStep | null>(null);
+  const savedProductStep = useSessionStorageItem(record ? `combat-authoring-step:${record.draft_id}` : null);
   const [selectedSkillSlot, setSelectedSkillSlot] = useState<CombatSkillSlotV2>(() => {
     const target = run.authoring_name_proposals?.[0]?.target_id ?? run.authoring_skill_proposals?.[0]?.slot;
     return target && SLOTS.some((slot) => slot.id === target) ? target as CombatSkillSlotV2 : "basic_attack";
@@ -1724,8 +1734,9 @@ function AuthoringDraftPanel({
   const [pendingNumericIssueFocus, setPendingNumericIssueFocus] = useState<NumericIssueRoute | null>(null);
   const [focusNumericTaskAfterReturn, setFocusNumericTaskAfterReturn] = useState(false);
   const [resourceExpiryDecision, setResourceExpiryDecision] = useState<"UNCONFIRMED" | "EXPIRES" | "NO_EXPIRY">("UNCONFIRMED");
-  const initializedLegacyStageRun = useRef<string | null>(null);
-  const initializedRecentChangeRun = useRef<string | null>(null);
+  const [initializedRecentChangeRunId, setInitializedRecentChangeRunId] = useState<string | null>(null);
+  const [previousCreativeFinalized, setPreviousCreativeFinalized] = useState<boolean | null>(null);
+  const [previousFocusSyncKey, setPreviousFocusSyncKey] = useState<string | null>(null);
   const [manualNumericTarget, setManualNumericTarget] = useState<string>("basic_attack");
   const [manualNumericLabel, setManualNumericLabel] = useState("");
   const [manualNumericValue, setManualNumericValue] = useState("");
@@ -1761,15 +1772,29 @@ function AuthoringDraftPanel({
     : run.authoring_name_proposals?.find((item) => item.target_type === "constellation" && item.target_id === activeConstellationId)
       ?? run.authoring_name_proposals?.find((item) => item.target_type === "constellation_group")
       ?? run.authoring_name_proposals?.[0] ?? null;
-  const mechanicReviews = mechanicReviewOverride
-    ? [mechanicReviewOverride, ...(run.authoring_constellation_modifications ?? []).filter((item) => item.attempt_id !== mechanicReviewOverride.attempt_id && item.target_id !== mechanicReviewOverride.target_id)]
+  const activeMechanicReviewOverride = mechanicReviewOverride
+    && !run.authoring_constellation_modifications?.some((item) => item.attempt_id === mechanicReviewOverride.attempt_id)
+    ? mechanicReviewOverride
+    : null;
+  const mechanicReviews = activeMechanicReviewOverride
+    ? [activeMechanicReviewOverride, ...(run.authoring_constellation_modifications ?? []).filter((item) => item.attempt_id !== activeMechanicReviewOverride.attempt_id && item.target_id !== activeMechanicReviewOverride.target_id)]
     : run.authoring_constellation_modifications ?? [];
+  const legacyDefaultProductStep = record
+    && run.workflow_mode !== "product_workbench_vnext"
+    && !run.recent_authoring_change
+    && !run.authoring_skill_proposals?.length
+    && !run.authoring_numeric_proposal
+    && !run.authoring_name_proposals?.length
+    ? derivedAuthoringProductStep(record)
+    : null;
+  const restoredProductStep = numericProposal?.numeric_draft_saved && savedProductStep === "review"
+    ? "review"
+    : null;
+  const requestedProductStep = requestedProductStepOverride
+    ?? restoredProductStep
+    ?? initialRequestedProductStep
+    ?? legacyDefaultProductStep;
   const activeProductStep = requestedProductStep ?? derivedAuthoringProductStep(record);
-  useEffect(() => {
-    if (!record || !numericProposal?.numeric_draft_saved) return;
-    const savedStep = window.sessionStorage.getItem(`combat-authoring-step:${record.draft_id}`);
-    if (savedStep === "review") setRequestedProductStep("review");
-  }, [record?.draft_id, numericProposal?.numeric_draft_saved]);
   useEffect(() => {
     const focus = pendingNumericIssueFocus;
     if (!focus || activeProductStep !== focus.step) return;
@@ -1829,11 +1854,6 @@ function AuthoringDraftPanel({
     });
     return () => window.cancelAnimationFrame(frame);
   }, [focusNumericTaskAfterReturn, activeProductStep, numericProposal?.attempt_id]);
-  useEffect(() => {
-    if (mechanicReviewOverride && run.authoring_constellation_modifications?.some((item) => item.attempt_id === mechanicReviewOverride.attempt_id)) {
-      setMechanicReviewOverride(null);
-    }
-  }, [run.authoring_constellation_modifications, mechanicReviewOverride]);
   useEffect(() => {
     let active = true;
     if (dirty.current) return () => { active = false; };
@@ -1913,40 +1933,38 @@ function AuthoringDraftPanel({
       savedValueIds ? savedValueIds.has(item.authoring_id) : true,
     ])));
   }, [run.run_id, run.authoring_numeric_proposal]);
-  useEffect(() => {
+  const proposalInputChanged = syncedSkillProposalInput === null
+    || syncedSkillProposalInput.runId !== run.run_id
+    || syncedSkillProposalInput.proposals !== run.authoring_skill_proposals;
+  if (proposalInputChanged) {
+    setSyncedSkillProposalInput({runId: run.run_id, proposals: run.authoring_skill_proposals});
     const recovered = run.authoring_skill_proposals?.[0];
-    if (!recovered) {
-      setProposal(null);
-      return;
-    }
-    setProposal((current) => ({
+    setProposal(recovered ? {
       attempt_id: recovered.attempt_id,
       slot: recovered.slot,
       expected_revision: recovered.expected_revision,
       skill: recovered.skill as AuthoringDraftSkill,
       compatibility_status: recovered.compatibility_status,
-      ...(current?.attempt_id === recovered.attempt_id && current.repairIssueId
-        ? {repairIssueId: current.repairIssueId, repairInstruction: current.repairInstruction, repairFieldPath: current.repairFieldPath}
+      ...(proposal?.attempt_id === recovered.attempt_id && proposal.repairIssueId
+        ? {repairIssueId: proposal.repairIssueId, repairInstruction: proposal.repairInstruction, repairFieldPath: proposal.repairFieldPath}
         : {}),
-    }));
-  }, [run.run_id, run.authoring_skill_proposals]);
-  useEffect(() => {
-    if (initializedRecentChangeRun.current === run.run_id || !Object.hasOwn(run, "recent_authoring_change")) return;
-    initializedRecentChangeRun.current = run.run_id;
+    } : null);
+  }
+  if (initializedRecentChangeRunId !== run.run_id && Object.hasOwn(run, "recent_authoring_change")) {
+    setInitializedRecentChangeRunId(run.run_id);
     const recent = run.recent_authoring_change;
-    if (!recent) return;
-    if (run.authoring_skill_proposals?.length || run.authoring_numeric_proposal) return;
-    if (recent.stage === "authoring_skill" && SLOTS.some((slot) => slot.id === recent.target_slot)) {
-      setRequestedProductStep("skills");
-      setSelectedSkillSlot(recent.target_slot as CombatSkillSlotV2);
-    } else if (recent.stage === "authoring_numeric") {
-      setRequestedProductStep(recent.target_constellation_id ? "constellations" : "numbers");
-      if (recent.target_constellation_id) {
-        setActiveConstellationId(recent.target_constellation_id);
-        setActiveNumericGroupId(recent.target_constellation_id as NumericGroupId);
-      } else if (recent.target_authoring_id) {
-        setActiveNumericId(recent.target_authoring_id);
-        setActiveNumericGroupId(numericGroupId(recent.target_authoring_id));
+    if (recent && !run.authoring_skill_proposals?.length && !run.authoring_numeric_proposal) {
+      if (recent.stage === "authoring_skill" && SLOTS.some((slot) => slot.id === recent.target_slot)) {
+        setRequestedProductStep("skills");
+        setSelectedSkillSlot(recent.target_slot as CombatSkillSlotV2);
+      } else if (recent.stage === "authoring_numeric") {
+        setRequestedProductStep(recent.target_constellation_id ? "constellations" : "numbers");
+        if (recent.target_constellation_id) {
+          setActiveConstellationId(recent.target_constellation_id);
+          setActiveNumericGroupId(recent.target_constellation_id as NumericGroupId);
+        } else if (recent.target_authoring_id) {
+          setActiveNumericId(recent.target_authoring_id);
+          setActiveNumericGroupId(numericGroupId(recent.target_authoring_id));
         } else {
           const after = recent.after as {values?: Array<{authoring_id?: string}>; constellations?: Array<{id?: string}>};
           const firstValueId = after.values?.find((value) => typeof value.authoring_id === "string")?.authoring_id;
@@ -1956,27 +1974,16 @@ function AuthoringDraftPanel({
             setActiveNumericGroupId(numericGroupId(firstValueId));
           }
           if (firstConstellationId) setActiveConstellationId(firstConstellationId);
+        }
       }
     }
-  }, [run.run_id, run.recent_authoring_change, run.authoring_skill_proposals, run.authoring_numeric_proposal]);
-  useEffect(() => {
-    if (!record || initializedLegacyStageRun.current === run.run_id) return;
-    initializedLegacyStageRun.current = run.run_id;
-    if (run.workflow_mode === "product_workbench_vnext"
-      || run.recent_authoring_change
-      || run.authoring_skill_proposals?.length
-      || run.authoring_numeric_proposal
-      || run.authoring_name_proposals?.length) return;
-    setRequestedProductStep(derivedAuthoringProductStep(record));
-  }, [record, run.run_id, run.workflow_mode, run.recent_authoring_change, run.authoring_skill_proposals, run.authoring_numeric_proposal, run.authoring_name_proposals]);
-  useEffect(() => {
-    if (record?.creative_finalized) {
-      setRequestedProductStep("review");
-      setFormalDesignOpen(false);
-    } else {
-      setFormalDesignOpen(false);
-    }
-  }, [record?.creative_finalized]);
+  }
+  const creativeDesignIsFinalized = record?.creative_finalized === true;
+  if (previousCreativeFinalized !== creativeDesignIsFinalized) {
+    setPreviousCreativeFinalized(creativeDesignIsFinalized);
+    if (creativeDesignIsFinalized) setRequestedProductStep("review");
+    setFormalDesignOpen(false);
+  }
   useEffect(() => {
     if (guidedCancelSignal > 0) stopGuidedCompletion.current = true;
   }, [guidedCancelSignal]);
@@ -2051,15 +2058,30 @@ function AuthoringDraftPanel({
       validation: record?.validation ?? null,
     });
   }, [record, proposal, numericProposal, nameProposal, busy, loadingDraft, run.run_id, run.audits, onWorkflowSnapshot]);
+  const focusSyncKey = focusTarget?.source === "authoring" && record
+    ? `${record.draft_id}:${focusTarget.kind}:${focusTarget.slot ?? ""}:${focusTarget.index ?? ""}:${focusTarget.fieldPath ?? ""}`
+    : null;
+  if (focusSyncKey !== previousFocusSyncKey) {
+    setPreviousFocusSyncKey(focusSyncKey);
+    if (focusSyncKey !== null && focusTarget?.source === "authoring") {
+      if (focusTarget.slot) {
+        setRequestedProductStep("skills");
+        if (SLOTS.some((slot) => slot.id === focusTarget.slot)) setSelectedSkillSlot(focusTarget.slot as CombatSkillSlotV2);
+      } else if (focusTarget.kind === "constellation") {
+        setRequestedProductStep("constellations");
+        if (focusTarget.index !== undefined) setActiveConstellationId(`C${focusTarget.index + 1}`);
+      } else if (focusTarget.kind === "number") {
+        setRequestedProductStep("numbers");
+        const match = focusTarget.fieldPath?.match(/numeric\.values\.([a-z][a-z0-9_]{1,79})/);
+        if (match) {
+          setActiveNumericId(match[1]);
+          setActiveNumericGroupId(numericGroupId(match[1]));
+        }
+      }
+    }
+  }
   useEffect(() => {
     if (!record || focusTarget?.source !== "authoring") return;
-    if (focusTarget.slot) {
-      setRequestedProductStep("skills");
-      if (SLOTS.some((slot) => slot.id === focusTarget.slot)) setSelectedSkillSlot(focusTarget.slot as CombatSkillSlotV2);
-    } else if (focusTarget.kind === "constellation") {
-      setRequestedProductStep("constellations");
-      if (focusTarget.index !== undefined) setActiveConstellationId(`C${focusTarget.index + 1}`);
-    } else if (focusTarget.kind === "number") setRequestedProductStep("numbers");
     const frame = window.requestAnimationFrame(() => {
       let target: HTMLElement | null = null;
       if (focusTarget.slot) {
@@ -2092,8 +2114,6 @@ function AuthoringDraftPanel({
       if (!target && focusTarget.kind === "number") {
         const match = focusTarget.fieldPath?.match(/numeric\.values\.([a-z][a-z0-9_]{1,79})/);
         if (match) {
-          setActiveNumericId(match[1]);
-          setActiveNumericGroupId(numericGroupId(match[1]));
           target = document.querySelector<HTMLElement>(`[data-diagnostic-path="${focusTarget.fieldPath}"]`)
             ?? document.querySelector<HTMLElement>(`[data-diagnostic-number="${match[1]}"]`);
         } else {
@@ -2116,14 +2136,6 @@ function AuthoringDraftPanel({
     });
     return () => window.cancelAnimationFrame(frame);
   }, [focusTarget, record]);
-  useEffect(() => {
-    if (dirty.current && !reportedDirty.current) {
-      reportedDirty.current = true;
-      onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
-    } else if (!dirty.current) {
-      reportedDirty.current = false;
-    }
-  }, [record, onDraftStatus]);
   async function recover() {
     setBusy(true);
     try {
@@ -2138,6 +2150,10 @@ function AuthoringDraftPanel({
     const states = [...record.draft.states];
     states[index] = build(states[index] ?? "");
     dirty.current = true;
+    if (!reportedDirty.current) {
+      reportedDirty.current = true;
+      onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
+    }
     setRecord({...record, draft: {...record.draft, states}});
   }
   function updateStateRuleDescription(index: number, description: string) {
@@ -2207,6 +2223,10 @@ function AuthoringDraftPanel({
       });
     }
     dirty.current = true;
+    if (!reportedDirty.current) {
+      reportedDirty.current = true;
+      onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
+    }
     setRecord({...record, draft: {...record.draft, numeric: {...numeric, values}}});
   }
   async function save() {
@@ -2268,6 +2288,7 @@ function AuthoringDraftPanel({
       setConfirmedMechanicTextSlots([]);
       setConfirmStatesAsWording(false);
       dirty.current = false;
+      reportedDirty.current = false;
       const returnToNumericTask = numericIssueContext !== null;
       if (returnToNumericTask) persistProductStep("numbers");
       setRequestedProductStep(returnToNumericTask ? "numbers" : null);
@@ -2317,6 +2338,7 @@ function AuthoringDraftPanel({
   function persistProductStep(step: AuthoringProductStep) {
     if (!record) return;
     window.sessionStorage.setItem(`combat-authoring-step:${record.draft_id}`, step);
+    window.dispatchEvent(new Event(SESSION_STORAGE_CHANGE_EVENT));
   }
   function inspectNumericIssue(issue: NumericValidationIssue) {
     if (!record) return;
@@ -2464,6 +2486,7 @@ function AuthoringDraftPanel({
           baseDraft.current = structuredClone(refreshed.draft);
           setRecord(refreshed);
           dirty.current = false;
+          reportedDirty.current = false;
         }
         setMessage("草稿修订已变化；C3 未修改。已重新读取最新草稿，请再次检查。");
         return false;
@@ -2473,6 +2496,7 @@ function AuthoringDraftPanel({
       baseDraft.current = structuredClone(saved.draft);
       setRecord(saved);
       dirty.current = false;
+      reportedDirty.current = false;
       setRequestedProductStep("constellations");
       setActiveConstellationId("C3");
       const sourceRebound = saved.source_compatibility?.draft_source_matches_current === true;
@@ -2859,6 +2883,7 @@ function AuthoringDraftPanel({
           : `提案已接受并自动保存；当前草稿仍有 ${remaining.length} 项未通过：${remaining.join("；")}`;
       baseDraft.current = structuredClone(checked.draft);
       dirty.current = false;
+      reportedDirty.current = false;
       setConfirmedMechanicTextSlots([]);
       setConfirmStatesAsWording(false);
       setRecord(checked);
@@ -2913,6 +2938,7 @@ function AuthoringDraftPanel({
           baseDraft.current = structuredClone(latest.draft);
           setRecord(latest);
           dirty.current = false;
+          reportedDirty.current = false;
         }
         try {
           onRunRefresh(await apiClient.getCombatSkillKitGenerationRun(run.run_id));
@@ -2934,6 +2960,7 @@ function AuthoringDraftPanel({
       baseDraft.current = structuredClone(saved.draft);
       setRecord(saved);
       dirty.current = false;
+      reportedDirty.current = false;
       setRequestedProductStep("constellations");
       const choices = Object.entries(resolutions).map(([id, choice]) =>
         choice === "keep_current" ? `${id} 保留当前内容`
@@ -3074,10 +3101,10 @@ function AuthoringDraftPanel({
       }
       baseDraft.current = structuredClone(finalized.draft);
       dirty.current = false;
+      reportedDirty.current = false;
       setRecord(finalized);
       setRequestedProductStep("review");
       setFormalDesignOpen(false);
-      setAcceptRuntimeGaps(false);
       setMessage("创作设计已定稿并保存在 Authoring Draft；尚未编译或验证，正式 Canon 未改变。");
       try {
         onRunRefresh(await apiClient.getCombatSkillKitGenerationRun(run.run_id));
@@ -3093,6 +3120,7 @@ function AuthoringDraftPanel({
           if (refreshed.creative_finalized) {
             baseDraft.current = structuredClone(refreshed.draft);
             dirty.current = false;
+            reportedDirty.current = false;
             setRecord(refreshed);
             setRequestedProductStep("review");
             setMessage("已恢复当前 Authoring Draft 的创作定稿状态；Runtime 仍待单独编译和验证。");
@@ -3194,7 +3222,7 @@ function AuthoringDraftPanel({
     setBusy(true);
     const completedSteps: string[] = [];
     let callsUsed = 0;
-    let callsBefore = authoringProviderCallsUsed(run.audits);
+    const callsBefore = authoringProviderCallsUsed(run.audits);
     let totalSteps = request.skillSlots.length + Number(request.includeConstellations) + Number(request.includeNumeric);
     let currentStep = "正在检查已保存的设计";
     let activePlanIndex: number | null = null;
@@ -3246,6 +3274,7 @@ function AuthoringDraftPanel({
       const saved = await loadDraft();
       baseDraft.current = structuredClone(saved.draft);
       dirty.current = false;
+      reportedDirty.current = false;
       setRecord(saved);
       return saved;
     };
@@ -3447,6 +3476,10 @@ function AuthoringDraftPanel({
   }, [guidedCompletionRequest, record, run.run_id]);
   function updateSkill(slot: string, field: "name" | "description" | "trigger" | "actions", value: string) {
     dirty.current = true;
+    if (!reportedDirty.current) {
+      reportedDirty.current = true;
+      onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
+    }
     if (field === "trigger" || field === "actions") {
       setConfirmedMechanicTextSlots((current) => current.filter((item) => item !== slot));
     }
@@ -3464,6 +3497,10 @@ function AuthoringDraftPanel({
   }
   function updateConstellationField(id: string, field: "name" | "effect", value: string) {
     dirty.current = true;
+    if (!reportedDirty.current) {
+      reportedDirty.current = true;
+      onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
+    }
     setRecord((current) => {
       if (!current) return current;
       if (!current.draft.numeric && current.draft.stage_c_proposal) {
@@ -3546,6 +3583,12 @@ function AuthoringDraftPanel({
       const localDraft = draftWithName(record.draft, targetType, targetId, name);
       const stillDirty = JSON.stringify(localDraft) !== JSON.stringify(saved.draft);
       dirty.current = stillDirty;
+      if (stillDirty && !reportedDirty.current) {
+        reportedDirty.current = true;
+        onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
+      } else if (!stillDirty) {
+        reportedDirty.current = false;
+      }
       setRecord({...saved, draft: localDraft});
       setMessage(stillDirty
         ? "名称已保存；其他未保存修改仍留在编辑器中，请保存后继续。"
@@ -3702,6 +3745,7 @@ function AuthoringDraftPanel({
       } else {
         baseDraft.current = structuredClone(saved.draft);
         dirty.current = false;
+        reportedDirty.current = false;
         setRecord(saved);
         setMessage(`名称“${saved.draft.skills[targetId]?.name ?? saved.draft.numeric?.constellations.find((entry) => entry.id === targetId)?.name ?? targetId}”已应用并保存。`);
         onDraftStatus(saved.validation.status === "PASSED" ? "REVALIDATED" : "REVALIDATION_FAILED",
@@ -3811,6 +3855,7 @@ function AuthoringDraftPanel({
         const saved = result.draft as unknown as AuthoringDraftRecord;
         baseDraft.current = structuredClone(saved.draft);
         dirty.current = false;
+        reportedDirty.current = false;
         setRecord(saved);
         onDraftStatus(
           saved.validation.status === "PASSED" ? "REVALIDATED" : "REVALIDATION_FAILED",
@@ -3890,6 +3935,10 @@ function AuthoringDraftPanel({
       authoringId = `${manualNumericTarget}_manual_${suffix}`;
     }
     dirty.current = true;
+    if (!reportedDirty.current) {
+      reportedDirty.current = true;
+      onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
+    }
     setRecord({...record, draft: {
       ...record.draft,
       numeric: {
@@ -4413,6 +4462,10 @@ function AuthoringDraftPanel({
         <p className="combat-authoring-brief">{run.brief?.trim() || "本任务没有单独保存的设计需求说明。"}</p>
         <label>角色名称<input aria-label="创作角色名称" value={record.draft.character_name} onChange={(event) => {
           dirty.current = true;
+          if (!reportedDirty.current) {
+            reportedDirty.current = true;
+            onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
+          }
           setRecord({...record, draft: {...record.draft, character_name: event.target.value}});
         }} /></label>
         <div className="combat-identity-grid">{(["element", "combat_profession", "team_role"] as const).map((field) => {
@@ -4420,6 +4473,10 @@ function AuthoringDraftPanel({
           const options = Object.entries(IDENTITY_LABELS[field]);
           const updateIdentity = (value: string) => {
             dirty.current = true;
+            if (!reportedDirty.current) {
+              reportedDirty.current = true;
+              onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
+            }
             setRecord({...record, draft: {...record.draft, combat_identity: {...record.draft.combat_identity, [field]: value}}});
           };
           return <label key={field}>{field === "element" ? "属性" : field === "combat_profession" ? "战斗职业" : "队伍职责"}
@@ -4536,6 +4593,10 @@ function AuthoringDraftPanel({
               <AIReviewFeedback feedback={reviewNavigation.feedback} source={`skill:${selectedSkillSlot}`} />
               {selectedSkillSlot === "r" && <button className="button-ghost" type="button" disabled={busy} onClick={() => {
                 dirty.current = true;
+                if (!reportedDirty.current) {
+                  reportedDirty.current = true;
+                  onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
+                }
                 const skills = {...record.draft.skills};
                 const enabling = record.draft.r_status === "NO_SKILL";
                 if (!enabling) delete skills.r;
@@ -4605,10 +4666,18 @@ function AuthoringDraftPanel({
       </section>}
       <label>机制说明（每行一项）<textarea aria-label="创作机制说明" value={record.draft.mechanism_notes.join("\n")} onChange={(event) => {
         dirty.current = true;
+        if (!reportedDirty.current) {
+          reportedDirty.current = true;
+          onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
+        }
         setRecord({...record, draft: {...record.draft, mechanism_notes: event.target.value.split("\n")}});
       }} /></label>
       <label>状态与时效说明（每行一项）<textarea ref={stateDescriptionsRef} data-diagnostic-path="states" aria-label="创作状态说明" value={record.draft.states.join("\n")} onChange={(event) => {
         dirty.current = true;
+        if (!reportedDirty.current) {
+          reportedDirty.current = true;
+          onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
+        }
         setConfirmStatesAsWording(false);
         setRecord({...record, draft: {...record.draft, states: event.target.value.split("\n")}});
       }} /></label>
@@ -4883,11 +4952,19 @@ function AuthoringDraftPanel({
                       : "当前没有该等级的已展开成长值"}</p>
               <label>基础数值<input aria-label={`数值 ${selectedNumericEntry.label}`} data-diagnostic-path={`numeric.values.${selectedNumericEntry.authoring_id}.value`} value={selectedNumericEntry.value} onChange={(event) => {
                 dirty.current = true;
+                if (!reportedDirty.current) {
+                  reportedDirty.current = true;
+                  onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
+                }
                 const numeric = record.draft.numeric ?? currentNumeric;
                 setRecord({...record, draft: {...record.draft, numeric: {...numeric, values: numeric.values.map((item) => item.authoring_id === selectedNumericEntry.authoring_id ? {...item, value: event.target.value} : item)}}});
               }} /></label>
               {(["level_12", "level_15"] as const).map((field) => <label key={field}>{field === "level_12" ? "12 级锚点" : "15 级锚点"}<input aria-label={`${selectedNumericEntry.label} ${field === "level_12" ? "12级" : "15级"}`} data-diagnostic-path={`numeric.values.${selectedNumericEntry.authoring_id}.${field}`} value={selectedNumericEntry[field] ?? ""} onChange={(event) => {
                 dirty.current = true;
+                if (!reportedDirty.current) {
+                  reportedDirty.current = true;
+                  onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
+                }
                 const numeric = record.draft.numeric ?? currentNumeric;
                 setRecord({...record, draft: {...record.draft, numeric: {...numeric, values: numeric.values.map((item) => item.authoring_id === selectedNumericEntry.authoring_id ? {...item, [field]: event.target.value || null} : item)}}});
               }} /></label>)}
@@ -4902,6 +4979,10 @@ function AuthoringDraftPanel({
           <div className="combat-stage-c-fields">
             {Object.entries(asRecord(record.draft.stage_c_proposal.values) ?? {}).map(([key, value], index) => <label key={key}>{numericLabel(key, index)}<input aria-label={`已保存数值 ${numericLabel(key, index)}`} data-diagnostic-path={`numeric.values.${key}`} value={String(value)} onChange={(event) => {
               dirty.current = true;
+              if (!reportedDirty.current) {
+                reportedDirty.current = true;
+                onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
+              }
               const stageC = record.draft.stage_c_proposal!;
               setRecord({...record, draft: {...record.draft, stage_c_proposal: {...stageC, values: {...asRecord(stageC.values), [key]: event.target.value}}}});
             }} /></label>)}
@@ -4924,6 +5005,10 @@ function AuthoringDraftPanel({
           <summary>输出循环与数值高级内容</summary>
           {record.draft.numeric && <label className="combat-authoring-rotations">输出循环（每行一项）<textarea aria-label="数值输出循环" value={record.draft.numeric.rotations.join("\n")} onChange={(event) => {
             dirty.current = true;
+            if (!reportedDirty.current) {
+              reportedDirty.current = true;
+              onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
+            }
             setRecord({...record, draft: {...record.draft, numeric: {...record.draft.numeric!, rotations: event.target.value.split("\n")}}});
           }} /></label>}
         </details>
@@ -5288,8 +5373,12 @@ function AuthoringReviewPanel({
   onOpenRuntimeDraft?: (draftId: string) => void;
   onContinueEditing: () => void;
 }) {
-  const [acceptRuntimeGaps, setAcceptRuntimeGaps] = useState(false);
-  useEffect(() => setAcceptRuntimeGaps(false), [record.revision, record.runtime_gap_digest]);
+  const runtimeGapAcceptanceKey = `${record.draft_id}:${record.revision}:${record.runtime_gap_digest ?? ""}`;
+  const [acceptedRuntimeGapKey, setAcceptedRuntimeGapKey] = useState<string | null>(null);
+  const acceptRuntimeGaps = acceptedRuntimeGapKey === runtimeGapAcceptanceKey;
+  const setAcceptRuntimeGaps = (accepted: boolean) => {
+    setAcceptedRuntimeGapKey(accepted ? runtimeGapAcceptanceKey : null);
+  };
   const complete = record.validation.status === "PASSED"
     && !authoringNeedsConstellations(record)
     && !authoringNeedsNumericValues(record);
@@ -5590,6 +5679,9 @@ function AuthoringNameProposalCard({
   feedback?: ReviewFeedback | null;
 }) {
   const item = proposal.proposal.items.find((entry) => entry.target_id === targetId);
+  const [expandedCandidateName, setExpandedCandidateName] = useState<string | null>(null);
+  const [adjusting, setAdjusting] = useState(false);
+  const [manualNames, setManualNames] = useState<Record<string, string>>({});
   if (!item) return null;
   const appliedName = proposal.applied_names[targetId];
   const sourceAttemptId = proposal.constellation_source_attempt_ids?.[targetId]
@@ -5599,9 +5691,6 @@ function AuthoringNameProposalCard({
   const invalidatedCandidates = item.candidates.filter((candidate) => !nameCandidateAvailable(proposal, candidate));
   const stale = proposal.compatibility_status !== "CURRENT" || currentRevision !== proposal.latest_applied_revision;
   const label = SLOTS.find((slot) => slot.id === targetId)?.label ?? targetId;
-  const [expandedCandidateName, setExpandedCandidateName] = useState<string | null>(null);
-  const [adjusting, setAdjusting] = useState(false);
-  const [manualNames, setManualNames] = useState<Record<string, string>>({});
   const manualKey = `${proposal.attempt_id}:${targetId}:${selectedAvailableIndex}`;
   const manualName = manualNames[manualKey] ?? null;
   const hasManualEdits = Object.keys(manualNames).some((key) => key.startsWith(`${proposal.attempt_id}:${targetId}:`));
@@ -5984,7 +6073,7 @@ function GenerationRunPanel({
   const [diagnosticTarget, setDiagnosticTarget] = useState<RepairDiagnostic | null>(null);
   const [repairRequest, setRepairRequest] = useState<RepairRequest | null>(null);
   const [repairEvents, setRepairEvents] = useState<Record<string, {status: RepairCenterStatus; message: string}>>({});
-  const [stageBDiagnostic, setStageBDiagnostic] = useState<{
+  const [stageBDiagnosticState, setStageBDiagnosticState] = useState<{
     runId: string;
     status: "LOADING" | "READY" | "UNAVAILABLE";
     capabilityGaps: Array<Record<string, unknown>>;
@@ -5999,18 +6088,22 @@ function GenerationRunPanel({
   const authoringOpenByDefault = active
     || authoringWorkspace
     || (run.status === "FAILED" && hasSavedDesignContent);
-  const [authoringOpen, setAuthoringOpen] = useState(authoringOpenByDefault);
-  const [authoringTouched, setAuthoringTouched] = useState(false);
-  const authoringRunId = useRef(run.run_id);
-  useEffect(() => {
-    if (authoringRunId.current !== run.run_id) {
-      authoringRunId.current = run.run_id;
-      setAuthoringTouched(false);
-      setAuthoringOpen(authoringOpenByDefault);
-      return;
-    }
-    if (!authoringTouched) setAuthoringOpen(authoringOpenByDefault);
-  }, [run.run_id, authoringOpenByDefault, authoringTouched]);
+  const [authoringView, setAuthoringView] = useState<{runId: string; open: boolean; touched: boolean} | null>(null);
+  const authoringViewIsCurrent = authoringView?.runId === run.run_id;
+  const authoringOpen = authoringViewIsCurrent && authoringView.touched
+    ? authoringView.open
+    : authoringOpenByDefault;
+  const setAuthoringOpen = useCallback((open: boolean) => {
+    setAuthoringView({runId: run.run_id, open, touched: true});
+  }, [run.run_id]);
+  const setAuthoringTouched = useCallback((touched: boolean) => {
+    setAuthoringView((current) => {
+      const base = current?.runId === run.run_id
+        ? current
+        : {runId: run.run_id, open: authoringOpenByDefault, touched: false};
+      return {...base, touched};
+    });
+  }, [authoringOpenByDefault, run.run_id]);
   const handleRepairEvent = useCallback((event: RepairEvent) => {
     setRepairEvents((current) => ({...current, [event.issueId]: {status: event.status, message: event.message}}));
     if (event.status === "AWAITING_ACCEPTANCE") {
@@ -6037,7 +6130,7 @@ function GenerationRunPanel({
       if (historyDetailsRef.current) historyDetailsRef.current.open = true;
       technicalDetailsRef.current?.scrollIntoView({behavior: "smooth", block: "center"});
     }
-  }, []);
+  }, [setAuthoringOpen, setAuthoringTouched]);
   const openManualRepair = useCallback((issue: RepairDiagnostic) => {
     setDiagnosisOpen(false);
     locateDiagnostic(issue);
@@ -6061,7 +6154,7 @@ function GenerationRunPanel({
       instruction,
     });
     handleRepairEvent({issueId: issue.id, status: "REQUESTED", message: "已发起用户授权的局部修复请求；尚未更改草稿。"});
-  }, [handleRepairEvent, run.run_id]);
+  }, [handleRepairEvent, run.run_id, setAuthoringOpen, setAuthoringTouched]);
 
   useEffect(() => {
     if (!diagnosticTarget) return;
@@ -6143,25 +6236,24 @@ function GenerationRunPanel({
   const stageBResponseContract = asSafeText(run.error?.details.response_contract);
   const stageBRepairSupported = stageBResponseContract === "combat_skillkit_skill_ir_v2"
     || (!stageBResponseContract && run.pipeline_version === 3);
+  const unsupportedStageBDiagnosticMessage = stageBResponseContract === "combat_skillkit_authoring_ir_v1"
+    ? "此失败响应使用创作草稿契约；请在可视化创作草稿中修复。机制 GAP 与执行状态仍需分别判断。"
+    : "此失败响应契约没有匹配的离线 Stage B 修复工作区；系统不会推断机制 GAP 或要求填写内部字段。";
+  const stageBDiagnostic = stageBDiagnosticState?.runId === run.run_id
+    ? stageBDiagnosticState
+    : diagnosisOpen && run.error && run.current_stage === "skill_mechanics" && hasArtifact
+      ? stageBRepairSupported
+        ? {runId: run.run_id, status: "LOADING" as const, capabilityGaps: [], message: "正在读取本机加密 Stage B 诊断；没有调用模型。"}
+        : {runId: run.run_id, status: "UNAVAILABLE" as const, capabilityGaps: [], message: unsupportedStageBDiagnosticMessage}
+      : null;
   useEffect(() => {
     if (!diagnosisOpen || !run.error || run.current_stage !== "skill_mechanics" || !hasArtifact) return;
     if (requestedStageBDiagnostic.current === run.run_id) return;
     requestedStageBDiagnostic.current = run.run_id;
-    if (!stageBRepairSupported) {
-      setStageBDiagnostic({
-        runId: run.run_id,
-        status: "UNAVAILABLE",
-        capabilityGaps: [],
-        message: stageBResponseContract === "combat_skillkit_authoring_ir_v1"
-          ? "此失败响应使用创作草稿契约；请在可视化创作草稿中修复。机制 GAP 与执行状态仍需分别判断。"
-          : "此失败响应契约没有匹配的离线 Stage B 修复工作区；系统不会推断机制 GAP 或要求填写内部字段。",
-      });
-      return;
-    }
-    setStageBDiagnostic({runId: run.run_id, status: "LOADING", capabilityGaps: [], message: "正在读取本机加密 Stage B 诊断；没有调用模型。"});
+    if (!stageBRepairSupported) return;
     void apiClient.getCombatSkillKitStageBRepairWorkspace(run.run_id).then((workspace) => {
       const capabilityGaps = workspace.validation.capability_gaps;
-      setStageBDiagnostic({
+      setStageBDiagnosticState({
         runId: run.run_id,
         status: "READY",
         capabilityGaps,
@@ -6170,7 +6262,7 @@ function GenerationRunPanel({
           : "此 Stage B 工件没有报告机制能力 GAP；执行验证仍未运行。",
       });
     }).catch(() => {
-      setStageBDiagnostic({
+      setStageBDiagnosticState({
         runId: run.run_id,
         status: "UNAVAILABLE",
         capabilityGaps: [],
@@ -6382,6 +6474,52 @@ function creativeBriefStorageKey(characterId: string): string {
   return `combat-designer-creative-brief:${characterId}`;
 }
 
+const SESSION_STORAGE_CHANGE_EVENT = "combat-designer:session-storage-change";
+const CREATIVE_BRIEF_STORAGE_CHANGE_EVENT = "combat-designer:creative-brief-change";
+const CREATIVE_BRIEF_STORAGE_ERROR = Symbol("creative-brief-storage-error");
+
+function subscribeToSessionStorage(onChange: () => void): () => void {
+  window.addEventListener(SESSION_STORAGE_CHANGE_EVENT, onChange);
+  return () => window.removeEventListener(SESSION_STORAGE_CHANGE_EVENT, onChange);
+}
+
+function readSessionStorageItem(key: string | null): string | null {
+  if (!key) return null;
+  try {
+    return window.sessionStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function useSessionStorageItem(key: string | null): string | null {
+  const getSnapshot = useCallback(() => readSessionStorageItem(key), [key]);
+  return useSyncExternalStore(subscribeToSessionStorage, getSnapshot, () => null);
+}
+
+function subscribeToCreativeBriefStorage(onChange: () => void): () => void {
+  window.addEventListener("storage", onChange);
+  window.addEventListener(CREATIVE_BRIEF_STORAGE_CHANGE_EVENT, onChange);
+  return () => {
+    window.removeEventListener("storage", onChange);
+    window.removeEventListener(CREATIVE_BRIEF_STORAGE_CHANGE_EVENT, onChange);
+  };
+}
+
+function readCreativeBriefSnapshot(characterId: string): string | null | typeof CREATIVE_BRIEF_STORAGE_ERROR {
+  if (!characterId) return null;
+  try {
+    return window.localStorage.getItem(creativeBriefStorageKey(characterId));
+  } catch {
+    return CREATIVE_BRIEF_STORAGE_ERROR;
+  }
+}
+
+function useCreativeBriefStorage(characterId: string): string | null | typeof CREATIVE_BRIEF_STORAGE_ERROR {
+  const getSnapshot = useCallback(() => readCreativeBriefSnapshot(characterId), [characterId]);
+  return useSyncExternalStore(subscribeToCreativeBriefStorage, getSnapshot, () => null);
+}
+
 function replaceAuthoringDraftQuery(draftId: string | null): void {
   const url = new URL(window.location.href);
   if (draftId) url.searchParams.set("draft_id", draftId);
@@ -6419,7 +6557,14 @@ export function CombatDesigner() {
   const [aiResult, setAiResult] = useState<CombatSkillKitAiResult | null>(null);
   const [pendingAiResult, setPendingAiResult] = useState<CombatSkillKitAiResult | null>(null);
   const [legacyReviewKey, setLegacyReviewKey] = useState("legacy:restored");
-  const legacyReviewNavigation = useAIReviewNavigation(kit?.character_id ?? "no-combat-character");
+  const {
+    rootRef: legacyReviewRootRef,
+    start: startLegacyReview,
+    complete: completeLegacyReview,
+    fail: failLegacyReview,
+    cancel: cancelLegacyReview,
+    feedback: legacyReviewFeedback,
+  } = useAIReviewNavigation(kit?.character_id ?? "no-combat-character");
   const [pendingAiScope, setPendingAiScope] = useState<string | null>(null);
   const [pendingAiBaseKit, setPendingAiBaseKit] = useState<CombatSkillKitV2 | null>(null);
   const [generationRun, setGenerationRun] = useState<CombatSkillKitGenerationRunV2 | null>(null);
@@ -6427,7 +6572,7 @@ export function CombatDesigner() {
   const [guidedCompletionRequest, setGuidedCompletionRequest] = useState<GuidedCompletionRequest | null>(null);
   const [guidedProgress, setGuidedProgress] = useState<GuidedCompletionProgress | null>(null);
   const [guidedCancelSignal, setGuidedCancelSignal] = useState(0);
-  const [aiBrief, setAiBrief] = useState("");
+  const [aiBriefOverride, setAiBriefOverride] = useState<{characterId: string; value: string} | null>(null);
   const [aiScope, setAiScope] = useState("all");
   const [continueScope, setContinueScope] = useState("");
   const [aiMode, setAiMode] = useState<AiCreationMode>("full");
@@ -6455,6 +6600,7 @@ export function CombatDesigner() {
   const draftAutoRestoreRef = useRef<string | null>(null);
   const applyingPendingAiResultRef = useRef(false);
   const guidedCompletionStartingRef = useRef(false);
+  const guidedCompletionRequestSequence = useRef(0);
   const creativeBriefSavePromiseRef = useRef<Promise<boolean> | null>(null);
 
   const reportAuthoringWorkflow = useCallback((snapshot: AuthoringWorkflowSnapshot | null) => {
@@ -6485,27 +6631,23 @@ export function CombatDesigner() {
   const productWorkflowRun = Boolean(currentGenerationRun
     && (currentGenerationRun.workflow_mode === "product_workbench_vnext" || currentGenerationRun.pipeline_version >= 4));
 
-  useEffect(() => {
-    if (!selectedCharacterId) {
-      setAiBrief("");
-      return;
-    }
-    const storageKey = creativeBriefStorageKey(selectedCharacterId);
-    let storedBrief: string | null = null;
-    try {
-      storedBrief = window.localStorage.getItem(storageKey);
-    } catch {
-      setNotice("无法读取本机保存的设计要求；系统会尝试从已保存创作草稿恢复。 ");
-      storedBrief = null;
-    }
-    const draftBrief = authoringWorkflow
-      && currentGenerationRun
-      && authoringWorkflow.runId === currentGenerationRun.run_id
-      && authoringWorkflow.hasDraft
-      ? authoringWorkflow.creativeBrief
-      : "";
-    setAiBrief(storedBrief ?? (draftBrief || currentGenerationRun?.brief || ""));
-  }, [selectedCharacterId, currentGenerationRun?.run_id, currentGenerationRun?.brief, authoringWorkflow?.runId, authoringWorkflow?.hasDraft, authoringWorkflow?.creativeBrief]);
+  const storedCreativeBrief = useCreativeBriefStorage(selectedCharacterId);
+  const draftCreativeBrief = authoringWorkflow
+    && currentGenerationRun
+    && authoringWorkflow.runId === currentGenerationRun.run_id
+    && authoringWorkflow.hasDraft
+    ? authoringWorkflow.creativeBrief
+    : "";
+  const fallbackCreativeBrief = selectedCharacterId
+    ? draftCreativeBrief || currentGenerationRun?.brief || ""
+    : "";
+  const aiBrief = aiBriefOverride?.characterId === selectedCharacterId
+    ? aiBriefOverride.value
+    : typeof storedCreativeBrief === "string"
+      ? storedCreativeBrief
+      : fallbackCreativeBrief;
+  const setAiBrief = (value: string) => setAiBriefOverride({characterId: selectedCharacterId, value});
+  const creativeBriefStorageUnavailable = storedCreativeBrief === CREATIVE_BRIEF_STORAGE_ERROR;
   const missingSkillSlots = kit
     ? SLOTS.filter(({id}) => {
       const status = kit.skills[id].status;
@@ -7393,7 +7535,7 @@ export function CombatDesigner() {
     const requestedCharacterId = requestKit.character_id;
     const requestedFingerprint = requestKit.source_fingerprint;
     const requestedEditRevision = kitEditRevisionRef.current;
-    const reviewOperation = requestedScope !== "all" ? legacyReviewNavigation.start("legacy-design", "正在生成局部修改建议，已有内容和方案保留。") : null;
+    const reviewOperation = requestedScope !== "all" ? startLegacyReview("legacy-design", "正在生成局部修改建议，已有内容和方案保留。") : null;
     if (requestedScope !== "all" && !reviewOperation) return;
     if (requestedScope === "all") {
       setPendingAiScope(requestedScope);
@@ -7428,7 +7570,7 @@ export function CombatDesigner() {
           if (reviewOperation) {
             const key = `legacy:${reviewOperation.id}`;
             setLegacyReviewKey(key);
-            legacyReviewNavigation.complete(reviewOperation, key);
+            completeLegacyReview(reviewOperation, key);
           }
           setNotice(kitEditRevisionRef.current !== requestedEditRevision
             ? `AI 提案已返回。接受后会替换${scopeLabel(requestedScope)}，并保留其它当前修改。`
@@ -7455,7 +7597,7 @@ export function CombatDesigner() {
       }
       acceptGenerationRun(completed, requestedCharacterId, requestedFingerprint, requestedEditRevision);
     } catch (caught) {
-      if (reviewOperation) legacyReviewNavigation.fail(reviewOperation, safeMessage(caught, "局部修改失败，原方案保留。"));
+      if (reviewOperation) failLegacyReview(reviewOperation, safeMessage(caught, "局部修改失败，原方案保留。"));
       if (caught instanceof ApiClientError) {
         setAiFailure(caught);
         setError(caught.message);
@@ -7897,7 +8039,7 @@ export function CombatDesigner() {
       return;
     }
     const request = {
-      id: Date.now(),
+      id: ++guidedCompletionRequestSequence.current,
       runId: currentGenerationRun.run_id,
       skillSlots,
       includeConstellations,
@@ -8200,8 +8342,8 @@ export function CombatDesigner() {
   />;
 
   return (
-    <main ref={legacyReviewNavigation.rootRef} className="combat-designer-shell" onClickCapture={(event) => {
-      if ((event.target as HTMLElement).closest('[role="tablist"][aria-label="战斗技能设计工作台"] button')) legacyReviewNavigation.cancel();
+    <main ref={legacyReviewRootRef} className="combat-designer-shell" onClickCapture={(event) => {
+      if ((event.target as HTMLElement).closest('[role="tablist"][aria-label="战斗技能设计工作台"] button')) cancelLegacyReview();
     }}>
       <header className="combat-designer-header">
         <div className="combat-header-identity">
@@ -8283,6 +8425,7 @@ export function CombatDesigner() {
         {draftLoadFailure && <button className="button-secondary" type="button" disabled={busy} onClick={retryDraftLoad}>重试加载草稿</button>}
       </div>}
       {aiFailure && error === aiFailure.message && <CombatAiFailureDetails error={aiFailure} />}
+      {creativeBriefStorageUnavailable && <div className="combat-feedback" role="status">无法读取本机保存的设计要求；系统会尝试从已保存创作草稿恢复。</div>}
       {notice && <div className="combat-feedback" role="status">{notice}</div>}
       {hasInvalidEditor && <div className="combat-feedback combat-feedback-error notice error" role="alert">有结构内容格式错误。修正后才能保存草稿。</div>}
       <div className={`combat-designer-layout${productWorkflowRun && authoritativeAuthoringDraftLoaded ? " combat-workbench-focused" : ""}`}>
@@ -8331,7 +8474,10 @@ export function CombatDesigner() {
               const value = event.target.value;
               setAiBrief(value);
               try {
-                if (selectedCharacterId) window.localStorage.setItem(creativeBriefStorageKey(selectedCharacterId), value);
+                if (selectedCharacterId) {
+                  window.localStorage.setItem(creativeBriefStorageKey(selectedCharacterId), value);
+                  window.dispatchEvent(new Event(CREATIVE_BRIEF_STORAGE_CHANGE_EVENT));
+                }
               } catch {
                 setError("浏览器暂时无法保存这条设计要求；生成后仍会随创作任务保存。请保持页面打开直到任务接受。");
               }
@@ -8455,7 +8601,7 @@ export function CombatDesigner() {
                 {generationRunPanel}
               </details>
               : !productWorkflowRun && generationRunPanel}
-            <AIReviewFeedback feedback={legacyReviewNavigation.feedback} source="legacy-design" />
+            <AIReviewFeedback feedback={legacyReviewFeedback} source="legacy-design" />
             {pendingAiResult && <section className="field-card full combat-ai-proposal" data-ai-review-key={legacyReviewKey} aria-label="AI 提案预览" data-testid="ai-proposal-preview">
               <div>
                 <p className="section-label">AI 提案</p>

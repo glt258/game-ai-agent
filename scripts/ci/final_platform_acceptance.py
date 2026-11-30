@@ -18,6 +18,10 @@ import urllib.request
 from pathlib import Path
 from typing import Any, TextIO
 
+from web.schemas.character_skill import CharacterSkillDesignRequestDTO
+from web.services.character_skill_design import CharacterSkillDesignApplication
+from web.services.skill_playground import SkillPlaygroundApplication
+
 STAGE_TIMEOUT = 120.0
 READY_TIMEOUTS = {"backend": 45.0, "frontend": 90.0}
 FAKE_SECRET = "W4-S5E-FAKE-SECRET-DO-NOT-LEAK"
@@ -291,10 +295,7 @@ def _persist_once(base_url: str) -> dict[str, Any]:
             "request_id": "w4_s5e_final_acceptance",
         },
     )
-    skill = _request_json(
-        base_url,
-        "POST",
-        "/api/characters/skill-design",
+    skill_request = CharacterSkillDesignRequestDTO.model_validate(
         {
             "character": {
                 "request": generated["request"],
@@ -309,8 +310,11 @@ def _persist_once(base_url: str) -> dict[str, Any]:
                 "preset_id": "character_support_skill_v1",
                 "execution_mode": "offline",
             },
-        },
+        }
     )
+    skill = CharacterSkillDesignApplication(
+        skill_playground=SkillPlaygroundApplication()
+    ).design(skill_request).model_dump(mode="json")
     association = {
         "association_id": f"session-skill:primary:{skill['artifact_digest']}",
         "artifact": skill["artifact"],

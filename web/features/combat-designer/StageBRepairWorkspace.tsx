@@ -102,32 +102,44 @@ export function StageBRepairWorkspace({
   const [notice, setNotice] = useState<string | null>(null);
   const [confirmed, setConfirmed] = useState(false);
   const [selectedSlot, setSelectedSlot] = useState<string>("support");
+  const [lastFocusedSlot, setLastFocusedSlot] = useState<string | null>(null);
+  if (focusTarget?.slot && focusTarget.slot !== lastFocusedSlot) {
+    setLastFocusedSlot(focusTarget.slot);
+    setSelectedSlot(focusTarget.slot);
+  } else if (!focusTarget?.slot && lastFocusedSlot !== null) {
+    setLastFocusedSlot(null);
+  }
 
-  const loadWorkspace = async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const response = await apiClient.getCombatSkillKitStageBRepairWorkspace(run.run_id);
+  useEffect(() => {
+    let active = true;
+    void apiClient.getCombatSkillKitStageBRepairWorkspace(run.run_id).then((response) => {
+      if (!active) return;
       setWorkspace(response);
       setWorkingProposal(structuredClone(response.working_proposal));
       setConfirmed(false);
       setNotice(null);
-    } catch (reason) {
+    }).catch((reason: unknown) => {
+      if (!active) return;
       setError(reason instanceof ApiClientError ? reason.message : "无法读取加密修复工作副本。");
-    } finally {
+    }).finally(() => {
+      if (!active) return;
       setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    void loadWorkspace();
-    // The run identity is fixed while this editor is mounted.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    });
+    return () => { active = false; };
   }, [run.run_id]);
 
-  useEffect(() => {
-    if (focusTarget?.slot) setSelectedSlot(focusTarget.slot);
-  }, [focusTarget?.slot]);
+  const loadWorkspace = () => {
+    setLoading(true);
+    setError(null);
+    return apiClient.getCombatSkillKitStageBRepairWorkspace(run.run_id).then((response) => {
+      setWorkspace(response);
+      setWorkingProposal(structuredClone(response.working_proposal));
+      setConfirmed(false);
+      setNotice(null);
+    }).catch((reason: unknown) => {
+      setError(reason instanceof ApiClientError ? reason.message : "无法读取加密修复工作副本。");
+    }).finally(() => setLoading(false));
+  };
 
   const skill = useMemo(() => {
     if (!workingProposal) return {};
@@ -146,17 +158,14 @@ export function StageBRepairWorkspace({
   const program = asObject(workingProposal?.mechanic_program);
   const rules = asArray(program?.rules).map((item) => asObject(item) ?? {});
   const bindings = asArray(program?.feature_bindings).map((item) => asObject(item) ?? {});
-  const claims = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const binding of bindings) {
-      const ruleId = text(binding.rule_id);
-      for (const operationId of asArray(binding.operation_ids).map(text)) {
-        const key = `${ruleId}:${operationId}`;
-        counts.set(key, (counts.get(key) ?? 0) + 1);
-      }
+  const claims = new Map<string, number>();
+  for (const binding of bindings) {
+    const ruleId = text(binding.rule_id);
+    for (const operationId of asArray(binding.operation_ids).map(text)) {
+      const key = `${ruleId}:${operationId}`;
+      claims.set(key, (claims.get(key) ?? 0) + 1);
     }
-    return counts;
-  }, [bindings]);
+  }
   const supportHasLegalSwitch = actions.some((action) => action.machine_event === "legal_support_switch")
     || modes.some((mode) => asArray(mode.actions).some((item) => asObject(item)?.machine_event === "legal_support_switch"));
   const supportHasMechanic = actions.length > 0

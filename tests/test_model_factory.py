@@ -15,10 +15,6 @@ from agents import (
 from agents.model_factory import character_model_from_environment
 from agents.provider_profiles import (
     DEEPSEEK_BASE_URL,
-    DEEPSEEK_OFFICIAL_MODEL_ID,
-    DEEPSEEK_OFFICIAL_PROVIDER_ID,
-    DEEPSEEK_STAGE_B_EXPERIMENT_OPERATION,
-    DEEPSEEK_V4_PRO_MODEL_ID,
     resolve_provider_profile,
 )
 
@@ -58,75 +54,15 @@ def test_deepseek_settings_use_official_default_base_url():
     assert settings.base_url == DEEPSEEK_BASE_URL
 
 
-def test_official_v4_pro_model_is_accepted_only_for_the_experiment_operation():
-    profile = resolve_provider_profile(DEEPSEEK_OFFICIAL_PROVIDER_ID, DEEPSEEK_V4_PRO_MODEL_ID)
-    experiment_route = ProviderRoute(
-        operation=DEEPSEEK_STAGE_B_EXPERIMENT_OPERATION,
-        provider_id=DEEPSEEK_OFFICIAL_PROVIDER_ID,
-        model_id=DEEPSEEK_V4_PRO_MODEL_ID,
-        profile=profile,
-        source="explicit_v6_stage_b_experiment",
-    )
-    settings = LiveLLMSettings.from_environment(
-        live_environment(
-            NPC_LLM_PROVIDER=DEEPSEEK_OFFICIAL_PROVIDER_ID,
-            NPC_LLM_MODEL=DEEPSEEK_V4_PRO_MODEL_ID,
-            DEEPSEEK_API_KEY="test-only-secret",
-        ),
-        operation=DEEPSEEK_STAGE_B_EXPERIMENT_OPERATION,
-        runtime_route=experiment_route,
-    )
-
-    assert settings.route == experiment_route
-    assert settings.model == DEEPSEEK_V4_PRO_MODEL_ID
-    assert settings.max_retries == 2
-
-    flash_route = ProviderRoute(
-        operation="skill_generation",
-        provider_id=DEEPSEEK_OFFICIAL_PROVIDER_ID,
-        model_id=DEEPSEEK_OFFICIAL_MODEL_ID,
-        profile=resolve_provider_profile(DEEPSEEK_OFFICIAL_PROVIDER_ID, DEEPSEEK_OFFICIAL_MODEL_ID),
-        source="environment",
-    )
-    flash_settings = LiveLLMSettings.from_environment(
-        live_environment(
-            NPC_LLM_PROVIDER=DEEPSEEK_OFFICIAL_PROVIDER_ID,
-            NPC_LLM_MODEL=DEEPSEEK_OFFICIAL_MODEL_ID,
-            DEEPSEEK_API_KEY="test-only-secret",
-        ),
-        operation="skill_generation",
-        runtime_route=flash_route,
-    )
-    assert flash_settings.model == DEEPSEEK_OFFICIAL_MODEL_ID
-
-    rejected_routes = [
+def test_unregistered_experiment_operation_is_rejected():
+    with pytest.raises(ModelConfigurationError, match="Unsupported provider operation"):
         ProviderRoute(
-            operation="skill_generation",
-            provider_id=DEEPSEEK_OFFICIAL_PROVIDER_ID,
-            model_id=DEEPSEEK_V4_PRO_MODEL_ID,
-            profile=profile,
-            source="not_an_experiment",
-        ),
-        ProviderRoute(
-            operation=DEEPSEEK_STAGE_B_EXPERIMENT_OPERATION,
-            provider_id=DEEPSEEK_OFFICIAL_PROVIDER_ID,
-            model_id="deepseek-unlisted",
-            profile=resolve_provider_profile(DEEPSEEK_OFFICIAL_PROVIDER_ID, "deepseek-unlisted"),
+            operation="skill_generation_experiment",
+            provider_id="deepseek",
+            model_id="deepseek-v4-pro",
+            profile=resolve_provider_profile("deepseek", "deepseek-v4-pro"),
             source="explicit_v6_stage_b_experiment",
-        ),
-    ]
-    for route in rejected_routes:
-        with pytest.raises(ModelConfigurationError):
-            LiveLLMSettings.from_environment(
-                live_environment(
-                    NPC_LLM_PROVIDER=route.provider_id,
-                    NPC_LLM_MODEL=route.model_id,
-                    DEEPSEEK_API_KEY="test-only-secret",
-                ),
-                operation=route.operation,
-                runtime_route=route,
-            )
-
+        )
 
 def test_deepseek_explicit_base_url_overrides_provider_default():
     settings = LiveLLMSettings.from_environment(
@@ -189,15 +125,17 @@ def test_explicit_character_route_and_saved_key_beat_all_environment_overrides(m
     assert captured["base_url"] == DEEPSEEK_BASE_URL
 
 
-def test_retired_opencode_go_is_rejected_even_with_transport_override():
-    for extra in ({}, {"NPC_LLM_TRANSPORT": "chat_completions"}):
-        environment = live_environment(
-            NPC_LLM_PROVIDER="opencode_go",
-            NPC_LLM_MODEL="deepseek-v4-flash",
-            **extra,
-        )
-        with pytest.raises(ModelConfigurationError, match="Unsupported NPC_LLM_PROVIDER"):
-            LiveLLMSettings.from_environment(environment)
+def test_unknown_opencode_go_model_requires_explicit_transport():
+    environment = live_environment(
+        NPC_LLM_PROVIDER="opencode_go", NPC_LLM_MODEL="future-model"
+    )
+    with pytest.raises(ModelConfigurationError, match="Unknown OpenCode Go model"):
+        LiveLLMSettings.from_environment(environment)
+
+    environment["NPC_LLM_TRANSPORT"] = "chat_completions"
+    settings = LiveLLMSettings.from_environment(environment)
+    assert settings.provider == "opencode_go"
+    assert settings.model == "future-model"
 
 
 def test_generic_openai_compatible_requires_explicit_base_url():

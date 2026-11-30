@@ -37,7 +37,7 @@ def _client(response: object) -> TestClient:
 
 
 def test_meta_exposes_authoritative_seven_families_and_modes():
-    response = TestClient(create_app()).get("/api/skills/playground/meta")
+    response = TestClient(create_app(skill_playground_service=SkillPlaygroundApplication())).get("/api/skills/playground/meta")
 
     assert response.status_code == 200
     body = response.json()
@@ -55,7 +55,7 @@ def test_meta_exposes_authoritative_seven_families_and_modes():
 
 
 def test_offline_presets_cover_the_three_v2_families_with_full_pipeline_passes():
-    client = TestClient(create_app())
+    client = TestClient(create_app(skill_playground_service=SkillPlaygroundApplication()))
     cases = (
         ("sub_dps", "active", "generalization_sub_dps_v1"),
         ("defense", "reaction", "generalization_defense_v1"),
@@ -166,7 +166,7 @@ def test_evaluator_failure_is_business_result_and_retains_skillkit():
 
 
 def test_unsupported_family_is_safe_request_error():
-    response = TestClient(create_app()).post(
+    response = TestClient(create_app(skill_playground_service=SkillPlaygroundApplication())).post(
         "/api/skills/playground/run",
         json={"family": "unknown", "mode": "active", "brief": "x", "constraints": []},
     )
@@ -199,7 +199,7 @@ def test_provider_unavailable_is_runtime_error_not_business_failure():
 
 def test_live_mode_is_explicit_and_backend_owned_when_credentials_are_missing(monkeypatch):
     monkeypatch.delenv("NPC_LLM_API_KEY", raising=False)
-    response = TestClient(create_app()).post(
+    response = TestClient(create_app(skill_playground_service=SkillPlaygroundApplication())).post(
         "/api/skills/playground/run",
         json={
             "family": "support",

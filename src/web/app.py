@@ -21,7 +21,7 @@ from .errors import WebApplicationError
 from .mappers.character_generation import to_error_response
 from .routes.art_assets import router as art_assets_router
 from .routes.canon import router as canon_router
-from .routes.characters import router as characters_router
+from .routes.characters import character_skill_router, router as characters_router
 from .routes.combat_designer import router as combat_designer_router
 from .routes.live_acceptance import router as live_acceptance_router
 from .routes.llm_provider_settings import router as llm_provider_settings_router
@@ -273,7 +273,9 @@ def create_app(
     app.state.live_acceptance_enabled = acceptance_enabled
     app.include_router(system_router, prefix="/api")
     app.include_router(characters_router, prefix="/api")
-    app.include_router(skills_router, prefix="/api")
+    if skill_playground_service is not None:
+        app.include_router(skills_router, prefix="/api")
+        app.include_router(character_skill_router, prefix="/api")
     app.include_router(live_acceptance_router, prefix="/api")
     app.include_router(pdf_export_router, prefix="/api")
     app.include_router(llm_provider_settings_router, prefix="/api")
