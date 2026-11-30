@@ -28,7 +28,12 @@ from ..errors import (
 from ..generation_diagnostics import live_job_diagnostic_context
 
 LiveJobStatus = Literal["PENDING", "RUNNING", "SUCCEEDED", "FAILED"]
-LiveJobKind = Literal["character_generation", "character_edit_suggestion"]
+LiveJobKind = Literal[
+    "character_generation",
+    "character_edit_suggestion",
+    "skill_playground",
+    "character_skill_design",
+]
 LOGGER = logging.getLogger(__name__)
 
 
