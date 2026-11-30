@@ -65,6 +65,7 @@ test("Canon detail preserves typed family data and safe not-found errors", async
   const detail = {
     ...summary,
     schema_version: "web-canon-entity/0.1",
+    source_fingerprint: "test-source-fingerprint",
     sections: {faction: null, lore: null, character: null, project: null, case: null, incident: null, story: null},
     relationships: [],
     provenance: [],

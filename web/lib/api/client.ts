@@ -1399,6 +1399,86 @@ export const apiClient = {
   updateSavedCharacter(characterId: string, payload: SavedCharacterSaveRequest): Promise<SavedCharacterSaveResponse> {
     return request(`/saved-characters/${encodeURIComponent(characterId)}`, {method: "PUT", body: JSON.stringify(payload)}, isSavedCharacterSaveResponse, "SAVED_CHARACTER_SAVE_RESPONSE_INVALID");
   },
+  getCharacterSkillContext(payload: CharacterSkillContextRequest): Promise<CharacterSkillContextResponse> {
+    return request(
+      "/characters/skill-context",
+      {method: "POST", body: JSON.stringify(payload)},
+      isCharacterSkillContextResponse,
+      "CHARACTER_SKILL_CONTEXT_RESPONSE_INVALID",
+    );
+  },
+
+  runCharacterSkillDesign(payload: CharacterSkillDesignRequest): Promise<CharacterSkillDesignResponse> {
+    return request(
+      "/characters/skill-design",
+      {method: "POST", body: JSON.stringify(payload)},
+      isCharacterSkillDesignResponse,
+      "CHARACTER_SKILL_DESIGN_RESPONSE_INVALID",
+    );
+  },
+
+  createSkillPlaygroundLiveJob(payload: SkillPlaygroundRequest, signal?: AbortSignal): Promise<LiveJobAccepted> {
+    return request(
+      "/skills/playground/jobs",
+      {method: "POST", body: JSON.stringify(payload), signal},
+      isLiveJobAccepted,
+      "LIVE_JOB_ACCEPTANCE_INVALID",
+    );
+  },
+
+  getSkillPlaygroundLiveJob(jobId: string, signal?: AbortSignal): Promise<LiveJobStatusResponse> {
+    return request(
+      `/skills/playground/jobs/${encodeURIComponent(jobId)}`,
+      {method: "GET", signal},
+      isLiveJobStatusResponse,
+      "LIVE_JOB_STATUS_INVALID",
+    );
+  },
+
+  createCharacterSkillDesignLiveJob(payload: CharacterSkillDesignRequest, signal?: AbortSignal): Promise<LiveJobAccepted> {
+    return request(
+      "/characters/skill-design/jobs",
+      {method: "POST", body: JSON.stringify(payload), signal},
+      isLiveJobAccepted,
+      "LIVE_JOB_ACCEPTANCE_INVALID",
+    );
+  },
+
+  getCharacterSkillDesignLiveJob(jobId: string, signal?: AbortSignal): Promise<LiveJobStatusResponse> {
+    return request(
+      `/characters/skill-design/jobs/${encodeURIComponent(jobId)}`,
+      {method: "GET", signal},
+      isLiveJobStatusResponse,
+      "LIVE_JOB_STATUS_INVALID",
+    );
+  },
+
+  getCharacterSkillMeta(): Promise<CharacterSkillMetaResponse> {
+    return request("/characters/skill-meta", {method: "GET"}, isCharacterSkillMetaResponse, "CHARACTER_SKILL_META_RESPONSE_INVALID");
+  },
+
+  evaluateCharacterKitRoleCoverage(payload: CharacterKitRoleCoverageRequest): Promise<CharacterKitRoleCoverageResponse> {
+    return request(
+      "/characters/character-kit/evaluate",
+      {method: "POST", body: JSON.stringify(payload)},
+      isCharacterKitRoleCoverageResponse,
+      "CHARACTER_KIT_ROLE_COVERAGE_RESPONSE_INVALID",
+    );
+  },
+
+  getSkillPlaygroundMeta(): Promise<SkillPlaygroundMetaResponse> {
+    return request("/skills/playground/meta", {method: "GET"}, isSkillMetaResponse, "SKILL_META_RESPONSE_INVALID");
+  },
+
+  runSkillPlayground(payload: SkillPlaygroundRequest): Promise<SkillPlaygroundResponse> {
+    return request(
+      "/skills/playground/run",
+      {method: "POST", body: JSON.stringify(payload)},
+      isSkillPlaygroundResponse,
+      "SKILL_PLAYGROUND_RESPONSE_INVALID",
+    );
+  },
+
 };
 
 export async function waitForLiveJob(

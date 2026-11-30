@@ -11,8 +11,7 @@ export type EditableDraftField =
   | "social_role"
   | "faction_id"
   | "gender"
-  | "age"
-  | "age_range"
+  | "legal_age_status"
   | "design_pitch"
   | "personality"
   | "background"
@@ -55,9 +54,6 @@ export function isDraftDirty(generatedDraft: CharacterDraft | null, editedDraft:
 export function applyDraftEdit(draft: CharacterDraft, edit: DraftEdit): CharacterDraft {
   const next = cloneDraft(draft);
   switch (edit.field) {
-    case "age":
-      next.age = typeof edit.value === "number" ? edit.value : edit.value === null ? null : Number(edit.value);
-      break;
     case "personality":
       next.personality = Array.isArray(edit.value) ? edit.value : String(edit.value).split(",").map((item) => item.trim()).filter(Boolean);
       break;
@@ -76,8 +72,8 @@ export function applyDraftEdit(draft: CharacterDraft, edit: DraftEdit): Characte
     case "gender":
       next.gender = edit.value === null || edit.value === "" ? null : String(edit.value);
       break;
-    case "age_range":
-      next.age_range = edit.value === null || edit.value === "" ? null : String(edit.value);
+    case "legal_age_status":
+      next.legal_age_status = String(edit.value) as CharacterDraft["legal_age_status"];
       break;
     case "design_pitch":
       next.design_pitch = String(edit.value);
@@ -122,8 +118,7 @@ const EDITABLE_FIELDS = new Set<EditableDraftField>([
   "social_role",
   "faction_id",
   "gender",
-  "age",
-  "age_range",
+  "legal_age_status",
   "design_pitch",
   "personality",
   "background",
@@ -173,3 +168,4 @@ export function collectValidationTargets(validators: ValidatorResult[]): Validat
   }
   return {fields, sections};
 }
+

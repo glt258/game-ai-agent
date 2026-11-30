@@ -52,8 +52,7 @@ export interface CharacterPlannerProjection {
   name: string;
   identity: {
     gender: string;
-    age: string;
-    ageRange: string;
+    legalAgeStatus: string;
     occupation: string;
     socialRole: string;
     affiliation: string;
@@ -85,6 +84,12 @@ export function characterGenderLabel(gender: string | null | undefined): string 
   return gender ? GENDER_LABELS[gender] ?? "未说明" : "未说明";
 }
 
+export function legalAgeStatusLabel(status: CharacterDraft["legal_age_status"] | null | undefined): string {
+  if (status === "minor") return "未成年";
+  if (status === "adult") return "成年";
+  return "未知";
+}
+
 export function plannerStatus(status: string | null | undefined): PlannerStatus {
   if (status === "passed") return "通过";
   if (status === "failed") return "未通过";
@@ -113,8 +118,7 @@ export function projectCharacterPlanner(
     name: value(draft.name, "未命名角色"),
     identity: {
       gender: characterGenderLabel(draft.gender),
-      age: draft.age === null ? "未说明" : `${draft.age} 岁`,
-      ageRange: value(draft.age_range),
+      legalAgeStatus: legalAgeStatusLabel(draft.legal_age_status),
       occupation: value(draft.occupation),
       socialRole: value(draft.social_role),
       affiliation: affiliationName ? value(affiliationName) : "所属组织信息见世界观依据",
@@ -142,8 +146,7 @@ export function projectSavedCharacterDraft(draft: CharacterDraft, affiliationNam
     name: value(draft.name, "未命名角色"),
     identity: {
       gender: characterGenderLabel(draft.gender),
-      age: draft.age === null ? "未说明" : `${draft.age} 岁`,
-      ageRange: value(draft.age_range),
+      legalAgeStatus: legalAgeStatusLabel(draft.legal_age_status),
       occupation: value(draft.occupation),
       socialRole: value(draft.social_role),
       affiliation: affiliationName ? value(affiliationName) : "所属组织信息见世界观依据",
@@ -163,3 +166,4 @@ export function projectSavedCharacterDraft(draft: CharacterDraft, affiliationNam
     findings: [],
   };
 }
+

@@ -11,7 +11,7 @@ except ModuleNotFoundError:  # Python 3.10
     from importlib.abc import Traversable
 from pathlib import Path
 
-EXPECTED_RESOURCE_COUNT = 69
+EXPECTED_RESOURCE_COUNT = 70
 EXPECTED_MANIFEST_BASELINE = "reference-corpus-v0.5"
 EXPECTED_MANIFEST_SCHEMA = "character-reference-corpus-manifest/0.2"
 EXPECTED_RECORD_COUNT = 16

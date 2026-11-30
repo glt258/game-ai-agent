@@ -60,7 +60,7 @@ export function CharacterEditForm({draft, fieldErrors, sectionErrors, onChange}:
   const personalityError = sectionErrors.has("personality");
   return (
     <div className="edit-form">
-      <p className="edit-helper">以下字段只修改当前会话中的角色方案，不会自动保存。点击“检查修改”后，以服务端结果为准。</p>
+      <p className="edit-helper">以下字段只修改当前会话中的角色方案。编辑后可运行设计检查；检查不会自动保存，保存角色是独立操作。</p>
       {identityError && <p className="section-alert" role="alert">身份信息存在检查结果，请查看标记字段和检查详情。</p>}
       <section className="editor-section" aria-labelledby="identity-heading">
         <h3 id="identity-heading" className="subheading">身份与定位</h3>
@@ -70,12 +70,15 @@ export function CharacterEditForm({draft, fieldErrors, sectionErrors, onChange}:
           <TextEditor field="social_role" label="社会身份" value={draft.social_role} errors={fieldErrors.get("social_role")} onChange={onChange} />
           <TextEditor field="faction_id" label="所属组织编号" value={draft.faction_id} errors={fieldErrors.get("faction_id")} onChange={onChange} />
           <TextEditor field="gender" label="性别" value={draft.gender} errors={fieldErrors.get("gender")} onChange={onChange} />
-          <div className={`editor-field ${fieldErrors.get("age")?.length ? "has-error" : ""}`}>
-            <label className="section-label" htmlFor="draft-age">年龄</label>
-            <input id="draft-age" className="draft-input" type="number" value={draft.age ?? ""} aria-invalid={fieldErrors.get("age")?.length ? true : undefined} aria-describedby={fieldErrors.get("age")?.length ? "draft-age-errors" : undefined} onChange={(event) => onChange({field: "age", value: event.target.value === "" ? null : Number(event.target.value)})} />
-            <FieldErrorList errors={fieldErrors.get("age")} id="draft-age-errors" />
+          <div className={`editor-field ${fieldErrors.get("legal_age_status")?.length ? "has-error" : ""}`}>
+            <label className="section-label" htmlFor="draft-legal-age-status">法律成年状态</label>
+            <select id="draft-legal-age-status" className="draft-input" value={draft.legal_age_status} aria-invalid={fieldErrors.get("legal_age_status")?.length ? true : undefined} aria-describedby={fieldErrors.get("legal_age_status")?.length ? "draft-legal-age-status-errors" : undefined} onChange={(event) => onChange({field: "legal_age_status", value: event.target.value})}>
+              <option value="unknown">未知</option>
+              <option value="minor">未成年</option>
+              <option value="adult">成年</option>
+            </select>
+            <FieldErrorList errors={fieldErrors.get("legal_age_status")} id="draft-legal-age-status-errors" />
           </div>
-          <TextEditor field="age_range" label="年龄范围" value={draft.age_range} errors={fieldErrors.get("age_range")} onChange={onChange} />
         </div>
       </section>
 
@@ -114,3 +117,4 @@ export function CharacterEditForm({draft, fieldErrors, sectionErrors, onChange}:
     </div>
   );
 }
+

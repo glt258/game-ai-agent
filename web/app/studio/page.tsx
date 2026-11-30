@@ -23,6 +23,15 @@ const EXAMPLE_BRIEF = `设计一名临洲市公共安全联席体系所属的新
 type RequestState = "idle" | "loading" | "success" | "error";
 type ExecutionMode = "offline" | "live";
 
+function isCompletedCharacterGenerationResponse(value: unknown): value is CharacterGenerationResponse {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const response = value as Record<string, unknown>;
+  return response.schema_version === "web-character-generation/0.1"
+    && response.status === "completed";
+}
+
 function requestFromBrief(brief: string): CharacterGenerationRequest {
   const trimmedBrief = brief.trim();
   return {
@@ -217,9 +226,22 @@ export default function StudioPage() {
         if (status.status !== "SUCCEEDED" || !status.result || status.kind !== "character_generation") {
           throw new ApiClientError(status.error ? {error: status.error} : {error: {code: "LIVE_EXECUTION_FAILED", message: "角色生成没有返回可用结果。", stage: "live_execution", retryable: true, details: {}, audit: null}}, status.error ? 503 : 500);
         }
-        response = status.result as CharacterGenerationResponse;
+        if (!isCompletedCharacterGenerationResponse(status.result)) {
+          throw new ApiClientError(
+            {error: {code: "GENERATION_REVIEW_REQUIRED", message: "Live 生成返回待审阅提案；当前 Studio 工作区只接受已完成角色草稿。", stage: "generation", retryable: false, details: {}, audit: null}},
+            409,
+          );
+        }
+        response = status.result;
       } else {
-        response = await apiClient.generateCharacter(payload);
+        const generated = await apiClient.generateCharacter(payload);
+        if (generated.schema_version !== "web-character-generation/0.1") {
+          throw new ApiClientError(
+            {error: {code: "GENERATION_REVIEW_REQUIRED", message: "本次生成返回待审阅提案；当前 Studio 工作区只接受已完成角色草稿。", stage: "generation", retryable: false, details: {}, audit: null}},
+            409,
+          );
+        }
+        response = generated;
       }
       if (generation !== generationRef.current || controller.signal.aborted) return;
       const nextGenerated = cloneDraft(response.draft);

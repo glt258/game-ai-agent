@@ -1665,3 +1665,211 @@ export interface CanonEntityDetailResponse extends CanonEntitySummary {
   relationships: CanonRelationship[];
   provenance: Array<{source_type: string; references: string[]}>;
 }
+
+/* Legacy API response contracts remain while their current Studio consumers exist. */
+export type SkillLanguage = "auto" | "en" | "zh-CN";
+
+export type SkillExecutionMode = "offline" | "live";
+
+export type SkillProviderName = "deepseek" | "opencode_go";
+
+export interface SkillPlaygroundRequest {
+  family: SkillFamily;
+  mode: SkillMode;
+  brief: string;
+  constraints: string[];
+  language?: SkillLanguage;
+  model?: string;
+  preset_id?: string | null;
+  execution_mode?: SkillExecutionMode;
+  provider?: SkillProviderName;
+}
+
+export interface SkillFamilyOption {
+  id: SkillFamily;
+  label: string;
+  description: string;
+  role: string;
+  default_mode: SkillMode;
+}
+
+export interface SkillPlaygroundMetaResponse {
+  schema_version: "web-skill-playground-meta/0.1";
+  families: SkillFamilyOption[];
+  modes: SkillMode[];
+  examples: string[];
+  provider_mode: "offline_fixture" | "injected" | "unavailable";
+}
+
+export interface SkillFinding {
+  code: string;
+  field_path: string;
+  blocking: boolean;
+  repairable: boolean;
+  evidence_refs: string[];
+  priority: number;
+}
+
+export interface SkillEvaluation {
+  outcome: "PASS" | "REPAIR" | "FAIL" | "NOT_RUN";
+  blocking: boolean;
+  repair_allowed: boolean;
+  findings: SkillFinding[];
+  candidate_digest: string | null;
+  report_digest: string | null;
+  diagnostics: Record<string, unknown> | null;
+}
+
+export interface SkillProvider {
+  mode: "offline_fixture" | "injected" | "live" | "unavailable";
+  called: boolean;
+  outcome: string;
+  transport_attempts: number;
+  latency_ms: number | null;
+}
+
+export interface SkillPlaygroundResponse {
+  schema_version: "web-skill-playground/0.1";
+  status: "completed" | "failed";
+  input: SkillPlaygroundRequest;
+  semantic_ir: Record<string, unknown> | null;
+  skillkit: Record<string, unknown> | null;
+  evaluation: SkillEvaluation;
+  pipeline: PipelineStep[];
+  provider: SkillProvider;
+  model_invocations?: ModelInvocation[];
+  usage_summary?: ModelUsageSummary;
+  evidence: Record<string, unknown>;
+  artifact_versions: SkillArtifactVersions | null;
+  artifact_compatibility: ArtifactCompatibility | null;
+}
+
+export interface CharacterSkillContextRequest {
+  request: CharacterGenerationRequest;
+  draft: CharacterDraft;
+  plan?: CharacterPlan | null;
+}
+
+export interface CharacterSkillContextSummary {
+  character_name: string;
+  combat_role_profile: CombatRoleProfile;
+  ability_concept: string;
+  design_pitch: string;
+  skill_relevant_hard_constraints: string[];
+  skill_relevant_forbidden_elements: string[];
+  relevant_desired_connections: string[];
+  affiliation_context: CharacterAffiliationContext | null;
+  projection_version: string;
+}
+
+export interface CharacterSkillContextResponse {
+  schema_version: "web-character-skill-context/0.1";
+  source_context_fingerprint: string;
+  character_context_summary: CharacterSkillContextSummary;
+}
+
+export interface CharacterSkillDesignResponse {
+  schema_version: "web-character-skill-design/0.1";
+  status: "completed" | "failed";
+  source_context_fingerprint: string;
+  character_context_summary: CharacterSkillContextSummary;
+  skill_input: SkillPlaygroundRequest;
+  semantic_ir: Record<string, unknown> | null;
+  skillkit: Record<string, unknown> | null;
+  evaluation: SkillEvaluation;
+  alignment: CharacterSkillAlignmentResult;
+  pipeline: PipelineStep[];
+  artifact_digest: string | null;
+  freshness: "current" | "stale";
+  provider: SkillProvider;
+  model_invocations?: ModelInvocation[];
+  usage_summary?: ModelUsageSummary;
+  evidence: Record<string, unknown>;
+  artifact_versions: SkillArtifactVersions | null;
+  artifact_compatibility: ArtifactCompatibility | null;
+  artifact?: SkillDesignArtifactTransport | null;
+  binding?: CharacterSkillArtifactBinding | null;
+}
+
+export interface CharacterSkillSlot {
+  id: SkillSlot;
+  order: number;
+  label: string;
+  description: string;
+  max_items: number | null;
+}
+
+export interface CharacterSkillMetaResponse {
+  schema_version: "web-character-skill-meta/0.1";
+  slots: CharacterSkillSlot[];
+}
+
+export interface CharacterKitRoleCoverageRequest {
+  schema_version: "web-character-kit-role-coverage/0.1";
+  kit: CharacterKitEvaluationKit;
+  combat_role_profile: CombatRoleProfile;
+  current_skill_context_fingerprint?: string | null;
+}
+
+export interface CharacterKitEvaluationKit {
+  contract_version: "character-kit/0.1.0";
+  placement_schema_version: "character-kit-placement/0.1.0";
+  associations: CharacterKitEvaluationAssociation[];
+  kit_digest?: string | null;
+}
+
+export interface CharacterKitRoleCoverageEvidence {
+  role: string;
+  association_id: string;
+  artifact_digest: string;
+  operation: string;
+  artifact_paths: string[];
+  centrality: string | null;
+  family: string;
+  mode: string;
+}
+
+export interface CharacterKitRoleCoverageItem {
+  role: string;
+  supported: boolean;
+  evidence: CharacterKitRoleCoverageEvidence[];
+}
+
+export interface CharacterKitCoverage {
+  primary: CharacterKitRoleCoverageItem;
+  secondary: CharacterKitRoleCoverageItem[];
+  observed_roles: string[];
+}
+
+export interface CharacterKitEvaluationFinding {
+  code: string;
+  kind: "supporting_evidence" | "missing_evidence" | "direct_contradiction" | "not_evaluated";
+  blocking: boolean;
+  character_role: string | null;
+  artifact_evidence: CharacterKitRoleCoverageEvidence[];
+  artifact_digests: string[];
+  field_path: string;
+  message: string;
+}
+
+export interface CharacterKitRoleCoverage {
+  status: "PASS" | "PARTIAL" | "FAIL" | "NOT_EVALUATED";
+  kit_digest: string;
+  evaluation_context_fingerprint: string;
+  evaluator_version: string;
+  coverage: CharacterKitCoverage;
+  findings: CharacterKitEvaluationFinding[];
+  report_digest: string;
+  blocking: boolean;
+  summary: string;
+}
+
+export interface CharacterKitRoleCoverageResponse {
+  schema_version: "web-character-kit-role-coverage/0.1";
+  contract_version: string;
+  kit_digest: string;
+  structural_validation: CharacterKitStructuralValidation;
+  role_coverage: CharacterKitRoleCoverage;
+}
+
+export type CharacterKitEvaluationAssociation = Omit<CharacterSkillAssociation, "artifact_compatibility">;

@@ -27,8 +27,7 @@ const draft: CharacterDraft = {
   status: "draft",
   name: "林澈",
   canonical_character_id: null,
-  age: 23,
-  age_range: "20-25",
+  legal_age_status: "unknown",
   gender: "女性",
   faction_id: "faction_002",
   occupation: "研究生助理",
@@ -69,6 +68,13 @@ test("discard can restore a deep clone and editing invalidates prior validation"
   assert.equal(invalidateValidationOnEdit(), "idle");
 });
 
+test("legal age status edits preserve the explicit enum value", () => {
+  const edited = applyDraftEdit(draft, {field: "legal_age_status", value: "minor"});
+
+  assert.equal(edited.legal_age_status, "minor");
+  assert.equal(draft.legal_age_status, "unknown");
+});
+
 test("validation request contains only the original request context and edited draft", () => {
   const edited = applyDraftEdit(draft, {field: "name", value: "顾澄"});
   const payload = buildValidationRequest(request, edited);
@@ -88,6 +94,10 @@ test("stable field paths and validator identities map findings without parsing h
   assert.deepEqual(validationTarget({name: "evaluation_runner", code: null, field_path: null}), {
     field: null,
     section: "evaluation",
+  });
+  assert.deepEqual(validationTarget({name: "canon_checker", code: null, field_path: "legal_age_status"}), {
+    field: "legal_age_status",
+    section: "identity",
   });
   assert.deepEqual(validationTarget({name: "canon_checker", code: null, field_path: null}), {
     field: null,
@@ -140,3 +150,4 @@ test("editing after validation marks the result stale and keeps field routing da
   assert.equal(targets.fields.has("background"), false);
   assert.equal(targets.sections.has("identity"), true);
 });
+
