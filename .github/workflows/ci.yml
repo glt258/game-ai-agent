@@ -379,9 +379,18 @@ jobs:
       NPC_LLM_API_KEY: ""
       OPENAI_API_KEY: ""
       DEEPSEEK_API_KEY: ""
-      GAME_AI_AGENT_DB_PATH: ${{ runner.temp }}/combat-ci/studio.db
-      COMBAT_NUMERIC_EVIDENCE_DIR: ${{ runner.temp }}/combat-ci/evidence
     steps:
+      - name: Initialize isolated combat temporary paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          combat_temp_root="$RUNNER_TEMP/combat-ci"
+          combat_evidence_dir="$combat_temp_root/evidence"
+          mkdir -p "$combat_evidence_dir"
+          {
+            echo "GAME_AI_AGENT_DB_PATH=$combat_temp_root/studio.db"
+            echo "COMBAT_NUMERIC_EVIDENCE_DIR=$combat_evidence_dir"
+          } >> "$GITHUB_ENV"
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
