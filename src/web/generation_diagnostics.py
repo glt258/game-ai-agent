@@ -10,7 +10,7 @@ import re
 import traceback
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator, Literal, Sequence
 from uuid import uuid4
@@ -220,7 +220,7 @@ def build_generation_failure_diagnostic(
         ),
         provider_call_status=provider_status,
         audit_reference=safe_audit_reference,
-        occurred_at=datetime.now(UTC).isoformat(),
+        occurred_at=datetime.now(timezone.utc).isoformat(),
         traceback_frames=frames,
         field_path=(
             naming_error.field_path

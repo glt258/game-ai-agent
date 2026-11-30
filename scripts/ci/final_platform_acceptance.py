@@ -356,8 +356,8 @@ def _assert_schema(database_path: Path) -> None:
     from persistence import PersistenceUnitOfWork
 
     with PersistenceUnitOfWork(database_path) as unit:
-        if unit.schema_version != 4:
-            raise RuntimeError(f"expected schema v4, got v{unit.schema_version}")
+        if unit.schema_version != 11:
+            raise RuntimeError(f"expected schema v11, got v{unit.schema_version}")
 
 
 def _start_studio_cycle(

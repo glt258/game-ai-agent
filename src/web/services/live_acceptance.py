@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 import threading
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -380,7 +380,7 @@ def _reason_code(details: dict[str, object]) -> str | None:
 
 
 def _utc_now() -> str:
-    return datetime.now(UTC).isoformat(timespec="milliseconds")
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
 __all__ = ["LiveAcceptanceApplication", "request_fingerprint"]

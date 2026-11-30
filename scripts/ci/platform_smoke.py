@@ -187,8 +187,8 @@ def main() -> int:
                 raise RuntimeError("saved Character did not receive a CharacterKit assignment")
 
         with PersistenceUnitOfWork(database_path) as unit:
-            if unit.schema_version != 4:
-                raise RuntimeError("platform smoke did not bootstrap schema v4")
+            if unit.schema_version != 11:
+                raise RuntimeError("platform smoke did not bootstrap schema v11")
 
         reopened_app = create_app(database_path=database_path, generation_mode="offline")
         with TestClient(reopened_app) as client:

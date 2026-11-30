@@ -54,7 +54,10 @@ def isolate_combat_world(request, monkeypatch, tmp_path):
     a standalone root into existing loader seams, including already imported
     aliases, so a missing fixture cannot fall back to packaged private data.
     """
-    if not request.path.name.startswith("test_combat_"):
+    if (
+        not request.path.name.startswith("test_combat_")
+        or request.path.parent.name == "reference_corpus"
+    ):
         return
     if request.node.get_closest_marker("private_canon"):
         import os
