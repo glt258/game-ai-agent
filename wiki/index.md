@@ -18,6 +18,7 @@ Read this page, [[00-overview]], and [[roadmap\current]] before substantial work
 - [[00-overview]] — scope and release boundary.
 - [Story and Canon data source](../docs/story_state_v0.1.md) — Story Canon, StoryDefinition, and StoryState boundaries.
 - [[architecture\knowledge-and-memory]] — KnowledgeResolver and memory boundary.
+- [[architecture\art-assets]] — local private art uploads, version chains, and the current portrait pointer.
 - [[decisions\canon-authority]] — why Canon is not written by an LLM.
 - [Frozen contracts](../docs/project_memory/frozen_contracts.md) — current validation and authority constraints.
 - [[experiments\current-baseline]] — current evidence limits.

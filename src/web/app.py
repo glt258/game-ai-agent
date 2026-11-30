@@ -19,6 +19,7 @@ from runtime_paths import resolve_database_path
 
 from .errors import WebApplicationError
 from .mappers.character_generation import to_error_response
+from .routes.art_assets import router as art_assets_router
 from .routes.canon import router as canon_router
 from .routes.characters import router as characters_router
 from .routes.combat_designer import router as combat_designer_router
@@ -30,6 +31,7 @@ from .routes.saved_characters import router as saved_characters_router
 from .routes.system import router as system_router
 from .routes.validation import router as validation_router
 from .schemas.common import ErrorBodyDTO, ErrorResponseDTO
+from .services.art_assets import ArtAssetApplication
 from .services.canon import CanonReadApplication
 from .services.character_canon_updates import CanonCharacterUpdateApplication
 from .services.character_draft_proposals import CharacterDraftProposalSaveService
@@ -251,6 +253,7 @@ def create_app(
     app.state.live_jobs = live_jobs
     app.state.llm_provider_settings = provider_settings
     app.state.saved_characters = saved_characters
+    app.state.art_assets = ArtAssetApplication(saved_characters.database_path, canon)
     app.state.character_draft_proposals = character_draft_proposals
     app.state.pdf_export = PDFExportApplication(canon, character_draft_proposals, combat_designer)
     app.state.live_acceptance = live_acceptance
@@ -265,6 +268,7 @@ def create_app(
     app.include_router(canon_router, prefix="/api")
     app.include_router(combat_designer_router, prefix="/api")
     app.include_router(saved_characters_router, prefix="/api")
+    app.include_router(art_assets_router, prefix="/api")
 
     # Opening a UoW here applies schema creation/migration before serving requests.
     from persistence import PersistenceUnitOfWork

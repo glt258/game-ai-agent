@@ -1,0 +1,9 @@
+.artAssetsFrame {
+  width: min(100%, 1500px);
+  margin: 0 auto;
+  padding: 0 clamp(22px, 3.2vw, 44px);
+}
+
+@media (max-width: 680px) {
+  .artAssetsFrame { padding: 0 16px; }
+}
