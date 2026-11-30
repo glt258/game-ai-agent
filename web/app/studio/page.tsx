@@ -3,12 +3,11 @@
 import {useCallback, useEffect, useMemo, useRef, useState} from "react";
 
 import {apiClient, ApiClientError, waitForLiveJob} from "../../lib/api/client";
-import type {CharacterGenerationRequest, CharacterGenerationResponse, CharacterPlan, CharacterSkillAssociation, CharacterSkillContextRequest, CharacterSkillContextResponse, CharacterSkillDesignResponse, CharacterSkillMetaResponse, CharacterSkillSlot, CharacterValidationResponse, HealthResponse, LiveJobStatusResponse, SavedCharacter, SavedCharacterHistorySummary} from "../../lib/api/types";
+import type {CharacterGenerationRequest, CharacterGenerationResponse, CharacterPlan, CharacterSkillAssociation, CharacterValidationResponse, HealthResponse, LiveJobStatusResponse, SavedCharacter, SavedCharacterHistorySummary} from "../../lib/api/types";
 import {AgentInspector} from "../../features/character-studio/components/AgentInspector";
 import {CharacterBriefPanel} from "../../features/character-studio/components/CharacterBriefPanel";
 import {CharacterWorkspace, type SaveState, type StudioTab} from "../../features/character-studio/components/CharacterWorkspace";
 import {applyDraftEdit, buildValidationRequest, cloneDraft, collectValidationTargets, isDraftDirty, validationStateAfterEdit, type DraftEdit, type ValidationState} from "../../features/character-studio/studio-state";
-import {buildCharacterSkillAssociation, createRoleCoverageEvaluationCoordinator, orderedAssociations, type RoleCoverageEvaluationState} from "../../features/character-studio/skill-session";
 
 const EXAMPLE_BRIEF = `设计一名临洲市公共安全联席体系所属的新角色。
 
@@ -73,11 +72,7 @@ export default function StudioPage() {
   const [validationStale, setValidationStale] = useState(false);
   const [regenerateConfirm, setRegenerateConfirm] = useState(false);
   const [exitConfirm, setExitConfirm] = useState(false);
-  const [characterSkillContext, setCharacterSkillContext] = useState<CharacterSkillContextResponse | null>(null);
-  const [characterSkillMeta, setCharacterSkillMeta] = useState<CharacterSkillMetaResponse | null>(null);
   const [attachedSkills, setAttachedSkills] = useState<CharacterSkillAssociation[]>([]);
-  const [roleCoverageState, setRoleCoverageState] = useState<RoleCoverageEvaluationState>({phase: "idle", result: null, message: null});
-  const [skillsDesignerOpen, setSkillsDesignerOpen] = useState(false);
   const [persistedIdentity, setPersistedIdentity] = useState<{characterId: string; currentRevisionId: string; currentKitAssignmentId: string | null} | null>(null);
   const [workspaceRequest, setWorkspaceRequest] = useState<CharacterGenerationRequest | null>(null);
   const [workspacePlan, setWorkspacePlan] = useState<CharacterPlan | null>(null);
@@ -88,23 +83,8 @@ export default function StudioPage() {
   const openGenerationRef = useRef(0);
   const generationRef = useRef(0);
   const activeController = useRef<AbortController | null>(null);
-  const roleCoverageInputsRef = useRef<{associations: CharacterSkillAssociation[]; roleKey: string} | null>(null);
-
-  const roleCoverageCoordinator = useMemo(() => createRoleCoverageEvaluationCoordinator(
-    (request) => apiClient.evaluateCharacterKitRoleCoverage(request),
-    setRoleCoverageState,
-  ), []);
-
   const currentDraft = editedDraft ?? generatedDraft ?? result?.draft ?? null;
   const isDirty = isDraftDirty(savedDraft ?? generatedDraft, editedDraft);
-  const combatRoleProfile = currentDraft?.combat_role_profile ?? null;
-  const combatRoleProfileKey = JSON.stringify(combatRoleProfile);
-  const characterSkillInput = useMemo<CharacterSkillContextRequest | null>(() => {
-    if (!workspaceRequest || !currentDraft) {
-      return null;
-    }
-    return {request: structuredClone(workspaceRequest), draft: cloneDraft(currentDraft), plan: workspacePlan};
-  }, [currentDraft, workspacePlan, workspaceRequest]);
 
   const validationTargets = useMemo(() => {
     return collectValidationTargets(validationResult?.validators ?? []);
@@ -141,57 +121,6 @@ export default function StudioPage() {
       active = false;
     };
   }, []);
-
-  useEffect(() => {
-    if (activeTab !== "skills" || !characterSkillInput) {
-      return;
-    }
-    let active = true;
-    apiClient.getCharacterSkillContext(characterSkillInput).then(
-      (response) => {
-        if (active) setCharacterSkillContext(response);
-      },
-      () => {
-        if (active) setCharacterSkillContext(null);
-      },
-    );
-    return () => {
-      active = false;
-    };
-  }, [activeTab, characterSkillInput]);
-
-  useEffect(() => {
-    if (activeTab !== "skills") {
-      return;
-    }
-    let active = true;
-    apiClient.getCharacterSkillMeta().then(
-      (response) => {
-        if (active) setCharacterSkillMeta(response);
-      },
-      () => {
-        if (active) setCharacterSkillMeta(null);
-      },
-    );
-    return () => {
-      active = false;
-    };
-  }, [activeTab]);
-
-  useEffect(() => {
-    const previous = roleCoverageInputsRef.current;
-    const associationsChanged = previous?.associations !== attachedSkills;
-    const roleChanged = previous?.roleKey !== combatRoleProfileKey;
-    roleCoverageInputsRef.current = {associations: attachedSkills, roleKey: combatRoleProfileKey};
-    if (previous && !associationsChanged && !roleChanged) {
-      return;
-    }
-    if (!combatRoleProfile || attachedSkills.length === 0) {
-      roleCoverageCoordinator.reset();
-      return;
-    }
-    roleCoverageCoordinator.evaluate(combatRoleProfile, attachedSkills);
-  }, [attachedSkills, combatRoleProfile, combatRoleProfileKey, roleCoverageCoordinator]);
 
   const generate = useCallback(async () => {
     if (!brief.trim() || requestState === "loading") {
@@ -262,11 +191,7 @@ export default function StudioPage() {
       setValidationStale(false);
       setRegenerateConfirm(false);
       setExitConfirm(false);
-      setCharacterSkillContext(null);
-      setCharacterSkillMeta(null);
       setAttachedSkills([]);
-      roleCoverageCoordinator.reset();
-      setSkillsDesignerOpen(false);
       setRequestState("success");
       setLiveJobStatus(null);
       setActiveTab("character");
@@ -277,7 +202,7 @@ export default function StudioPage() {
       setRequestState("error");
       setLiveJobStatus(null);
     }
-  }, [brief, executionMode, requestState, roleCoverageCoordinator]);
+  }, [brief, executionMode, requestState]);
 
   useEffect(() => () => {
     generationRef.current += 1;
@@ -364,27 +289,6 @@ export default function StudioPage() {
     void generate();
   }, [generate, isDirty]);
 
-  const designSkill = useCallback(() => {
-    setActiveTab("skills");
-    setSkillsDesignerOpen(true);
-  }, []);
-
-  const attachSkill = useCallback((skill: CharacterSkillDesignResponse, slot: CharacterSkillSlot) => {
-    const association = buildCharacterSkillAssociation(skill, slot);
-    if (!association) {
-      return;
-    }
-    setAttachedSkills((current) => {
-      if (current.some((item) => item.artifact.identity.artifact_digest === association.artifact.identity.artifact_digest
-        || (item.slot === association.slot && slot.max_items !== null))) {
-        return current;
-      }
-      return orderedAssociations([...current, association]);
-    });
-    roleCoverageCoordinator.reset();
-    setSkillsDesignerOpen(false);
-  }, [roleCoverageCoordinator]);
-
   const applySavedCharacter = useCallback((saved: SavedCharacter) => {
     openGenerationRef.current += 1;
     validationRequestRef.current += 1;
@@ -408,9 +312,7 @@ export default function StudioPage() {
     setValidationStale(false);
     setIsEditing(false);
     setActiveTab("character");
-    setSkillsDesignerOpen(false);
-    roleCoverageCoordinator.reset();
-  }, [roleCoverageCoordinator]);
+  }, []);
 
   const openSavedCharacter = useCallback(async (characterId: string) => {
     const token = ++openGenerationRef.current;
@@ -458,11 +360,6 @@ export default function StudioPage() {
       setSaveState("error");
     }
   }, [applySavedCharacter, attachedSkills, editedDraft, persistedIdentity, saveState, workspacePlan, workspaceRequest]);
-
-  const detachSkill = useCallback((associationId: string) => {
-    setAttachedSkills((current) => current.filter((item) => item.association_id !== associationId));
-    roleCoverageCoordinator.reset();
-  }, [roleCoverageCoordinator]);
 
   const healthLabel = healthState === "ready" && health?.status === "ok"
     ? "服务已连接"
@@ -519,18 +416,7 @@ export default function StudioPage() {
           onRegenerate={requestRegenerate}
           onConfirmRegenerate={() => void generate()}
             onCancelRegenerate={() => setRegenerateConfirm(false)}
-            characterSkillInput={characterSkillInput}
-            characterSkillContext={characterSkillContext}
-            skillSlots={characterSkillMeta?.slots ?? []}
             attachedSkills={attachedSkills}
-            skillsDesignerOpen={skillsDesignerOpen}
-            onDesignSkill={designSkill}
-            onDesignAgain={designSkill}
-            onAttachSkill={attachSkill}
-            onDetachSkill={detachSkill}
-          roleCoverage={roleCoverageState.phase === "ready" ? roleCoverageState.result : null}
-          roleCoverageLoading={roleCoverageState.phase === "loading"}
-          roleCoverageError={roleCoverageState.phase === "error" ? roleCoverageState.message : null}
           saveState={saveState}
           saveError={saveError}
           onSave={() => void save()}

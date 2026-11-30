@@ -1,11 +1,10 @@
-import type {CharacterDraft, CharacterGenerationResponse, CharacterKitRoleCoverageResponse, CharacterSkillAssociation, CharacterSkillContextRequest, CharacterSkillContextResponse, CharacterSkillDesignResponse, CharacterSkillSlot, CharacterValidationResponse, ValidatorResult} from "../../../lib/api/types";
+import type {CharacterDraft, CharacterGenerationResponse, CharacterSkillAssociation, CharacterValidationResponse, ValidatorResult} from "../../../lib/api/types";
 import type {DraftEdit, EditableDraftField} from "../studio-state";
 import {CanonBasisView} from "./views/CanonBasisView";
 import {CharacterView} from "./views/CharacterView";
 import {CombatView} from "./views/CombatView";
 import {PlanView} from "./views/PlanView";
 import {CharacterEditForm} from "./CharacterEditForm";
-import {SkillsView} from "./SkillsView";
 import {DesignChecksView} from "./views/DesignChecksView";
 import {TechnicalDetailsView} from "./views/TechnicalDetailsView";
 import {projectCharacterPlanner, projectSavedCharacterDraft} from "../character-planner-view";
@@ -17,7 +16,7 @@ const tabs: Array<{id: StudioTab; label: string}> = [
   {id: "character", label: "角色方案"},
   {id: "plan", label: "设计规划"},
   {id: "combat", label: "战斗设计"},
-  {id: "skills", label: "技能设计"},
+  {id: "skills", label: "历史技能关联"},
   {id: "canon", label: "世界观依据"},
   {id: "evaluation", label: "设计检查"},
   {id: "raw", label: "技术详情"},
@@ -48,18 +47,7 @@ interface CharacterWorkspaceProps {
   onRegenerate: () => void;
   onConfirmRegenerate: () => void;
   onCancelRegenerate: () => void;
-  characterSkillInput: CharacterSkillContextRequest | null;
-  characterSkillContext: CharacterSkillContextResponse | null;
-  skillSlots: CharacterSkillSlot[];
   attachedSkills: CharacterSkillAssociation[];
-  skillsDesignerOpen: boolean;
-  onDesignSkill: () => void;
-  onDesignAgain: () => void;
-  onAttachSkill: (result: CharacterSkillDesignResponse, slot: CharacterSkillSlot) => void;
-  onDetachSkill: (associationId: string) => void;
-  roleCoverage: CharacterKitRoleCoverageResponse | null;
-  roleCoverageLoading: boolean;
-  roleCoverageError: string | null;
   saveState: SaveState;
   saveError: string | null;
   onSave: () => void;
@@ -90,18 +78,7 @@ export function CharacterWorkspace({
   onRegenerate,
   onConfirmRegenerate,
   onCancelRegenerate,
-  characterSkillInput,
-  characterSkillContext,
-  skillSlots,
   attachedSkills,
-  skillsDesignerOpen,
-  onDesignSkill,
-  onDesignAgain,
-  onAttachSkill,
-  onDetachSkill,
-  roleCoverage,
-  roleCoverageLoading,
-  roleCoverageError,
   saveState,
   saveError,
   onSave,
@@ -162,7 +139,14 @@ export function CharacterWorkspace({
             {activeTab === "character" && (isEditing ? <CharacterEditForm draft={draft} fieldErrors={fieldErrors} sectionErrors={sectionErrors} onChange={onDraftChange} /> : planner && <CharacterView projection={planner} />)}
             {activeTab === "plan" && <PlanView plan={result?.plan ?? null} />}
             {activeTab === "combat" && (planner ? <CombatView projection={planner} /> : <p className="column-subtitle">暂未提供战斗设计。</p>)}
-            {activeTab === "skills" && characterSkillInput && <SkillsView characterInput={characterSkillInput} context={characterSkillContext} slots={skillSlots} attachedSkills={attachedSkills} designerOpen={skillsDesignerOpen} onDesignSkill={onDesignSkill} onDesignAgain={onDesignAgain} onAttach={onAttachSkill} onDetach={onDetachSkill} roleCoverage={roleCoverage} roleCoverageLoading={roleCoverageLoading} roleCoverageError={roleCoverageError} />}
+            {activeTab === "skills" && (
+              <section className="empty-state" aria-label="历史技能关联">
+                <div>
+                  <strong>单技能设计器已退役</strong>
+                  <span>已保存的技能关联继续保留在角色记录中，不会自动迁入战斗技能组。当前角色有 {attachedSkills.length} 项历史关联。</span>
+                </div>
+              </section>
+            )}
             {activeTab === "canon" && (result ? <CanonBasisView basis={result.canon_basis} affiliationId={affiliationId} affiliationName={affiliationName} /> : <p className="column-subtitle">该保存版本未保存世界观依据。</p>)}
             {activeTab === "evaluation" && (result ? <DesignChecksView result={result} affiliationName={affiliationName} /> : <p className="column-subtitle">该保存版本未保存设计检查结果。</p>)}
             {activeTab === "raw" && (result ? <TechnicalDetailsView result={result} validation={validationResult} /> : <p className="column-subtitle">该保存版本未保存技术详情。</p>)}
