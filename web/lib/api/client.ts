@@ -49,6 +49,18 @@ import type {
   LLMProviderSettingsUpdate,
   PDFExportRequest,
   PDFExportSourcesResponse,
+  CharacterKitRoleCoverageRequest,
+  CharacterKitRoleCoverageResponse,
+  CharacterSkillContextRequest,
+  CharacterSkillContextResponse,
+  CharacterSkillDesignRequest,
+  CharacterSkillDesignResponse,
+  CharacterSkillMetaResponse,
+  SkillLiveJobAccepted,
+  SkillLiveJobStatusResponse,
+  SkillPlaygroundMetaResponse,
+  SkillPlaygroundRequest,
+  SkillPlaygroundResponse,
 } from "./types";
 
 const API_PREFIX = "/api";
@@ -373,6 +385,259 @@ function isLiveJobStatusResponse(value: unknown): value is LiveJobStatusResponse
   return value.kind === "character_generation"
     ? isCharacterGenerationApiResponse(value.result)
     : isSavedCharacterDraftProposalRecord(value.result);
+}
+
+function isCharacterSkillContextResponse(value: unknown): value is CharacterSkillContextResponse {
+  if (!isRecord(value)
+    || value.schema_version !== "web-character-skill-context/0.1"
+    || typeof value.source_context_fingerprint !== "string"
+    || !isRecord(value.character_context_summary)) {
+    return false;
+  }
+  const summary = value.character_context_summary;
+  return typeof summary.character_name === "string"
+    && isRecord(summary.combat_role_profile)
+    && typeof summary.ability_concept === "string"
+    && typeof summary.design_pitch === "string"
+    && Array.isArray(summary.skill_relevant_hard_constraints)
+    && summary.skill_relevant_hard_constraints.every((item) => typeof item === "string")
+    && Array.isArray(summary.skill_relevant_forbidden_elements)
+    && summary.skill_relevant_forbidden_elements.every((item) => typeof item === "string")
+    && Array.isArray(summary.relevant_desired_connections)
+    && summary.relevant_desired_connections.every((item) => typeof item === "string")
+    && (summary.affiliation_context === null || isRecord(summary.affiliation_context))
+    && typeof summary.projection_version === "string";
+}
+
+function isArtifactCompatibility(value: unknown): boolean {
+  return value === "CURRENT_COMPATIBLE"
+    || value === "REEVALUATION_RECOMMENDED"
+    || value === "REALIGNMENT_RECOMMENDED"
+    || value === "RECOMPILE_REQUIRED"
+    || value === "UNSUPPORTED_VERSION"
+    || value === "CONTEXT_PROJECTION_DRIFT";
+}
+
+function isArtifactVersions(value: unknown): boolean {
+  return isRecord(value)
+    && typeof value.semantic_ir_schema_version === "string"
+    && typeof value.compiler_version === "string"
+    && typeof value.canonical_skillkit_schema_version === "string"
+    && typeof value.skill_evaluator_version === "string"
+    && (value.character_alignment_version === null || typeof value.character_alignment_version === "string")
+    && (value.character_context_projection_version === null || typeof value.character_context_projection_version === "string");
+}
+
+function isArtifactMetadata(value: Record<string, unknown>): boolean {
+  return (value.artifact_versions === null && value.artifact_compatibility === null)
+    || (isArtifactVersions(value.artifact_versions) && isArtifactCompatibility(value.artifact_compatibility));
+}
+
+function isSkillDesignArtifactTransport(value: unknown): boolean {
+  if (!isRecord(value)
+    || typeof value.artifact_contract_version !== "string"
+    || !isRecord(value.identity)
+    || !isArtifactVersions(value.versions)
+    || !isRecord(value.semantic_source)
+    || typeof value.semantic_source_digest !== "string"
+    || !isRecord(value.canonical_artifact)
+    || !isRecord(value.original_evaluation)
+    || !isRecord(value.provenance)) {
+    return false;
+  }
+  return typeof value.identity.artifact_digest === "string"
+    && typeof value.identity.canonical_schema_version === "string"
+    && value.identity.artifact_kind === "skill_design"
+    && (value.original_evaluation.outcome === "PASS"
+      || value.original_evaluation.outcome === "REPAIR"
+      || value.original_evaluation.outcome === "FAIL")
+    && Array.isArray(value.original_evaluation.findings)
+    && isRecord(value.provenance.compiler_provenance);
+}
+
+function isCharacterSkillArtifactBinding(value: unknown): boolean {
+  return isRecord(value)
+    && typeof value.binding_contract_version === "string"
+    && typeof value.artifact_digest === "string"
+    && typeof value.source_context_fingerprint === "string"
+    && isRecord(value.alignment)
+    && typeof value.alignment.status === "string"
+    && typeof value.alignment_version === "string"
+    && typeof value.character_context_projection_version === "string";
+}
+
+function isCharacterSkillDesignResponse(value: unknown): value is CharacterSkillDesignResponse {
+  return isRecord(value)
+    && value.schema_version === "web-character-skill-design/0.1"
+    && (value.status === "completed" || value.status === "failed")
+    && typeof value.source_context_fingerprint === "string"
+    && isRecord(value.character_context_summary)
+    && isRecord(value.skill_input)
+    && isRecord(value.evaluation)
+    && isRecord(value.alignment)
+    && (value.alignment.status === "PASS"
+      || value.alignment.status === "FAIL"
+      || value.alignment.status === "PARTIAL"
+      || value.alignment.status === "NOT_EVALUATED")
+    && Array.isArray(value.alignment.findings)
+    && typeof value.alignment.summary === "string"
+    && Array.isArray(value.pipeline)
+    && isRecord(value.provider)
+    && isRecord(value.evidence)
+    && (value.freshness === "current" || value.freshness === "stale")
+    && (value.artifact_digest === null || typeof value.artifact_digest === "string")
+    && (value.artifact === undefined || value.artifact === null || isSkillDesignArtifactTransport(value.artifact))
+    && (value.binding === undefined || value.binding === null || isCharacterSkillArtifactBinding(value.binding))
+    && isArtifactMetadata(value);
+}
+
+function isSkillSlot(value: unknown): value is CharacterSkillMetaResponse["slots"][number]["id"] {
+  return value === "primary" || value === "secondary" || value === "passive" || value === "utility";
+}
+
+function isCharacterSkillMetaResponse(value: unknown): value is CharacterSkillMetaResponse {
+  return isRecord(value)
+    && value.schema_version === "web-character-skill-meta/0.1"
+    && Array.isArray(value.slots)
+    && value.slots.every((item) => isRecord(item)
+      && isSkillSlot(item.id)
+      && typeof item.order === "number"
+      && typeof item.label === "string"
+      && typeof item.description === "string"
+      && (typeof item.max_items === "number" || item.max_items === null));
+}
+
+function isCharacterKitRoleCoverageEvidence(value: unknown): boolean {
+  return isRecord(value)
+    && typeof value.role === "string"
+    && typeof value.association_id === "string"
+    && typeof value.artifact_digest === "string"
+    && typeof value.operation === "string"
+    && Array.isArray(value.artifact_paths)
+    && value.artifact_paths.every((item) => typeof item === "string")
+    && (value.centrality === null || typeof value.centrality === "string")
+    && typeof value.family === "string"
+    && typeof value.mode === "string";
+}
+
+function isCharacterKitRoleCoverageItem(value: unknown): boolean {
+  return isRecord(value)
+    && typeof value.role === "string"
+    && typeof value.supported === "boolean"
+    && Array.isArray(value.evidence)
+    && value.evidence.every(isCharacterKitRoleCoverageEvidence);
+}
+
+function isCharacterKitRoleCoverageResponse(value: unknown): value is CharacterKitRoleCoverageResponse {
+  if (!isRecord(value)
+    || value.schema_version !== "web-character-kit-role-coverage/0.1"
+    || typeof value.contract_version !== "string"
+    || typeof value.kit_digest !== "string"
+    || !isRecord(value.structural_validation)
+    || (value.structural_validation.status !== "PASS" && value.structural_validation.status !== "FAIL")
+    || typeof value.structural_validation.blocking !== "boolean"
+    || !Array.isArray(value.structural_validation.findings)
+    || !isRecord(value.role_coverage)) {
+    return false;
+  }
+  const coverage = value.role_coverage.coverage;
+  return (value.role_coverage.status === "PASS"
+      || value.role_coverage.status === "PARTIAL"
+      || value.role_coverage.status === "FAIL"
+      || value.role_coverage.status === "NOT_EVALUATED")
+    && typeof value.role_coverage.kit_digest === "string"
+    && typeof value.role_coverage.evaluation_context_fingerprint === "string"
+    && typeof value.role_coverage.evaluator_version === "string"
+    && typeof value.role_coverage.report_digest === "string"
+    && typeof value.role_coverage.blocking === "boolean"
+    && typeof value.role_coverage.summary === "string"
+    && isRecord(coverage)
+    && isCharacterKitRoleCoverageItem(coverage.primary)
+    && Array.isArray(coverage.secondary)
+    && coverage.secondary.every(isCharacterKitRoleCoverageItem)
+    && Array.isArray(coverage.observed_roles)
+    && coverage.observed_roles.every((item) => typeof item === "string")
+    && Array.isArray(value.role_coverage.findings)
+    && value.role_coverage.findings.every((item) => isRecord(item)
+      && typeof item.code === "string"
+      && (item.kind === "supporting_evidence" || item.kind === "missing_evidence"
+        || item.kind === "direct_contradiction" || item.kind === "not_evaluated")
+      && typeof item.blocking === "boolean"
+      && (item.character_role === null || typeof item.character_role === "string")
+      && Array.isArray(item.artifact_evidence)
+      && item.artifact_evidence.every(isCharacterKitRoleCoverageEvidence)
+      && Array.isArray(item.artifact_digests)
+      && item.artifact_digests.every((digest) => typeof digest === "string")
+      && typeof item.field_path === "string"
+      && typeof item.message === "string");
+}
+
+function isSkillFamily(value: unknown): boolean {
+  return value === "main_dps" || value === "sub_dps" || value === "support"
+    || value === "healer" || value === "control" || value === "defense"
+    || value === "basic_passive";
+}
+
+function isSkillMetaResponse(value: unknown): value is SkillPlaygroundMetaResponse {
+  return isRecord(value)
+    && value.schema_version === "web-skill-playground-meta/0.1"
+    && Array.isArray(value.families)
+    && value.families.every((item) => isRecord(item)
+      && isSkillFamily(item.id)
+      && typeof item.label === "string")
+    && Array.isArray(value.modes)
+    && value.modes.every((item) => item === "active" || item === "passive" || item === "reaction")
+    && Array.isArray(value.examples)
+    && value.examples.every((item) => typeof item === "string");
+}
+
+function isSkillPlaygroundResponse(value: unknown): value is SkillPlaygroundResponse {
+  return isRecord(value)
+    && value.schema_version === "web-skill-playground/0.1"
+    && (value.status === "completed" || value.status === "failed")
+    && isRecord(value.input)
+    && isSkillFamily(value.input.family)
+    && (value.input.mode === "active" || value.input.mode === "passive" || value.input.mode === "reaction")
+    && typeof value.input.brief === "string"
+    && Array.isArray(value.pipeline)
+    && isRecord(value.evaluation)
+    && typeof value.evaluation.outcome === "string"
+    && isRecord(value.provider)
+    && isRecord(value.evidence)
+    && isArtifactMetadata(value);
+}
+
+function isSkillLiveJobAccepted(value: unknown): value is SkillLiveJobAccepted {
+  return isRecord(value)
+    && value.schema_version === "web-live-skill-job/0.1"
+    && typeof value.job_id === "string"
+    && (value.kind === "skill_playground" || value.kind === "character_skill_design")
+    && (value.status === "PENDING" || value.status === "RUNNING"
+      || value.status === "SUCCEEDED" || value.status === "FAILED")
+    && typeof value.provider === "string"
+    && typeof value.model === "string"
+    && typeof value.poll_after_ms === "number";
+}
+
+function isSkillLiveJobStatusResponse(value: unknown): value is SkillLiveJobStatusResponse {
+  if (!isRecord(value)
+    || value.schema_version !== "web-live-skill-job/0.1"
+    || typeof value.job_id !== "string"
+    || (value.kind !== "skill_playground" && value.kind !== "character_skill_design")
+    || (value.status !== "PENDING" && value.status !== "RUNNING"
+      && value.status !== "SUCCEEDED" && value.status !== "FAILED")
+    || typeof value.provider !== "string"
+    || typeof value.model !== "string"
+    || typeof value.elapsed_ms !== "number"
+    || (value.error !== null && !isApiErrorBody(value.error))) {
+    return false;
+  }
+  if (value.result === null) {
+    return value.status !== "SUCCEEDED";
+  }
+  return value.kind === "skill_playground"
+    ? isSkillPlaygroundResponse(value.result)
+    : isCharacterSkillDesignResponse(value.result);
 }
 
 function isCombatKit(value: unknown): value is CombatSkillKitV2 {
@@ -1417,38 +1682,38 @@ export const apiClient = {
     );
   },
 
-  createSkillPlaygroundLiveJob(payload: SkillPlaygroundRequest, signal?: AbortSignal): Promise<LiveJobAccepted> {
+  createSkillPlaygroundLiveJob(payload: SkillPlaygroundRequest, signal?: AbortSignal): Promise<SkillLiveJobAccepted> {
     return request(
       "/skills/playground/jobs",
       {method: "POST", body: JSON.stringify(payload), signal},
-      isLiveJobAccepted,
+      isSkillLiveJobAccepted,
       "LIVE_JOB_ACCEPTANCE_INVALID",
     );
   },
 
-  getSkillPlaygroundLiveJob(jobId: string, signal?: AbortSignal): Promise<LiveJobStatusResponse> {
+  getSkillPlaygroundLiveJob(jobId: string, signal?: AbortSignal): Promise<SkillLiveJobStatusResponse> {
     return request(
       `/skills/playground/jobs/${encodeURIComponent(jobId)}`,
       {method: "GET", signal},
-      isLiveJobStatusResponse,
+      isSkillLiveJobStatusResponse,
       "LIVE_JOB_STATUS_INVALID",
     );
   },
 
-  createCharacterSkillDesignLiveJob(payload: CharacterSkillDesignRequest, signal?: AbortSignal): Promise<LiveJobAccepted> {
+  createCharacterSkillDesignLiveJob(payload: CharacterSkillDesignRequest, signal?: AbortSignal): Promise<SkillLiveJobAccepted> {
     return request(
       "/characters/skill-design/jobs",
       {method: "POST", body: JSON.stringify(payload), signal},
-      isLiveJobAccepted,
+      isSkillLiveJobAccepted,
       "LIVE_JOB_ACCEPTANCE_INVALID",
     );
   },
 
-  getCharacterSkillDesignLiveJob(jobId: string, signal?: AbortSignal): Promise<LiveJobStatusResponse> {
+  getCharacterSkillDesignLiveJob(jobId: string, signal?: AbortSignal): Promise<SkillLiveJobStatusResponse> {
     return request(
       `/characters/skill-design/jobs/${encodeURIComponent(jobId)}`,
       {method: "GET", signal},
-      isLiveJobStatusResponse,
+      isSkillLiveJobStatusResponse,
       "LIVE_JOB_STATUS_INVALID",
     );
   },
@@ -1487,6 +1752,32 @@ export async function waitForLiveJob(
   signal?: AbortSignal,
   isCurrent: () => boolean = () => true,
 ): Promise<LiveJobStatusResponse> {
+  const deadline = Date.now() + 120_000;
+  while (true) {
+    const status = await getStatus(accepted.job_id, signal);
+    if (!isCurrent() || signal?.aborted) {
+      throw new ApiClientError(
+        {error: {code: "CLIENT_ABORTED", message: "The live request was cancelled.", stage: "client", retryable: false, details: {}, audit: null}},
+        0,
+      );
+    }
+    if (status.status === "SUCCEEDED" || status.status === "FAILED") return status;
+    if (Date.now() >= deadline) {
+      throw new ApiClientError(
+        {error: {code: "CLIENT_TIMEOUT", message: "生成请求超出浏览器等待时间。", stage: "client", retryable: true, details: {}, audit: null}},
+        504,
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, Math.max(accepted.poll_after_ms, 1000)));
+  }
+}
+
+export async function waitForSkillLiveJob(
+  accepted: SkillLiveJobAccepted,
+  getStatus: (jobId: string, signal?: AbortSignal) => Promise<SkillLiveJobStatusResponse>,
+  signal?: AbortSignal,
+  isCurrent: () => boolean = () => true,
+): Promise<SkillLiveJobStatusResponse> {
   const deadline = Date.now() + 120_000;
   while (true) {
     const status = await getStatus(accepted.job_id, signal);

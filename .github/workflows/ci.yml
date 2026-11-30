@@ -114,7 +114,7 @@ jobs:
           --cov-report=term-missing
           --cov-report=xml
       - name: Run full test suite
-        run: python -m pytest -m "not private_canon"
+        run: python -m pytest
 
   platform-smoke:
     runs-on: ${{ matrix.os }}

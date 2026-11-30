@@ -2,13 +2,13 @@
 
 import {useEffect, useMemo, useRef, useState} from "react";
 
-import {apiClient, ApiClientError, waitForLiveJob} from "../../lib/api/client";
+import {apiClient, ApiClientError, waitForSkillLiveJob} from "../../lib/api/client";
 import type {
   CharacterSkillContextRequest,
   CharacterSkillContextResponse,
   CharacterSkillDesignResponse,
   CharacterSkillSlot,
-  LiveJobStatusResponse,
+  SkillLiveJobStatusResponse,
   SkillExecutionMode,
   SkillFamily,
   SkillMode,
@@ -35,7 +35,7 @@ function pretty(value: unknown): string { return JSON.stringify(value, null, 2);
 function skillInput(result: PlannerResult): SkillPlaygroundRequest { return "skill_input" in result ? result.skill_input : result.input; }
 function sourceFingerprint(result: PlannerResult): string | null { return "source_context_fingerprint" in result ? result.source_context_fingerprint : null; }
 
-function liveJobError(status: LiveJobStatusResponse): ApiClientError {
+function liveJobError(status: SkillLiveJobStatusResponse): ApiClientError {
   return new ApiClientError(
     {error: status.error ?? {code: "LIVE_EXECUTION_FAILED", message: "技能生成没有返回可用结果。", stage: "live_execution", retryable: true, details: {}, audit: null}},
     status.error?.code === "PROVIDER_TIMEOUT" || status.error?.code === "BACKEND_REQUEST_TIMEOUT" ? 504 : 503,
@@ -121,7 +121,7 @@ export function SkillPlayground({embedded = false, characterInput = null, charac
       if (executionMode === "live") {
         const accepted = inCharacterMode && characterInput ? await apiClient.createCharacterSkillDesignLiveJob({character: characterInput, skill: skillPayload}, controller.signal) : await apiClient.createSkillPlaygroundLiveJob(skillPayload, controller.signal);
         setLiveJobStatus(accepted.status === "PENDING" ? "PENDING" : "RUNNING");
-        const status = await waitForLiveJob(
+        const status = await waitForSkillLiveJob(
           accepted,
           (jobId, signal) => inCharacterMode && characterInput
             ? apiClient.getCharacterSkillDesignLiveJob(jobId, signal)
@@ -130,7 +130,7 @@ export function SkillPlayground({embedded = false, characterInput = null, charac
           () => generation === runGeneration.current,
         );
         setLiveJobStatus(null); setLiveElapsedMs(status.elapsed_ms);
-        if (status.status === "SUCCEEDED") { if (!status.result) throw liveJobError(status); response = status.result as PlannerResult; }
+        if (status.status === "SUCCEEDED") { if (!status.result) throw liveJobError(status); response = status.result; }
         else throw liveJobError(status);
       } else {
         response = inCharacterMode && characterInput ? await apiClient.runCharacterSkillDesign({character: characterInput, skill: skillPayload}) : await apiClient.runSkillPlayground(skillPayload);

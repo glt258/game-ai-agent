@@ -1768,6 +1768,11 @@ export interface CharacterSkillContextResponse {
   character_context_summary: CharacterSkillContextSummary;
 }
 
+export interface CharacterSkillDesignRequest {
+  character: CharacterSkillContextRequest;
+  skill: SkillPlaygroundRequest;
+}
+
 export interface CharacterSkillDesignResponse {
   schema_version: "web-character-skill-design/0.1";
   status: "completed" | "failed";
@@ -1797,6 +1802,30 @@ export interface CharacterSkillSlot {
   label: string;
   description: string;
   max_items: number | null;
+}
+
+export type SkillLiveJobKind = "skill_playground" | "character_skill_design";
+
+export interface SkillLiveJobAccepted {
+  schema_version: "web-live-skill-job/0.1";
+  job_id: string;
+  kind: SkillLiveJobKind;
+  status: LiveJobStatus;
+  provider: string;
+  model: string;
+  poll_after_ms: number;
+}
+
+export interface SkillLiveJobStatusResponse {
+  schema_version: "web-live-skill-job/0.1";
+  job_id: string;
+  kind: SkillLiveJobKind;
+  status: LiveJobStatus;
+  provider: string;
+  model: string;
+  elapsed_ms: number;
+  result: SkillPlaygroundResponse | CharacterSkillDesignResponse | null;
+  error: ApiError["error"] | null;
 }
 
 export interface CharacterSkillMetaResponse {
