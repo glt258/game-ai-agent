@@ -314,7 +314,7 @@ test("character live job endpoints use the shared job contract", async () => {
     if (String(input) === "/api/characters/generate/jobs") {
       assert.equal(init?.method, "POST");
       return new Response(JSON.stringify({
-        schema_version: "web-live-skill-job/0.1",
+        schema_version: "web-live-job/0.2",
         job_id: "character_job_123",
         kind: "character_generation",
         status: "PENDING",
@@ -324,7 +324,7 @@ test("character live job endpoints use the shared job contract", async () => {
       }), {status: 202, headers: {"Content-Type": "application/json"}});
     }
     return new Response(JSON.stringify({
-      schema_version: "web-live-skill-job/0.1",
+      schema_version: "web-live-job/0.2",
       job_id: "character_job_123",
       kind: "character_generation",
       status: "FAILED",

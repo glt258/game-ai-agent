@@ -22,10 +22,10 @@ BACKEND = [
     "tests/test_combat_phase3_closure.py",
     "tests/test_combat_ci_isolation.py",
     "tests/test_combat_authoring_draft_recovery.py",
-    "tests/test_combat_typed_mechanic_persistence.py",
+    "tests/test_combat_skillkit_generation_runs.py",
     "tests/test_combat_numeric_target_closure.py",
-    "tests/test_combat_skillkit_generic_mechanics.py::test_stage_b_schema_advertises_generic_ir_and_reads_legacy_payloads",
-    "tests/test_combat_skillkit_generic_mechanics.py::test_generic_stage_b_numeric_targets_compile_into_kit_v2_and_web_trace",
+    "tests/test_combat_skillkit_stage_b_normalization.py",
+
     "tests/test_combat_mechanic_interpreter.py",
     "tests/test_combat_optional_r_mechanics.py::test_typed_intent_resolves_resource_and_state_ids_in_separate_namespaces",
     "tests/test_combat_optional_r_mechanics.py::test_stage_b_reactive_damage_uses_the_same_compiler_and_generic_runtime",
@@ -36,8 +36,8 @@ BACKEND = [
     "tests/test_combat_optional_r_mechanics.py::test_saved_synthetic_r_failure_identifies_state_lifecycle_failure_without_writes",
     "tests/test_combat_mechanic_decisions.py::test_decisions_apply_independently_revalidate_free_and_preserve_the_33_entry_audit",
     "tests/test_combat_mechanic_decisions.py::test_manual_wording_rejection_and_conflicts_do_not_accept_other_policies",
-    "tests/test_combat_skillkit_generation_runs.py::test_generation_stages_and_audits_survive_database_reopen",
-    "tests/test_combat_skillkit_generation_runs.py::test_success_transition_cannot_overwrite_a_concurrent_cancel_request",
+
+
     "tests/test_combat_numeric_references.py::test_new_parameter_identity_is_independent_of_exact_mechanism_target",
     "tests/test_combat_numeric_references.py::test_unknown_or_mistyped_targets_are_rejected",
     "tests/test_combat_authoring_names.py::test_name_group_supports_partial_acceptance_and_stale_revision_protection",
