@@ -47,6 +47,19 @@ def loopback_testclient_default(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(TestClient, "__init__", original_init, raising=True)
 
 
+@pytest.fixture
+def combat_browser_url():
+    """Build URLs for the isolated frontend launched by Combat browser acceptance."""
+    import os
+
+    base_url = os.environ.get("COMBAT_BROWSER_URL", "http://127.0.0.1:3000").rstrip("/")
+
+    def build_url(path: str) -> str:
+        return f"{base_url}/{path.lstrip('/')}"
+
+    return build_url
+
+
 @pytest.fixture(autouse=True)
 def isolate_combat_world(request, monkeypatch, tmp_path):
     """Fail closed on real Canon, user settings, databases and network in Combat tests.
@@ -108,6 +121,7 @@ def isolate_combat_world(request, monkeypatch, tmp_path):
         resolve_app_data_directory().resolve(),
     )
     real_open, real_io_open = builtins.open, io.open
+    real_path_open = Path.open
 
     def check_file(file):
         if isinstance(file, (str, bytes, Path)):
@@ -123,8 +137,13 @@ def isolate_combat_world(request, monkeypatch, tmp_path):
         check_file(file)
         return real_io_open(file, *args, **kwargs)
 
+    def guarded_path_open(path, *args, **kwargs):
+        check_file(path)
+        return real_path_open(path, *args, **kwargs)
+
     monkeypatch.setattr(builtins, "open", guarded_open)
     monkeypatch.setattr(io, "open", guarded_io_open)
+    monkeypatch.setattr(Path, "open", guarded_path_open)
     connect = sqlite3.connect
 
     def isolated_connect(database, *args, **kwargs):

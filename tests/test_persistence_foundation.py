@@ -169,7 +169,13 @@ def test_concurrent_immediate_transactions_surface_retryable_sqlite_lock(tmp_pat
         first_writer.result(timeout=5)
 
     assert isinstance(lock_error, sqlite3.OperationalError)
-    assert lock_error.sqlite_errorcode & 0xFF == sqlite3.SQLITE_BUSY
+    error_code = getattr(lock_error, "sqlite_errorcode", None)
+    if error_code is None:
+        # Python 3.10 omits sqlite_errorcode; preserve the same lock-contention
+        # contract through SQLite's stable operational error message.
+        assert "database is locked" in str(lock_error).lower()
+    else:
+        assert error_code & 0xFF == sqlite3.SQLITE_BUSY
 
 
 def test_parallel_first_open_serializes_schema_bootstrap(tmp_path) -> None:
