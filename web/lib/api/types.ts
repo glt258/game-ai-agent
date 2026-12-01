@@ -1102,7 +1102,7 @@ export type CombatNumericOverallAssessment = {
 
 export interface CombatSkillKitGenerationRunV2 {
   schema_version: "combat-skillkit-generation-run/2.0";
-  pipeline_version: 1 | 2 | 3 | 4;
+  pipeline_version: 1 | 2 | 3 | 4 | 5;
   workflow_mode?: "legacy_full" | "product_workbench_vnext" | null;
   run_id: string;
   character_id: string;

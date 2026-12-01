@@ -770,7 +770,7 @@ function isCombatSkillKitAiResult(value: unknown): value is CombatSkillKitAiResu
 function isCombatSkillKitGenerationRun(value: unknown): value is CombatSkillKitGenerationRunV2 {
   return isRecord(value)
     && value.schema_version === "combat-skillkit-generation-run/2.0"
-    && (value.pipeline_version === 1 || value.pipeline_version === 2 || value.pipeline_version === 3 || value.pipeline_version === 4)
+    && (value.pipeline_version === 1 || value.pipeline_version === 2 || value.pipeline_version === 3 || value.pipeline_version === 4 || value.pipeline_version === 5)
     && (!Object.hasOwn(value, "workflow_mode") || value.workflow_mode === null || value.workflow_mode === "legacy_full" || value.workflow_mode === "product_workbench_vnext")
     && typeof value.run_id === "string"
     && typeof value.character_id === "string"
@@ -1386,6 +1386,13 @@ export const apiClient = {
 
   evaluateCombatSkillKit(kit: CombatSkillKitV2, draftId?: string, expectedRevision?: number): Promise<CombatSkillKitEvaluation> {
     return request("/combat-designer/evaluate", {method: "POST", body: JSON.stringify({kit, draft_id: draftId, expected_revision: expectedRevision})}, isCombatSkillKitEvaluation, "COMBAT_SKILLKIT_EVALUATION_INVALID");
+  },
+
+  persistCombatSkillKitDraftReview(draftId: string, expectedRevision: number): Promise<CombatSkillKitEvaluation> {
+    return request(`/combat-designer/drafts/${encodeURIComponent(draftId)}/review`, {
+      method: "POST",
+      body: JSON.stringify({expected_revision: expectedRevision}),
+    }, isCombatSkillKitEvaluation, "COMBAT_SKILLKIT_EVALUATION_INVALID");
   },
 
   simulateCombatSkillKit(payload: Record<string, unknown>): Promise<CombatSkillKitSimulationResponse> {

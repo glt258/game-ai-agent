@@ -189,17 +189,15 @@ def test_complete_authoring_to_runtime_writeback_by_real_browser_clicks(tmp_path
         page.get_by_label("离散事件序列", exact=False).fill(json.dumps([{"kind": "use_skill", "actor_id": character.character_id, "skill_id": "e", "at_ms": 0, "source_action_id": "e_setup", "target_id": "enemy_1"}]))
         page.get_by_label("实验推演规则").fill(json.dumps({"expected_behaviors": [{"expectation_id": "ready_created", "feature_id": "state_lifecycle", "kind": "state_exists", "reference_id": "ready", "expected_value": True}]}))
         page.get_by_role("button", name="运行确定性推演", exact=True).click()
-        page.get_by_text("技术详情 · 完整机制轨迹").click()
         expect(page.get_by_test_id("generic-mechanic-trace")).to_contain_text("grant_ready", timeout=15000)
         page.get_by_role("tab", name="设计评估", exact=True).click()
         page.get_by_role("button", name="运行设计检查", exact=True).click()
-        expect(page.get_by_test_id("mechanism-verification")).to_contain_text("已在声明场景中观察到预期行为", timeout=15000)
-        page.get_by_role("button", name="保存未保存修改", exact=True).click()
-        expect(page.locator(".combat-save-state")).to_contain_text("草稿已保存", timeout=15000)
+        expect(page.get_by_test_id("mechanism-verification")).to_contain_text("MECHANISM_VERIFIED", timeout=15000)
+        page.get_by_role("button", name="保存草稿", exact=True).click()
+        expect(page.locator(".combat-save-state")).to_contain_text("已保存 · 修订", timeout=15000)
         page.get_by_role("button", name="运行设计检查", exact=True).click()
         page.get_by_role("button", name="保存本次审核记录", exact=True).click()
         expect(page.locator(".combat-save-state")).to_contain_text("审核记录已保存", timeout=15000)
-        page.get_by_text("技术详情 · 机制验证原始证据").click()
         expect(page.get_by_test_id("mechanism-verification")).to_contain_text("MECHANISM_VERIFIED", timeout=15000)
         page.get_by_test_id("mechanism-verification").screenshot(path=str(evidence_dir / "phase3-closure-runtime-verification.png"))
         preview = page.get_by_role("button", name="预览正式写回差异", exact=True)
@@ -289,7 +287,6 @@ def test_design_check_preview_is_read_only_and_repairs_the_selected_skill_by_rea
         assert after_preview["review"] == before["review"]
         assert canon_path.read_bytes() == canon_before
 
-        page.get_by_text("技术详情 · 机制验证原始证据").click()
         expect(page.get_by_test_id("mechanism-verification")).to_contain_text('"status"')
         page.get_by_role("button", name="前往R 技能", exact=False).click()
         r_status = page.locator('[data-diagnostic-path="skills.r.status"]')
@@ -297,7 +294,7 @@ def test_design_check_preview_is_read_only_and_repairs_the_selected_skill_by_rea
         expect(r_status).to_be_focused()
         r_status.select_option("NO_SKILL")
         page.get_by_role("button", name="保存草稿", exact=True).click()
-        expect(page.locator(".combat-save-state")).to_contain_text("草稿已保存", timeout=15000)
+        expect(page.locator(".combat-save-state")).to_contain_text("已保存 · 修订", timeout=15000)
 
         page.get_by_role("tab", name="设计评估", exact=True).click()
         page.get_by_role("button", name="运行设计检查", exact=True).click()

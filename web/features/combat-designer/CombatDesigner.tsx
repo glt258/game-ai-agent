@@ -4235,10 +4235,18 @@ function AuthoringDraftPanel({
   const isConstellationGroupProposal = numericProposal?.proposal_scope === "constellations"
     && numericProposal.target_constellation_id === null
     && numericProposal.target_authoring_id === null;
+  const hasCurrentPendingMechanicDecision = Boolean(
+    numericProposal
+    && record
+    && numericProposal.expected_revision === record.revision
+    && numericProposal.mechanic_decisions?.some((decision) => decision.status === "PENDING"),
+  );
   const numericProposalIsActive = Boolean(
     numericProposal
-    && hasReviewableNumericProposalContent(numericProposal)
-    && !isTerminalNumericProposalStatus(numericProposal.status),
+    && (hasCurrentPendingMechanicDecision || (
+      hasReviewableNumericProposalContent(numericProposal)
+      && !isTerminalNumericProposalStatus(numericProposal.status)
+    )),
   );
   const numericProposalBelongsToNumbers = Boolean(
     numericProposalIsActive
@@ -4271,10 +4279,18 @@ function AuthoringDraftPanel({
     rotations: [],
   };
   const savedNumericProposal = numericProposal ?? run.authoring_numeric_proposal as AuthoringNumericProposal | null | undefined;
+  const savedPendingMechanicDecision = Boolean(
+    savedNumericProposal
+    && record
+    && savedNumericProposal.expected_revision === record.revision
+    && savedNumericProposal.mechanic_decisions?.some((decision) => decision.status === "PENDING"),
+  );
   const savedNumericProposalPending = Boolean(
     savedNumericProposal
-    && hasReviewableNumericProposalContent(savedNumericProposal)
-    && !isTerminalNumericProposalStatus(savedNumericProposal.status)
+    && (savedPendingMechanicDecision || (
+      hasReviewableNumericProposalContent(savedNumericProposal)
+      && !isTerminalNumericProposalStatus(savedNumericProposal.status)
+    ))
     && (savedNumericProposal.proposal_scope === "numbers"
       || savedNumericProposal.target_authoring_id
       || savedNumericProposal.numeric.values.length > 0),
@@ -6680,6 +6696,8 @@ export function CombatDesigner() {
         ? "保存失败"
         : hasEdits
           ? "有未保存修改"
+          : draftRecord?.review_state === "VALIDATED"
+            ? `审核记录已保存 · 修订 ${draftRecord.revision}`
           : authoringWorkflow && !authoringWorkflow.loading
             ? `创作草稿已保存 · 修订 ${authoringWorkflow.draftRevision ?? "未知"}`
           : draftRecord
@@ -7308,11 +7326,24 @@ export function CombatDesigner() {
       setAiResult(null);
       setTeamCharacterIds([record.character_id]);
       const candidate = record.linked_generation_run;
-      const linkedRun = candidate
+      let linkedRun: CombatSkillKitGenerationRunV2 | null = null;
+      if (
+        candidate
         && candidate.character_id === record.character_id
         && candidate.run_id === record.draft.run_id
-        ? candidate
-        : null;
+      ) {
+        try {
+          // The embedded run is a compact history projection. Hydrate its full
+          // review proposal so pending mechanic decisions remain independently reviewable.
+          const fullRun = await apiClient.getCombatSkillKitGenerationRun(candidate.run_id);
+          if (fullRun.character_id === record.character_id && fullRun.run_id === record.draft.run_id) {
+            linkedRun = fullRun;
+          }
+        } catch {
+          // Keep the saved draft editable if optional history hydration fails.
+          linkedRun = candidate;
+        }
+      }
       setGenerationRun(linkedRun);
       const draftNotice = linkedRun
         ? `已打开原创作草稿 · 修订 ${record.revision} · ${record.draft_id}`
@@ -7396,9 +7427,9 @@ export function CombatDesigner() {
         setNotice("检查期间技能已修改；旧版本检查结论未应用。 ");
         return;
       }
+      // Evaluation is a preview. Keep derived validation metadata out of the
+      // editable Kit so a read-only check cannot create unsaved draft changes.
       setEvaluation(result);
-      const evaluatedKit = result.kit ?? kit;
-      replaceKit(evaluatedKit);
       if (result.draft) {
         setDraftRecord(result.draft);
         setBaselineKit(result.draft.kit);
@@ -7408,6 +7439,39 @@ export function CombatDesigner() {
       setNotice(result.status === "PASS" ? "结构与机制检查通过；仍需人工确认。" : "发现待处理或待确认项，草稿仍可编辑。 ");
     } catch (caught) {
       setError(safeMessage(caught, "设计评估未完成。"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const persistReview = async () => {
+    const requestedDraft = draftRecord;
+    if (!requestedDraft || !evaluation || hasEdits || hasInvalidEditor) return;
+    const requestedCharacterId = requestedDraft.character_id;
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await apiClient.persistCombatSkillKitDraftReview(
+        requestedDraft.draft_id,
+        requestedDraft.revision,
+      );
+      if (kitRef.current?.character_id !== requestedCharacterId) {
+        setNotice("审核记录已保存到原角色草稿；当前角色未切换。 ");
+        return;
+      }
+      setEvaluation(result);
+      const saved = result.draft ?? null;
+      if (saved) {
+        setDraftRecord(saved);
+        setBaselineKit(saved.kit);
+        replaceKit(saved.kit);
+        await refreshDrafts();
+      }
+      setWritebackPreview(null);
+      setWritebackConfirmed(false);
+      setNotice("审核记录已保存。这只保存检查证据，不会写入 Canon。");
+    } catch (caught) {
+      setError(safeMessage(caught, "审核记录保存失败；草稿和正式 Canon 保持不变。"));
     } finally {
       setBusy(false);
     }
@@ -8660,7 +8724,7 @@ export function CombatDesigner() {
             {activePanel === "growth" && <GrowthPanel kit={kit} activeSkill={activeSkill} setActiveSkill={setActiveSkill} updateKit={updateKit} onEditorValidityChange={updateEditorValidity} />}
             {activePanel === "logic" && <LogicPanel kit={kit} activeSkill={activeSkill} setActiveSkill={setActiveSkill} updateKit={updateKit} onEditorValidityChange={updateEditorValidity} />}
             {activePanel === "simulation" && <SimulationPanel roster={roster} teamCharacterIds={teamCharacterIds} setTeamCharacterIds={setTeamCharacterIds} kit={kit} eventsJson={eventsJson} setEventsJson={setEventsJson} teamRulesJson={teamRulesJson} setTeamRulesJson={setTeamRulesJson} initialMeter={initialMeter} setInitialMeter={setInitialMeter} simulation={simulation} busy={busy} runSimulation={runSimulation} />}
-            {activePanel === "evaluation" && <EvaluationPanel kit={kit} evaluation={evaluation} busy={busy} onEvaluate={() => void evaluate()} draft={draftRecord} onPreview={() => void previewWriteback()} preview={writebackPreview} confirmed={writebackConfirmed} setConfirmed={setWritebackConfirmed} onWriteback={() => void confirmWriteback()} />}
+            {activePanel === "evaluation" && <EvaluationPanel kit={kit} evaluation={evaluation} busy={busy} onEvaluate={() => void evaluate()} draft={draftRecord} hasUnsavedChanges={hasEdits || hasInvalidEditor} onPersistReview={() => void persistReview()} onPreview={() => void previewWriteback()} preview={writebackPreview} confirmed={writebackConfirmed} setConfirmed={setWritebackConfirmed} onWriteback={() => void confirmWriteback()} />}
             </>}
           </>}
         </section>
@@ -8928,9 +8992,64 @@ function SimulationPanel(props: {roster: CombatDesignerRosterResponse | null; te
   </div>;
 }
 
-function EvaluationPanel(props: {kit: CombatSkillKitV2; evaluation: CombatSkillKitEvaluation | null; busy: boolean; onEvaluate: () => void; draft: CombatSkillKitDraftRecord | null; onPreview: () => void; preview: Record<string, unknown> | null; confirmed: boolean; setConfirmed: (value: boolean) => void; onWriteback: () => void}) {
-  return <div className="combat-panel-grid"><div className="field-card full"><p className="section-label">确定性检查</p><p>检查必备技能、NO_SKILL、资源金额、状态生命周期、事件来源、动作去重、命座数量、职业/队伍职责分离与 1–15 级表。</p><button className="button-primary" disabled={props.busy} onClick={props.onEvaluate}>运行设计检查</button>{props.evaluation && <><h3>{props.evaluation.summary}</h3><p>结构：{props.evaluation.structure_status ?? "尚未报告"} · 机制推演：{props.evaluation.mechanism_verification?.status ?? "NOT_RUN"} · 人工审核：{props.evaluation.human_review_state ?? "REVIEW_REQUIRED"} · 设计门禁：{props.evaluation.review_state}</p><section data-testid="mechanism-verification"><p>机制覆盖：{props.evaluation.mechanism_verification?.feature_coverage.filter((item) => item.status === "VERIFIED").length ?? 0} / {props.evaluation.mechanism_verification?.feature_coverage.length ?? 0}</p><pre className="combat-json-readonly">{JSON.stringify(props.evaluation.mechanism_verification ?? {status: "NOT_RUN"}, null, 2)}</pre></section>{props.evaluation.findings.map((finding, index) => <article className={`combat-finding ${finding.blocking ? "blocking" : "warning"}`} key={`${finding.code}-${index}`}><strong>{finding.code} · {finding.field_path}</strong><p>{finding.message}</p><small>建议：{finding.suggestion}</small></article>)}</>}</div>
-    <div className="field-card full"><p className="section-label">正式世界观写回</p><p>草稿保存和 Canon 写回分开。写回仅接受 allowlist 中的既有角色记录；不会创建角色 Registry 条目。</p><button className="button-secondary" disabled={!props.draft || props.draft.review_state !== "VALIDATED" || props.evaluation?.mechanism_verification?.verified !== true || props.busy || props.kit.source_world !== "local_canon"} onClick={props.onPreview}>预览正式写回差异</button>{props.preview && <><pre className="combat-json-readonly">{JSON.stringify({target_section: props.preview.target_section, source_fingerprint: props.preview.source_fingerprint, previous_v2_kit: props.preview.previous_v2_kit, proposed_v2_kit: props.preview.proposed_v2_kit}, null, 2)}</pre><label className="combat-confirm-writeback"><input type="checkbox" checked={props.confirmed} onChange={(event) => props.setConfirmed(event.target.checked)} />我已检查差异，确认写入正式角色战斗资料</label><button className="button-primary" disabled={!props.confirmed || props.busy} onClick={props.onWriteback}>确认写入世界观</button></>}</div>
+function EvaluationPanel(props: {
+  kit: CombatSkillKitV2;
+  evaluation: CombatSkillKitEvaluation | null;
+  busy: boolean;
+  onEvaluate: () => void;
+  draft: CombatSkillKitDraftRecord | null;
+  hasUnsavedChanges: boolean;
+  onPersistReview: () => void;
+  onPreview: () => void;
+  preview: Record<string, unknown> | null;
+  confirmed: boolean;
+  setConfirmed: (value: boolean) => void;
+  onWriteback: () => void;
+}) {
+  return <div className="combat-panel-grid">
+    <div className="field-card full">
+      <p className="section-label">确定性检查</p>
+      <p>检查必备技能、NO_SKILL、资源金额、状态生命周期、事件来源、动作去重、命座数量、职业/队伍职责分离与 1–15 级表。</p>
+      <button className="button-primary" disabled={props.busy} onClick={props.onEvaluate}>运行设计检查</button>
+      {props.evaluation && <>
+        <h3>{props.evaluation.summary}</h3>
+        <p>结构：{props.evaluation.structure_status ?? "尚未报告"} · 机制推演：{props.evaluation.mechanism_verification?.status ?? "NOT_RUN"} · 人工审核：{props.evaluation.human_review_state ?? "REVIEW_REQUIRED"} · 设计门禁：{props.evaluation.review_state}</p>
+        <section data-testid="mechanism-verification">
+          <p>机制覆盖：{props.evaluation.mechanism_verification?.feature_coverage.filter((item) => item.status === "VERIFIED").length ?? 0} / {props.evaluation.mechanism_verification?.feature_coverage.length ?? 0}</p>
+          <pre className="combat-json-readonly">{JSON.stringify(props.evaluation.mechanism_verification ?? {status: "NOT_RUN"}, null, 2)}</pre>
+        </section>
+        {props.evaluation.findings.map((finding, index) => <article className={`combat-finding ${finding.blocking ? "blocking" : "warning"}`} key={`${finding.code}-${index}`}>
+          <strong>{finding.code} · {finding.field_path}</strong>
+          <p>{finding.message}</p>
+          <small>建议：{finding.suggestion}</small>
+        </article>)}
+      </>}
+    </div>
+    <section className="field-card full" aria-label="保存审核记录">
+      <p className="section-label">正式审核记录</p>
+      <p>这会把检查结果保存到当前草稿修订并更新审核状态；它不会写入 Canon。</p>
+      <button
+        className="button-secondary"
+        type="button"
+        disabled={!props.draft || !props.evaluation || props.hasUnsavedChanges || props.busy}
+        onClick={props.onPersistReview}
+      >
+        保存本次审核记录
+      </button>
+      {props.draft?.review_state === "VALIDATED" && <p role="status">审核记录已保存 · 修订 {props.draft.revision}</p>}
+    </section>
+    <div className="field-card full">
+      <p className="section-label">正式世界观写回</p>
+      <p>草稿保存和 Canon 写回分开。写回仅接受 allowlist 中的既有角色记录；不会创建角色 Registry 条目。</p>
+      <button className="button-secondary" disabled={!props.draft || props.draft.review_state !== "VALIDATED" || props.evaluation?.mechanism_verification?.verified !== true || props.busy || props.kit.source_world !== "local_canon"} onClick={props.onPreview}>预览正式写回差异</button>
+      {props.preview && <>
+        <pre className="combat-json-readonly">{JSON.stringify({target_section: props.preview.target_section, source_fingerprint: props.preview.source_fingerprint, previous_v2_kit: props.preview.previous_v2_kit, proposed_v2_kit: props.preview.proposed_v2_kit}, null, 2)}</pre>
+        <label className="combat-confirm-writeback">
+          <input type="checkbox" checked={props.confirmed} onChange={(event) => props.setConfirmed(event.target.checked)} />我已检查差异，确认写入正式角色战斗资料
+        </label>
+        <button className="button-primary" disabled={!props.confirmed || props.busy} onClick={props.onWriteback}>确认写入世界观</button>
+      </>}
+    </div>
   </div>;
 }
 
