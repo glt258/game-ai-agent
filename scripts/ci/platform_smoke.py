@@ -13,11 +13,13 @@ from pathlib import Path
 from typing import Any
 
 from fastapi.testclient import TestClient
+from web.services.character_skill_design import CharacterSkillDesignApplication
+from web.services.skill_playground import SkillPlaygroundApplication
 
 from persistence import PersistenceUnitOfWork
 from runtime_paths import resolve_app_data_directory
 from web.app import create_app
-from web.services.skill_playground import SkillPlaygroundApplication
+from web.schemas.character_skill import CharacterSkillDesignRequestDTO
 
 
 def _unified_cli_command() -> list[str]:
@@ -133,7 +135,6 @@ def main() -> int:
         app = create_app(
             database_path=database_path,
             generation_mode="offline",
-            skill_playground_service=SkillPlaygroundApplication(),
         )
         with TestClient(app) as client:
             _expect(client.get("/api/system/health"), 200, "health")
@@ -150,28 +151,26 @@ def main() -> int:
                 200,
                 "character generation",
             )
-            skill = _expect(
-                client.post(
-                    "/api/characters/skill-design",
-                    json={
-                        "character": {
-                            "request": generated["request"],
-                            "draft": generated["draft"],
-                            "plan": generated["plan"],
-                        },
-                        "skill": {
-                            "family": "support",
-                            "mode": "active",
-                            "brief": "Protect allies",
-                            "constraints": [],
-                            "preset_id": "character_support_skill_v1",
-                            "execution_mode": "offline",
-                        },
-                    },
-                ),
-                200,
-                "skill design",
-            )
+            skill_request = CharacterSkillDesignRequestDTO.model_validate({
+                "character": {
+                    "request": generated["request"],
+                    "draft": generated["draft"],
+                    "plan": generated["plan"],
+                },
+                "skill": {
+                    "family": "support",
+                    "mode": "active",
+                    "brief": "Protect allies",
+                    "constraints": [],
+                    "preset_id": "character_support_skill_v1",
+                    "execution_mode": "offline",
+                },
+            })
+            # The retired single-skill API is no longer mounted. Build only the
+            # synthetic artifact used to exercise saved association persistence.
+            skill = CharacterSkillDesignApplication(
+                skill_playground=SkillPlaygroundApplication()
+            ).design(skill_request).model_dump(mode="json")
             association = {
                 "association_id": f"session-skill:primary:{skill['artifact_digest']}",
                 "artifact": skill["artifact"],
