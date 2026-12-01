@@ -1,5 +1,6 @@
 import sys
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 import pytest
 
@@ -129,7 +130,21 @@ def isolate_combat_world(request, monkeypatch, tmp_path):
     def isolated_connect(database, *args, **kwargs):
         name = str(database)
         if name != ":memory:":
-            path = Path(name.removeprefix("file:").split("?", 1)[0]).resolve()
+            if name.startswith("file:"):
+                parsed = urlsplit(name)
+                if parsed.netloc not in {"", "localhost"}:
+                    raise AssertionError("Combat tests cannot open remote SQLite file URIs")
+                raw_path = unquote(parsed.path)
+                if (
+                    sys.platform == "win32"
+                    and raw_path.startswith("/")
+                    and len(raw_path) > 2
+                    and raw_path[2] == ":"
+                ):
+                    raw_path = raw_path[1:]
+                path = Path(raw_path).resolve()
+            else:
+                path = Path(name).resolve()
             if not path.is_relative_to(tmp_path.resolve()):
                 raise AssertionError(f"Combat test database must be under tmp_path: {path}")
         return connect(database, *args, **kwargs)

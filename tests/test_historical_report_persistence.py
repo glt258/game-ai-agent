@@ -85,7 +85,7 @@ def _attached_state(unit_of_work: PersistenceUnitOfWork):
     return character, context, association, artifact_record_id, kit_record_id, state
 
 
-def test_v3_to_v4_preserves_existing_character_skill_data(tmp_path) -> None:
+def test_v3_migration_to_v5_preserves_existing_character_skill_data(tmp_path) -> None:
     database_path = tmp_path / "历史" / "studio.db"
     with PersistenceUnitOfWork(database_path) as unit_of_work:
         character, context, association, artifact_record_id, _, state = _attached_state(
@@ -96,7 +96,7 @@ def test_v3_to_v4_preserves_existing_character_skill_data(tmp_path) -> None:
         connection.execute("UPDATE persistence_meta SET value = '3' WHERE key = 'schema_version'")
 
     with PersistenceUnitOfWork(database_path) as unit_of_work:
-        assert unit_of_work.schema_version == 4
+        assert unit_of_work.schema_version == 11
         assert unit_of_work.skill_artifacts.get(artifact_record_id).artifact == association.artifact
         restored = unit_of_work.character_skills.load_current_state(
             character.character_id, current_context=context

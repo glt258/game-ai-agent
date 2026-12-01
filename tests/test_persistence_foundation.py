@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from threading import Barrier, Event
 
 import pytest
 
@@ -61,7 +63,7 @@ def test_new_database_bootstraps_versioned_schema_and_foreign_keys(tmp_path) -> 
     database_path = tmp_path / "测试" / "studio.db"
 
     with PersistenceUnitOfWork(database_path) as unit_of_work:
-        assert unit_of_work.schema_version == 4
+        assert unit_of_work.schema_version == 11
         assert unit_of_work.connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         tables = {
             row[0]
@@ -86,15 +88,252 @@ def test_new_database_bootstraps_versioned_schema_and_foreign_keys(tmp_path) -> 
         "skill_evaluation_reports",
         "character_skill_alignment_reports",
         "character_kit_role_coverage_reports",
+        "live_acceptance_runs",
+        "live_acceptance_attempts",
+        "character_draft_proposals",
+        "combat_skillkit_drafts",
+        "combat_skillkit_generation_runs",
     } <= tables
     assert database_path.is_file()
 
     with sqlite3.connect(database_path) as connection:
         assert connection.execute(
             "SELECT value FROM persistence_meta WHERE key = 'schema_version'"
-        ).fetchone() == ("4",)
+        ).fetchone() == ("11",)
 
 
+def test_unit_of_work_keeps_deferred_default_and_allows_explicit_immediate_mode(tmp_path) -> None:
+    database_path = tmp_path / "transaction-modes.sqlite3"
+    with PersistenceUnitOfWork(database_path):
+        pass
+
+    with PersistenceUnitOfWork(database_path) as deferred:
+        competing_writer = sqlite3.connect(database_path, isolation_level=None, timeout=0)
+        try:
+            competing_writer.execute("BEGIN IMMEDIATE")
+            competing_writer.rollback()
+        finally:
+            competing_writer.close()
+        assert deferred.connection.in_transaction
+        with pytest.raises(sqlite3.ProgrammingError, match="Cannot change transaction mode"):
+            deferred.begin(mode="IMMEDIATE")
+
+    with PersistenceUnitOfWork(database_path, transaction_mode="IMMEDIATE") as immediate:
+        competing_writer = sqlite3.connect(database_path, isolation_level=None, timeout=0)
+        try:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                competing_writer.execute("BEGIN IMMEDIATE")
+        finally:
+            competing_writer.close()
+        assert immediate.connection.in_transaction
+
+
+def test_concurrent_immediate_transactions_surface_retryable_sqlite_lock(tmp_path) -> None:
+    """A competing immediate writer must fail while the first holds the write lock."""
+    database_path = tmp_path / "concurrent-immediate.sqlite3"
+    with PersistenceUnitOfWork(database_path):
+        pass
+
+    first_writer_acquired = Event()
+    release_first_writer = Event()
+
+    def hold_writer_lock() -> None:
+        with PersistenceUnitOfWork(
+            database_path,
+            busy_timeout_ms=0,
+            transaction_mode="IMMEDIATE",
+        ):
+            first_writer_acquired.set()
+            if not release_first_writer.wait(timeout=5):
+                raise TimeoutError("test did not release the first SQLite writer")
+
+    def attempt_second_writer() -> sqlite3.OperationalError | None:
+        if not first_writer_acquired.wait(timeout=5):
+            raise TimeoutError("first SQLite writer did not acquire its lock")
+        try:
+            with PersistenceUnitOfWork(
+                database_path,
+                busy_timeout_ms=0,
+                transaction_mode="IMMEDIATE",
+            ):
+                return None
+        except sqlite3.OperationalError as error:
+            return error
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first_writer = executor.submit(hold_writer_lock)
+        try:
+            lock_error = executor.submit(attempt_second_writer).result(timeout=5)
+        finally:
+            release_first_writer.set()
+        first_writer.result(timeout=5)
+
+    assert isinstance(lock_error, sqlite3.OperationalError)
+    assert lock_error.sqlite_errorcode & 0xFF == sqlite3.SQLITE_BUSY
+
+
+def test_parallel_first_open_serializes_schema_bootstrap(tmp_path) -> None:
+    """Cold concurrent Web requests must not race SQLite's schema transaction."""
+    database_path = tmp_path / "concurrent-first-open.sqlite3"
+    workers = 16
+    barrier = Barrier(workers)
+
+    def open_database(_index: int) -> int | str:
+        barrier.wait(timeout=5)
+        try:
+            with PersistenceUnitOfWork(database_path, busy_timeout_ms=0) as unit:
+                return unit.schema_version
+        except Exception as error:
+                return f"{type(error).__name__}: {error}"
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        results = list(executor.map(open_database, range(workers)))
+
+    assert results == [11] * workers
+
+
+def test_schema_v6_migration_adds_proposal_storage_without_dropping_existing_data(
+    tmp_path,
+) -> None:
+    database_path = tmp_path / "schema-v6.sqlite3"
+    with PersistenceUnitOfWork(database_path) as unit:
+        artifact = _artifact()
+        saved = unit.skill_artifacts.save(artifact)
+        unit.connection.execute("DROP TABLE character_draft_proposals")
+        unit.connection.execute(
+            "UPDATE persistence_meta SET value = '6' WHERE key = 'schema_version'"
+        )
+
+    with PersistenceUnitOfWork(database_path) as migrated:
+        assert migrated.schema_version == 11
+        assert migrated.connection.execute(
+            "SELECT COUNT(*) FROM characters"
+        ).fetchone()[0] == 0
+        assert migrated.skill_artifacts.get(saved.record_id).artifact == artifact
+        tables = {
+            row[0]
+            for row in migrated.connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+    assert "character_draft_proposals" in tables
+    assert "character_revisions" in tables
+    assert "live_acceptance_runs" in tables
+    assert "combat_skillkit_drafts" in tables
+    assert "combat_skillkit_generation_runs" in tables
+
+
+def test_schema_v7_migration_adds_combat_skillkit_drafts_without_dropping_data(
+    tmp_path,
+) -> None:
+    database_path = tmp_path / "schema-v7.sqlite3"
+    with PersistenceUnitOfWork(database_path) as unit:
+        artifact = _artifact()
+        saved = unit.skill_artifacts.save(artifact)
+        unit.connection.execute("DROP TABLE combat_skillkit_drafts")
+        unit.connection.execute(
+            "UPDATE persistence_meta SET value = '7' WHERE key = 'schema_version'"
+        )
+
+    with PersistenceUnitOfWork(database_path) as migrated:
+        assert migrated.schema_version == 11
+        assert migrated.skill_artifacts.get(saved.record_id).artifact == artifact
+        assert migrated.connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'combat_skillkit_drafts'"
+        ).fetchone()[0] == "combat_skillkit_drafts"
+
+
+def test_schema_v8_migration_adds_generation_runs_without_dropping_drafts(tmp_path) -> None:
+    database_path = tmp_path / "schema-v8.sqlite3"
+    with PersistenceUnitOfWork(database_path) as unit:
+        saved = unit.combat_skillkit_drafts.create(
+            "char_saved", "combat-skillkit/2.0", "fingerprint-v1", {"kept": True}
+        )
+        unit.connection.execute("DROP TABLE combat_skillkit_generation_runs")
+        unit.connection.execute(
+            "UPDATE persistence_meta SET value = '8' WHERE key = 'schema_version'"
+        )
+
+    with PersistenceUnitOfWork(database_path) as migrated:
+        assert migrated.schema_version == 11
+        assert migrated.combat_skillkit_drafts.get(saved.draft_id).payload == {"kept": True}
+        tables = {
+            row[0]
+            for row in migrated.connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+    assert "combat_skillkit_generation_runs" in tables
+
+
+def test_schema_v9_migration_adds_resumable_generation_inputs(tmp_path) -> None:
+    database_path = tmp_path / "schema-v9.sqlite3"
+    with PersistenceUnitOfWork(database_path):
+        pass
+    with sqlite3.connect(database_path) as connection:
+        connection.execute("DROP TABLE combat_skillkit_generation_runs")
+        connection.execute(
+            """
+            CREATE TABLE combat_skillkit_generation_runs (
+                run_id TEXT PRIMARY KEY,
+                character_id TEXT NOT NULL,
+                source_fingerprint TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                scope_json TEXT NOT NULL,
+                base_kit_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                current_stage TEXT NOT NULL,
+                stage_status_json TEXT NOT NULL,
+                core_proposal_json TEXT,
+                numeric_proposal_json TEXT,
+                final_kit_json TEXT,
+                error_json TEXT,
+                audit_json TEXT NOT NULL,
+                cancel_requested INTEGER NOT NULL DEFAULT 0,
+                resume_count INTEGER NOT NULL DEFAULT 0,
+                revision INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO combat_skillkit_generation_runs (
+                run_id, character_id, source_fingerprint, provider, model,
+                scope_json, base_kit_json, status, current_stage,
+                stage_status_json, audit_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "run-v9",
+                "char_saved",
+                "fingerprint-v9",
+                "deepseek",
+                "deepseek-flash",
+                '["all"]',
+                '{"character_id":"char_saved"}',
+                "INTERRUPTED_UNKNOWN",
+                "numeric_detail",
+                '{"core_design":"SUCCEEDED","numeric_detail":"INTERRUPTED_UNKNOWN","compile":"NOT_STARTED"}',
+                '[{"stage":"core_design"}]',
+                "2026-10-25T00:00:00+00:00",
+                "2026-10-25T00:00:00+00:00",
+            ),
+        )
+        connection.execute(
+            "UPDATE persistence_meta SET value = '9' WHERE key = 'schema_version'"
+        )
+
+    with PersistenceUnitOfWork(database_path) as migrated:
+        record = migrated.combat_skillkit_generation_runs.get("run-v9")
+        assert migrated.schema_version == 11
+
+    assert record.status == "INTERRUPTED_UNKNOWN"
+    assert record.brief == ""
+    assert record.character_context == {}
+    assert record.audits == [{"stage": "core_design"}]
 def test_artifact_round_trip_survives_connection_restart(tmp_path) -> None:
     database_path = tmp_path / "studio.db"
     artifact = _artifact()

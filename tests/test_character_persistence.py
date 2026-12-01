@@ -288,13 +288,13 @@ def _bootstrap_v1_database(database_path, artifact) -> int:
         return connection.execute("SELECT record_id FROM skill_artifact_records").fetchone()[0]
 
 
-def test_schema_v1_migrates_to_v2_without_changing_skill_artifact(tmp_path) -> None:
+def test_schema_v1_migrates_to_v5_without_changing_skill_artifact(tmp_path) -> None:
     database_path = tmp_path / "studio.db"
     artifact = _skill_artifact()
     record_id = _bootstrap_v1_database(database_path, artifact)
 
     with PersistenceUnitOfWork(database_path) as unit_of_work:
-        assert unit_of_work.schema_version == 4
+        assert unit_of_work.schema_version == 11
         restored = unit_of_work.skill_artifacts.get(record_id)
         assert restored.artifact == artifact
         assert unit_of_work.characters.exists("missing-character") is False

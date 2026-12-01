@@ -15,6 +15,14 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.cors import CORSMiddleware
 
 from along_street_resources import data_root
+from persistence import CURRENT_SCHEMA_VERSION
+from persistence.errors import PersistenceConfigurationError
+from persistence.sqlite_safety import (
+    SQLiteSafetyError,
+    reject_recovery_only_database,
+    verify_database_watermark,
+)
+from persistence.sqlite_store import inspect_sqlite_database
 from runtime_paths import resolve_database_path
 
 from .errors import WebApplicationError
@@ -341,7 +349,59 @@ def create_app(
 
 
 def create_production_app(database_path: str | Path | None = None) -> FastAPI:
-    """Build the Studio app with an explicit local Canon write target."""
+    """Build the production Studio only against an identified, eligible database."""
+
+    selected_database_path = resolve_database_path(database_path)
+    try:
+        reject_recovery_only_database(selected_database_path)
+    except SQLiteSafetyError as error:
+        raise RuntimeError(
+            "The configured Studio database is a protected recovery baseline."
+        ) from error
+
+    explicit_database_path = (
+        database_path is not None
+        or bool(os.environ.get("GAME_AI_AGENT_DB_PATH"))
+        or bool(os.environ.get("GAME_AI_AGENT_DB_FILE_IDENTITY"))
+    )
+    expected_file_identity = os.environ.get("GAME_AI_AGENT_DB_FILE_IDENTITY")
+    watermark_path = os.environ.get("GAME_AI_AGENT_DB_WATERMARK_PATH")
+    backup_directory = os.environ.get("GAME_AI_AGENT_DB_BACKUP_DIRECTORY")
+    if bool(watermark_path) != bool(backup_directory):
+        raise RuntimeError(
+            "Studio database safety requires both a recovery watermark and an automatic backup directory."
+        )
+
+    if explicit_database_path:
+        try:
+            binding = inspect_sqlite_database(selected_database_path)
+        except PersistenceConfigurationError as error:
+            raise RuntimeError(
+                "The explicitly configured Studio database is unavailable; startup did not create or select another database."
+            ) from error
+        if binding.schema_version != CURRENT_SCHEMA_VERSION:
+            raise RuntimeError(
+                "The explicitly configured Studio database has an unsupported schema; startup did not migrate it."
+            )
+        if (
+            expected_file_identity
+            and binding.physical_file_identity != expected_file_identity
+        ):
+            raise RuntimeError(
+                "The explicitly configured Studio database resolved to a different physical file than the launcher verified."
+            )
+
+    if watermark_path:
+        try:
+            verify_database_watermark(
+                selected_database_path,
+                watermark_path,
+                require_production_eligible=True,
+            )
+        except SQLiteSafetyError as error:
+            raise RuntimeError(
+                "The configured Studio database failed its production recovery watermark check."
+            ) from error
 
     canon_root = Path(str(data_root()))
     return create_app(
