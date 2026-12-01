@@ -152,6 +152,15 @@ class CombatSkillKitGenerationRunRepository:
         ).fetchone()
         return self.get(row[0]) if row is not None else None
 
+    def list_for_character(self, character_id: str) -> list[CombatSkillKitGenerationRun]:
+        """Read Run history in stable newest-first order for candidate discovery."""
+        rows = self._connection.execute(
+            "SELECT run_id FROM combat_skillkit_generation_runs "
+            "WHERE character_id = ? ORDER BY created_at DESC, run_id DESC",
+            (character_id,),
+        ).fetchall()
+        return [self.get(row[0]) for row in rows]
+
     def update(
         self,
         run_id: str,

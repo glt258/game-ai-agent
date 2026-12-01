@@ -77,24 +77,74 @@ class LocalCombatWorldAdapter:
         )
 
     def list_characters(self) -> list[dict[str, Any]]:
-        """List only records which already contain a combat profile."""
+        """List combat roles with one registry read, independent of roster size.
+
+        WHY: resolving every ID through ``_record`` reparsed the whole YAML
+        registry for each role. The roster is a single source document, so each
+        role can be normalized directly from that already validated document.
+        """
+
+        registry, registry_raw = self._read_yaml_resource(_CHARACTER_REGISTRY)
+        entries = registry.get("characters") if isinstance(registry, dict) else None
+        if not isinstance(entries, list):
+            raise CombatWorldError("角色 Registry 格式错误。")
 
         result: list[dict[str, Any]] = []
-        for character_id in self._character_ids():
-            record, raw, profile_key, profile = self._record(character_id)
-            fingerprint = _sha256(raw)
-            kit = self._kit_from_record(character_id, record, fingerprint, profile_key, profile)
+        for record in entries:
+            if not isinstance(record, dict):
+                continue
+            character_id = record.get("id")
+            profile = record.get("combat")
+            if not isinstance(character_id, str) or not isinstance(profile, dict):
+                continue
             result.append(
-                {
-                    "character_id": character_id,
-                    "display_name": kit.display_name,
-                    "source_status": "CANON",
-                    "source_fingerprint": fingerprint,
-                    "combat_identity": kit.combat_identity.model_dump(),
-                    "design_version": kit.design_version,
-                }
+                self._character_summary(
+                    character_id,
+                    record,
+                    registry_raw,
+                    "combat",
+                    profile,
+                )
             )
+
+        protagonist, protagonist_raw = self._read_yaml_resource(_PROTAGONIST_RECORD)
+        if isinstance(protagonist, dict) and protagonist.get("id") == _PLAYER_CHARACTER_ID:
+            profile_key = (
+                "combat_profile"
+                if isinstance(protagonist.get("combat_profile"), dict)
+                else "combat"
+            )
+            profile = protagonist.get(profile_key)
+            if isinstance(profile, dict):
+                result.append(
+                    self._character_summary(
+                        _PLAYER_CHARACTER_ID,
+                        protagonist,
+                        protagonist_raw,
+                        profile_key,
+                        profile,
+                    )
+                )
         return result
+
+    def _character_summary(
+        self,
+        character_id: str,
+        record: dict[str, Any],
+        raw: bytes,
+        profile_key: str,
+        profile: dict[str, Any],
+    ) -> dict[str, Any]:
+        fingerprint = _sha256(raw)
+        kit = self._kit_from_record(character_id, record, fingerprint, profile_key, profile)
+        return {
+            "character_id": character_id,
+            "display_name": kit.display_name,
+            "source_status": "CANON",
+            "source_fingerprint": fingerprint,
+            "combat_identity": kit.combat_identity.model_dump(),
+            "design_version": kit.design_version,
+        }
 
     def get_character(self, character_id: str) -> CombatWorldCharacter:
         record, raw, profile_key, profile = self._record(character_id)
@@ -265,30 +315,6 @@ class LocalCombatWorldAdapter:
             "创作定稿只保存在 Authoring Draft；只有 Runtime 验证通过的 SkillKit 才能写回 Canon。"
         )
 
-    def _character_ids(self) -> list[str]:
-        document = self._load_file(_CHARACTER_REGISTRY)
-        entries = document.get("characters") if isinstance(document, dict) else None
-        if not isinstance(entries, list):
-            raise CombatWorldError("角色 Registry 格式错误。")
-        ids = [
-            item.get("id")
-            for item in entries
-            if isinstance(item, dict)
-            and isinstance(item.get("id"), str)
-            and isinstance(item.get("combat"), dict)
-        ]
-        protagonist = self._load_file(_PROTAGONIST_RECORD)
-        if (
-            isinstance(protagonist, dict)
-            and protagonist.get("id") == _PLAYER_CHARACTER_ID
-            and (
-                isinstance(protagonist.get("combat_profile"), dict)
-                or isinstance(protagonist.get("combat"), dict)
-            )
-        ):
-            ids.append(_PLAYER_CHARACTER_ID)
-        return ids
-
     def _record(self, character_id: str) -> tuple[dict[str, Any], bytes, str, dict[str, Any]]:
         path = self._path_for_id(character_id)
         try:
@@ -315,13 +341,20 @@ class LocalCombatWorldAdapter:
         return document
 
     def _load_file(self, relative_path: Path) -> Any:
+        document, _raw = self._read_yaml_resource(relative_path)
+        return document
+
+    def _read_yaml_resource(self, relative_path: Path) -> tuple[Any, bytes]:
         path = self._safe_path(relative_path)
         try:
-            return yaml.safe_load(path.read_text(encoding="utf-8"))
+            raw = path.read_bytes()
         except OSError as error:
             raise CombatWorldError("无法读取本地世界观角色资料。") from error
-        except yaml.YAMLError as error:
+        try:
+            document = yaml.safe_load(raw.decode("utf-8"))
+        except (UnicodeDecodeError, yaml.YAMLError) as error:
             raise CombatWorldError("本地世界观角色资料无法解析。") from error
+        return document, raw
 
     def _path_for_id(self, character_id: str) -> Path:
         if character_id == _PLAYER_CHARACTER_ID:

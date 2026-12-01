@@ -129,6 +129,7 @@ class CombatSkillKitDraftRepository:
         draft_id: str,
         expected_revision: int,
         *,
+        payload: Mapping[str, Any],
         review: Mapping[str, Any],
         review_state: str,
     ) -> CombatSkillKitDraftRecord:
@@ -138,15 +139,36 @@ class CombatSkillKitDraftRepository:
         cursor = self._connection.execute(
             """
             UPDATE combat_skillkit_drafts
-            SET review_payload_json = ?, review_state = ?, revision = revision + 1,
+            SET payload_json = ?, review_payload_json = ?, review_state = ?, revision = revision + 1,
                 updated_at = ?
             WHERE draft_id = ? AND revision = ?
             """,
-            (_json(review), review_state, _now(), draft_id, expected_revision),
+            (_json(payload), _json(review), review_state, _now(), draft_id, expected_revision),
         )
         if cursor.rowcount != 1:
             raise PersistenceWriteConflictError("Combat SkillKit draft changed during review")
         return self.get(draft_id)
+
+    def delete(self, draft_id: str, expected_revision: int) -> None:
+        """Delete exactly one selected draft revision without touching run history."""
+
+        cursor = self._connection.execute(
+            "DELETE FROM combat_skillkit_drafts WHERE draft_id = ? AND revision = ?",
+            (draft_id, expected_revision),
+        )
+        if cursor.rowcount != 1:
+            if self._exists(draft_id):
+                raise PersistenceWriteConflictError(
+                    "Combat SkillKit draft changed during delete"
+                )
+            raise PersistenceRecordNotFoundError("Combat SkillKit draft was not found")
+
+    def _exists(self, draft_id: str) -> bool:
+        row = self._connection.execute(
+            "SELECT 1 FROM combat_skillkit_drafts WHERE draft_id = ?",
+            (draft_id,),
+        ).fetchone()
+        return row is not None
 
 
 def _json(value: Mapping[str, Any]) -> str:

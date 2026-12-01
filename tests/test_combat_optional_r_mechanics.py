@@ -45,6 +45,17 @@ def _reactive_rule_id(rules):
     return matches[0]
 
 
+def _numeric_with_resource_actions_under_cap(concept, mechanics, *, slots):
+    """Keep synthetic per-slot awards within the Stage A cap for R-only assertions."""
+
+    numeric = _numeric(concept, mechanics)
+    prefixes = tuple(f"resource_{slot}_" for slot in slots)
+    for target in build_numeric_targets(concept, mechanics):
+        if target.key.startswith(prefixes):
+            numeric.values[target.key] = Decimal("1")
+    return numeric
+
+
 def _typed_r_intent(skill, *, state_definitions=None):
     """Convert a legacy test fixture into the scoped semantic R contract."""
     converted = _legacy_mechanics_as_intent({
@@ -266,6 +277,17 @@ def _mode_conditioned_r_response():
     }
 
 
+def _assert_authoring_draft_unchanged(before, after):
+    """Ignore the linked run's read-only audit projection, which can advance."""
+    stable_before = {
+        key: value for key, value in before.items() if key != "linked_generation_run"
+    }
+    stable_after = {
+        key: value for key, value in after.items() if key != "linked_generation_run"
+    }
+    assert stable_after == stable_before
+
+
 def test_typed_intent_resolves_resource_and_state_ids_in_separate_namespaces():
     """A stable ID is valid only in its declared domain and typed reference slot."""
     concept = _concept_v2()
@@ -342,7 +364,7 @@ def test_r_rejects_bad_semantics_and_reports_all_errors_before_repair(tmp_path, 
             assert {"string_too_long", "RESOURCE_DIRECTION_CONFLICT", "ACTION_EVENT_UNSUPPORTED", "STATE_CONSUMPTION_PRECONDITION_REQUIRED", "R_ACTION_EVENT_REQUIRED"} <= codes
         else:
             assert "R_ACTION_EVENT_REQUIRED" in codes or "R_EXECUTABLE_EFFECT_REQUIRED" in codes
-        assert client.get(url).json() == before
+        _assert_authoring_draft_unchanged(before, client.get(url).json())
     assert len(provider.requests) == 4
 
 
@@ -358,7 +380,7 @@ def test_r_correction_gets_resource_free_design_path_and_actual_field_values(tmp
         response = client.post(url + "/propose-skill", json={"slot": "r", "expected_revision": before["revision"]})
         assert response.status_code == 200, response.text
         assert response.json()["provider_call_count"] == 2
-        assert client.get(url).json() == before
+        _assert_authoring_draft_unchanged(before, client.get(url).json())
     text = json.dumps(provider.requests[-1], ensure_ascii=False)
     for key in ("field_repair_feedback", "actual_value", "resource_independent_allowed", "resource_spend", "condition_state_id", "R_ACTION_EVENT_REQUIRED"):
         assert key in text
@@ -394,7 +416,7 @@ def test_typed_r_state_lifecycle_repairs_compiles_saves_and_executes(tmp_path, l
         )
         assert response.status_code == 200, response.text
         assert response.json()["provider_call_count"] == 2
-        assert client.get(url).json() == before
+        _assert_authoring_draft_unchanged(before, client.get(url).json())
 
         repair_request = json.dumps(provider.requests[-1], ensure_ascii=False)
         for value in (
@@ -532,7 +554,7 @@ def test_invalid_state_lifecycle_correction_preserves_the_saved_draft(tmp_path):
             and error["rule_code"] == "STATE_LIFECYCLE_EXPIRY_CONFLICT"
             for error in errors
         )
-        assert client.get(url).json() == before
+        _assert_authoring_draft_unchanged(before, client.get(url).json())
     repair_request = json.dumps(provider.requests[-1], ensure_ascii=False)
     assert "state_definitions[0].expires_on_intent" in repair_request
     assert "R_STATE_EXPIRY_NOT_REPRESENTABLE" in repair_request
@@ -562,7 +584,7 @@ def test_typed_reactive_r_compiles_executes_is_reviewed_and_survives_save(tmp_pa
         )
         assert response.status_code == 200, response.text
         assert response.json()["provider_call_count"] == 2
-        assert client.get(url).json() == before
+        _assert_authoring_draft_unchanged(before, client.get(url).json())
 
         repair_request = json.dumps(provider.requests[-1], ensure_ascii=False)
         for value in (
@@ -622,10 +644,13 @@ def test_typed_reactive_r_compiles_executes_is_reviewed_and_survives_save(tmp_pa
         mechanics_payload["states"].extend(proposal_audit["proposal_state_definitions"])
         mechanics_payload["mechanic_program"] = proposal_audit["proposal_mechanic_program"]
         mechanics = CombatSkillKitMechanicIRV2.model_validate(mechanics_payload)
+        numeric = _numeric_with_resource_actions_under_cap(
+            concept, mechanics, slots=("basic_attack", "e")
+        )
         kit = compile_creative_ir_to_skillkit_v2(
             concept,
             mechanics,
-            _numeric(concept, mechanics),
+            numeric,
             base_kit=_base_kit(),
         )
 
@@ -705,11 +730,14 @@ def test_stage_b_reactive_damage_uses_the_same_compiler_and_generic_runtime(tmp_
     rule = next(item for item in mechanics.mechanic_program.rules if item.rule_id == rule_id)
     assert rule.event_type == "direct_hit"
     assert any(binding.expression.operator == "state_exists" for binding in rule.conditions)
+    numeric = _numeric_with_resource_actions_under_cap(
+        concept, mechanics, slots=("basic_attack", "e")
+    )
 
     kit = compile_creative_ir_to_skillkit_v2(
         concept,
         mechanics,
-        _numeric(concept, mechanics),
+        numeric,
         base_kit=_base_kit(),
     )
     actor = kit.character_id
@@ -848,7 +876,7 @@ def test_reactive_damage_rejects_missing_or_expired_state_without_draft_writes(
         assert response.status_code == 422, response.text
         codes = {item["rule_code"] for item in response.json()["error"]["details"]["field_errors"]}
         assert expected_code in codes
-        assert client.get(url).json() == before
+        _assert_authoring_draft_unchanged(before, client.get(url).json())
     assert len(provider.requests) == 4
 
 
@@ -889,7 +917,7 @@ def test_typed_r_state_dependencies_fail_closed_without_mutating_draft(tmp_path,
             assert "STATE_CREATION_PATH_REQUIRED" in codes
         else:
             assert "STATE_REFERENCE_INVALID" in codes
-        assert client.get(url).json() == before
+        _assert_authoring_draft_unchanged(before, client.get(url).json())
     assert len(provider.requests) == 4
 
 
@@ -1053,7 +1081,7 @@ def test_legal_r_proposal_compiles_and_executes_real_runtime(tmp_path, resource_
         before = client.get(url).json()
         response = client.post(url + "/propose-skill", json={"slot": "r", "expected_revision": before["revision"]})
         assert response.status_code == 200, response.text
-        assert client.get(url).json() == before
+        _assert_authoring_draft_unchanged(before, client.get(url).json())
         run = service._load_generation_run(run_id)
         accepted_ir = next(a["proposal_ir"]["skill"] for a in reversed(run.audits) if a.get("proposal_ir"))
         assert accepted_ir == CombatAuthoringSkillIRV1.model_validate(proposal).skill.model_dump(mode="json")
@@ -1116,7 +1144,9 @@ def test_recovered_run_loads_linked_stage_b_without_rewriting_draft_or_artifact(
         frozen = {path: path.read_bytes() for path in service.response_artifact_store.root.iterdir() if path.is_file()}
         response = client.post(url + "/propose-skill", json={"slot": "r", "expected_revision": before["revision"]})
         assert response.status_code == 200, response.text
-        assert client.get(url).json() == before
+        after_proposal = client.get(url).json()
+        assert after_proposal["revision"] == before["revision"]
+        assert after_proposal["draft"] == before["draft"]
         for path, content in frozen.items():
             assert path.read_bytes() == content
         # Inspect the actual serialized Provider request, not just a helper return.
@@ -1139,7 +1169,10 @@ def test_r_state_bonus_requires_real_creation_consumption_and_live_lifetime():
     ]
     mechanics = CombatSkillKitMechanicIRV2.model_validate(payload)
     concept = _concept_v2()
-    kit = compile_creative_ir_to_skillkit_v2(concept, mechanics, _numeric(concept, mechanics), base_kit=_base_kit())
+    numeric = _numeric_with_resource_actions_under_cap(
+        concept, mechanics, slots=("basic_attack", "e")
+    )
+    kit = compile_creative_ir_to_skillkit_v2(concept, mechanics, numeric, base_kit=_base_kit())
     actor = kit.character_id
     result = simulate_combat_skillkits([kit], [
         {"at_ms": 0, "kind": "use_skill", "actor_id": actor, "skill_id": "r", "source_action_id": "first", "target_id": "enemy_1"},
@@ -1192,6 +1225,29 @@ def test_r_consumes_only_a_stage_b_legal_cross_skill_state_in_generic_runtime(tm
         assert completed["status"] == "SUCCEEDED", json.dumps(completed.get("error"), ensure_ascii=False)
         url = f"/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft"
         before = client.get(url).json()
+        preview = before["typed_mechanic_preview"]
+        accepted_draft = copy.deepcopy(before["draft"])
+        accepted_draft["typed_states"] = [item["typed_state"] for item in preview["states"]]
+        accepted_slots = [
+            slot for slot, skill in accepted_draft["skills"].items()
+            if skill.get("actions") and slot != "r"
+        ]
+        for slot, mechanic in preview["skills"].items():
+            accepted_draft["skills"][slot]["typed_mechanic"] = mechanic
+        confirmed = client.put(url, json={
+            "expected_revision": before["revision"],
+            "draft": accepted_draft,
+            "structured_mechanic_slots": accepted_slots,
+            "confirm_structured_mechanic_slots": accepted_slots,
+            "confirm_structured_states": True,
+            "structured_state_sources": [{
+                "source_index": item["source_index"],
+                "kind": "state",
+                "state_id": item["typed_state"]["state_id"],
+            } for item in preview["states"]],
+        })
+        assert confirmed.status_code == 200, confirmed.text
+        before = confirmed.json()
         response = client.post(url + "/propose-skill", json={"slot": "r", "expected_revision": before["revision"]})
         assert response.status_code == 200, response.text
         serialized_request = json.dumps(provider.requests[-1], ensure_ascii=False)
@@ -1202,7 +1258,7 @@ def test_r_consumes_only_a_stage_b_legal_cross_skill_state_in_generic_runtime(tm
         runtime_paths = request_payload.get("runtime_state_creation_paths", [])
         assert any(path.get("state_id") == "frost_line" and path.get("slot") == "support"
                    for path in runtime_paths), runtime_paths
-        assert client.get(url).json() == before
+        _assert_authoring_draft_unchanged(before, client.get(url).json())
         updated = copy.deepcopy(before["draft"])
         updated["skills"]["r"] = response.json()["skill"]
         updated["r_status"] = "DEFINED"
@@ -1310,7 +1366,7 @@ def test_declared_but_illegal_passive_state_creator_is_not_offered_to_r_repair(t
         assert isinstance(blocked_paths, list)
         assert "runtime_state_creation_paths" in request_text
         assert "deferred_mark" not in json.dumps(runtime_paths, ensure_ascii=False)
-        assert client.get(url).json() == before
+        _assert_authoring_draft_unchanged(before, client.get(url).json())
     assert len(provider.requests) == 4
 
 
@@ -1460,10 +1516,13 @@ def test_saved_synthetic_reactive_damage_sources_compile_without_typed_source_sk
     )
     mechanics_payload["mechanic_program"] = runtime_program.model_dump(mode="json")
     mechanics = CombatSkillKitMechanicIRV2.model_validate(mechanics_payload)
+    numeric = _numeric_with_resource_actions_under_cap(
+        concept, mechanics, slots=("basic_attack", "e", "q")
+    )
     kit = compile_creative_ir_to_skillkit_v2(
         concept,
         mechanics,
-        _numeric(concept, mechanics),
+        numeric,
         base_kit=_base_kit(),
     )
 

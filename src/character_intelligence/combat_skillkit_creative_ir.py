@@ -26,12 +26,22 @@ from pydantic import (
 )
 
 from combat_semantics.mechanic_ir import (
+    MAX_MECHANIC_CAPABILITY_GAPS,
+    MAX_MECHANIC_PARAMETERS,
+    MAX_MECHANIC_RULES,
+    MAX_MECHANIC_STATES,
+    MAX_MECHANIC_FEATURE_BINDINGS,
     MAX_MECHANIC_RULE_TRIGGERS,
+    MechanicFeatureBindingV1,
+    MechanicConstellationNumericModifierV1,
+    MechanicDynamicDamageV1,
     MECHANIC_SKILL_SLOT_IDS,
     MechanicCapabilityGapV1,
+    MechanicNumericTargetBindingV1,
     MechanicProgramProposalV1,
     MechanicProgramV1,
     MechanicResourceV1,
+    MechanicRuleV1,
     MechanicRuleModifierV1,
     MechanicSkillSlot,
     MechanicSymbolTable,
@@ -75,11 +85,13 @@ COMPACT_OUTPUT_TOKEN_BUDGETS = {
     "core_concept": 3072,
     "skill_mechanics": 8192,
     "numeric_constellations": 8192,
+    "initial_numeric_design": 8192,
 }
 COMPACT_OUTPUT_CHARACTER_BUDGETS = {
     "core_concept": 5000,
     "skill_mechanics": 14000,
     "numeric_constellations": 20000,
+    "initial_numeric_design": 20000,
 }
 
 _RESOURCE_ID = re.compile(r"^[a-z][a-z0-9_]{1,39}$")
@@ -95,6 +107,11 @@ _PARTNER_ID = Annotated[
 _NUMERIC_VALUE_ID = Annotated[str, StringConstraints(min_length=1, max_length=100)]
 _BOUNDED_DECIMAL = Annotated[Decimal, Field(max_digits=12, decimal_places=4)]
 _SHORT_TRADEOFF = Annotated[str, StringConstraints(min_length=1, max_length=160)]
+# Mirrors the exploration direction id shape so a concept can name its source
+# direction without importing the exploration module (avoids a cycle).
+_SOURCE_DIRECTION_ID = Annotated[
+    str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{1,39}$")
+]
 _MAGNITUDE_KINDS = frozenset({"damage", "heal", "shield"})
 _RESOURCE_KINDS = frozenset({"resource_gain", "resource_spend"})
 _STATE_KINDS = frozenset({"state_apply", "state_consume", "state_clear"})
@@ -111,6 +128,14 @@ COMBAT_SKILLKIT_ROLE_LABELS = {
     "healer": "治疗",
     "control": "控制",
     "defense": "防护",
+}
+COMBAT_SKILLKIT_SLOT_LABELS = {
+    "basic_attack": "普通攻击",
+    "passive": "被动技能",
+    "e": "E 技能",
+    "q": "Q 技能",
+    "support": "Support 技能",
+    "r": "R 技能",
 }
 COMBAT_SKILLKIT_ELEMENT_LABELS = {
     "kinetic": "动能",
@@ -179,6 +204,15 @@ STAGE_B_EVENT_RULES = (
     StageBEventRule(("interrupt",), (), consumer="intent_only"),
 )
 
+Q_AXIS_TIMING_GUIDANCE = (
+    "first_axis_beat / second_axis_beat 只用于 skills.q.modes[*].actions[*] 的实验排轴 damage 奖励。"
+    "Q 主动作或当前模式必须有 activation 下的 state_apply/create_if_marked_target_exists，使用已有目标标记启动排轴。"
+    "在该模式的 numeric_fields 声明 axis_duration_seconds，第二拍还需 maximum_gap_after_first_beat_seconds；"
+    "排轴奖励等待符合时窗的动能第一拍和霜凝第二拍。"
+    "它们不能表示 Q 主动作自身的两段命中、折返或延迟弹道。不能忠实表示这些独立时点时，"
+    "在原动作设置 timing_intent=null 和具体 runtime_gap，保留目标、触发描述和效果。"
+)
+
 # This is event encoding for the existing generic interpreter, not a permission
 # table. State-consumed bonuses are lowered with their real consumer transaction.
 OPTIONAL_R_EVENT_LOWERING = {
@@ -203,9 +237,18 @@ def stage_b_mechanic_contract(concept: Any = None) -> dict[str, Any]:
         ],
         "resource_bindings": [
             {"resource_id": item.resource_id, "gained_by_slots": item.gained_by_slots,
-             "spent_by_slots": item.spent_by_slots}
+             "spent_by_slots": item.spent_by_slots,
+             "quantity_kind": item.quantity_kind}
             for item in concept.resources
         ] if concept is not None else [],
+        "dynamic_resource_scaling_v1": {
+            "opt_in_only_when_stage_a_explicitly_says_actual_spend_changes_damage": True,
+            "resource_quantity_kind": "discrete_stack",
+            "formula": "optional_base_percent_atk + actual_spent * percent_atk_per_resource",
+            "receipt_scope": "same actor, skill slot, mode, and skill execution",
+            "each_damage_action_has_its_own_compiler_assigned_identity": True,
+            "formal_damage_settlement": "NOT_IMPLEMENTED",
+        },
         "invariants": [
             "资源绑定来自已保存 Stage A，不得在 Stage B 扩大或改写。",
             "state_consumed 伤害必须引用已声明且可创建的状态，并在同一技能具有合法 direct_hit 消费动作；该伤害放在主 actions。",
@@ -213,7 +256,40 @@ def stage_b_mechanic_contract(concept: Any = None) -> dict[str, Any]:
             "Support 通过 support_switch 输入和 legal_support_switch 事件独立入场，不等于普通换人或队友直接命中。",
             "null 仅保留无法表达的设计意图，不代表可执行，不可把非法事件机械替换为 null 来伪造修复。",
             "事件结构通过不等于机制验证；followup_intent 等意图仍需真实执行证据。",
+            "仅当 Stage A 明确要求按实际消费层数改变攻击倍率时，才启用 dynamic_resource_scaling_v1；不得从普通资源消费推测动态伤害。",
+            "动态资源必须由 Stage A 明确声明 quantity_kind=discrete_stack；连续资源不得按层数计算。",
+            "每个 receipt_ref 只能有一个同技能、同模式消费来源；伤害必须只读引用同一 Actor、技能、模式和执行中的回执。",
+            "动态伤害只支持可选基础 percent_atk + 实际消费数量 × percent_atk_per_resource；不同伤害动作使用独立 Numeric Target。",
+            "消费只在技能使用或已授权的 Support 合法切入事件提交；Support、普通换人和队友伤害的既有边界保持独立。",
+            "R 仍是可选技能且必须显式定义；V1 不自动新增 R 或改变 R 的既有边界。",
         ],
+    }
+
+
+def _decision_implementation_requirement(concept: Any = None) -> dict[str, Any] | None:
+    """Ask for the concrete statements that make a decision reach actual skills.
+
+    WHY: Stage A can describe a tradeoff in prose while Stage B still ships only
+    marks and damage. These are authoring instructions, not a validation gate: a
+    gate would punish simple skills that legitimately carry no tradeoff, and the
+    project has no calibrated threshold for "the design is fun".
+    """
+
+    decision = getattr(concept, "player_decision", None) if concept is not None else None
+    if decision is None:
+        return None
+    return {
+        "required_when": "player_decision 存在时",
+        "must_state": [
+            "执行该取舍的技能槽与时机",
+            "不执行保留的收益、执行放弃的收益",
+            "成功后与继续输出的差异、失败时的结果",
+            "Runtime 无法执行的部分（写 runtime_gap）",
+        ],
+        "rules": (
+            "不得用新增资源或叠层凑条件，简单技能保持简单；"
+            "无法表达的效果必须写进 runtime_gap，不能改写成普通伤害冒充已实现。"
+        ),
     }
 
 
@@ -247,30 +323,76 @@ def stage_b_mechanic_intent_contract(concept: Any = None) -> dict[str, Any]:
         "timing_intents": [
             {"intent": intent, "purpose": purpose}
             for intent, purpose in (
-                ("activation", "技能正式使用或结算激活费用"),
-                ("direct_hit", "该技能自身的一次真实命中"),
-                ("support_entry", "Support 通过合法支援切入"),
-                ("state_consumed", "同一技能真实消费状态后的条件效果"),
-                ("next_actor_direct_hit", "下一行动者真实命中"),
-                ("target_invalidated", "目标失效时的状态清理"),
-                ("first_axis_beat", "Q 第一拍的专用结算时点"),
-                ("second_axis_beat", "Q 第二拍的专用结算时点"),
+                ("activation", "技能使用或激活费用结算"),
+                ("direct_hit", "该技能自身命中"),
+                ("support_entry", "Support 合法切入"),
+                ("state_consumed", "同技能消费状态后"),
+                ("next_actor_direct_hit", "下一行动者命中"),
+                ("target_invalidated", "目标失效清理状态"),
+                ("first_axis_beat", "已启动的实验排轴中，Q 模式的合法动能第一拍奖励"),
+                ("second_axis_beat", "已启动的实验排轴中，Q 模式的合法霜凝第二拍奖励"),
             )
         ],
         "combinations": combinations,
+        "action_fields": {
+            "common": sorted(_STAGE_B_COMMON_ACTION_FIELDS),
+            "by_kind": {
+                kind: sorted(fields - _STAGE_B_COMMON_ACTION_FIELDS)
+                for kind, fields in _STAGE_B_ACTION_FIELDS.items()
+            },
+        },
+        "action_event_rules": (
+            "combinations 是允许组合的白名单：kind 与 timing_intent 须命中一行并遵守其 slots/state_operations/mode 限制，"
+            "表外组合会被拒绝。state_apply 仅限 activation 或 direct_hit（Support 槽可加 support_entry），"
+            "mode=required 表示必须放在技能的 modes[*].actions，mode=main 表示只允许主 actions。"
+            "被 reactive_damage 引用的状态须在条件求值之前真实创建，仅声明无效；来自敌方行动等外部来源时，"
+            "只有另一个已声明且受支持的 Generic Mechanic Program 事件能创建它，才可作为可执行 State 来源。"
+        ),
+        "q_axis_timing": Q_AXIS_TIMING_GUIDANCE,
+        "runtime_gap_rule": (
+            "先核对 Runtime 是否能观察到触发和前置条件，再填写 timing_intent。"
+            "弹道交叉、单独分裂命中与独立双拍不能由普通 direct_hit 表示。"
+            "保留原 kind、目标、触发与效果，把 timing_intent 设为 null，并用 runtime_gap 写明缺少的事件或顺序。"
+            "无法用 reactive_damage 表达的条件伤害写入 mechanic_program.capability_gaps，"
+            "保留原触发、先后、State、目标和效果，不能添加可执行规则来代替。"
+        ),
         "resource_bindings": [
             {"resource_id": item.resource_id, "gained_by_slots": item.gained_by_slots,
-             "spent_by_slots": item.spent_by_slots}
+             "spent_by_slots": item.spent_by_slots,
+             "quantity_kind": item.quantity_kind}
             for item in concept.resources
         ] if concept is not None else [],
+        "dynamic_resource_scaling_v1": {
+            "opt_in_only_when_stage_a_explicitly_says_actual_spend_changes_damage": True,
+            "resource_quantity_kind": "discrete_stack",
+            "formula": "optional_base_percent_atk + actual_spent * percent_atk_per_resource",
+            "receipt_scope": "same actor, skill slot, mode, and skill execution",
+            "receipt_producer_timings": ["activation", "support_entry"],
+            "damage_timings": ["direct_hit", "activation_for_explicit_R", "support_entry_for_support"],
+            "each_damage_action_has_its_own_compiler_assigned_identity": True,
+            "formal_damage_settlement": "NOT_IMPLEMENTED",
+        },
         "invariants": [
             "动作引用使用带 namespace 标签的 ResourceReference 或 StateReference；两种引用不可互换。",
+            "Stage A Resource ID 与 Stage B State ID 必须互不重复；即使引用分别标记为 resource/state，也不能复用同一标识符。",
             "不要输出 machine_event；timing_intent 是创作语义，编译器负责映射到底层事件。",
+            "FREE 表示明确没有冷却、充能或激活时资源消耗；已声明 cooldown_seconds、charges 或 activation resource spend 时，不得选择 FREE。",
+            "resource_spend 消耗 Resource，不等于 state_consume；资源消耗不能满足 state_consumed 伤害的 State 前置。",
             "资源权限来自 Stage A，R 可完全不使用核心资源；不得修改资源方向或技能槽绑定。",
-            "状态消费必须引用真实可用状态且存在可执行的创建来源；不能仅声明状态或把资源当状态。",
+            "状态消费及 reactive_damage 必须引用真实可用状态，且存在先于读取事件的可执行创建来源；不能仅声明状态、用文字声称外部事件创建，或把 Resource 当 State。",
+            "如果被动依赖敌方行动等当前契约没有创建路径的事件，保留触发、State、目标、效果和先后关系到 mechanic_program.capability_gaps；不得虚构 state_apply 或删除被动效果。",
             "同技能状态创建必须先于消费；跨技能状态仅可使用已验证、Runtime 可触发的来源。",
-            "无法表达的复杂机制写入 generic_mechanic_proposal_v1；不能伪造普通伤害或执行证据。",
+            "无法表达的复杂机制写入 mechanic_program，并用 feature_bindings 绑定每个 mechanic_feature；未绑定的 feature 视为未实现，不能伪造普通伤害代替。",
+            "只有 Stage A 明确要求按实际消费数量改变攻击倍率时才声明 dynamic_resource_scaling_v1；不得从资源消费文本自行推断伤害联动。",
+            "动态资源必须在 Stage A 显式声明 quantity_kind=discrete_stack；连续 Resource 不按层数计算。",
+            "receipt-bound resource_spend 使用 spend_policy=ALL_AVAILABLE 或 FIXED，并给出同技能/同模式 receipt_ref；最低消费使用同一 Program 中 resource_units 参数。",
+            "PER_RESOURCE_SPENT 只允许可选基础 percent_atk + 实际消费数量 × percent_atk_per_resource；每个明确 Damage Action 保留独立 Numeric Target 和稳定动作身份。",
+            "Support 仅使用其独立 support_entry 事件与自身回执；普通换人及队友攻击不等同于 Support。R 仍可 NO_SKILL，若定义则只能引用 R 自身执行回执。",
+            "mechanic_program 中的动态参数只声明参数 ID、单位、用途和成长；初始值与 C1–C6 Numeric Target 由后续数值阶段绑定。",
         ],
+        "decision_implementation_requirement": (
+            _decision_implementation_requirement(concept)
+        ),
     }
 
 
@@ -335,6 +457,7 @@ class ResourceConceptIR(_StrictModel):
         min_length=1, max_length=6
     )
     accumulates: bool = True
+    quantity_kind: Literal["continuous", "discrete_stack"] = "continuous"
 
     @model_validator(mode="after")
     def validate_resource_slots(self) -> "ResourceConceptIR":
@@ -386,6 +509,40 @@ class CombatIdentityProposalIRV2(_StrictModel):
     team_role: CombatRole
 
 
+class DecisionAlternativeIR(_StrictModel):
+    """One selectable branch of a player-facing decision."""
+
+    action: str = Field(min_length=1, max_length=60)
+    opportunity_cost: str = Field(min_length=1, max_length=120)
+    consequence: str = Field(min_length=1, max_length=120)
+
+
+class PlayerDecisionIR(_StrictModel):
+    """The player choice a mechanic is organised around.
+
+    WHY: a concept used to describe only how a mechanic runs
+    (trigger/payoff/limitation), never what the player must give up. Direction
+    exploration produced genuinely different decisions, but they had nowhere to
+    land, so every concept collapsed onto the same action skeleton. This gives
+    the decision a first-class home.
+
+    It is optional so every historical concept stays readable.
+    """
+
+    decision_point: str = Field(min_length=1, max_length=120)
+    alternatives: list[DecisionAlternativeIR] = Field(min_length=2, max_length=3)
+    failure_case: str = Field(min_length=1, max_length=120)
+    # Kept so a reviewer can trace the final concept back to the explored direction.
+    source_direction_id: _SOURCE_DIRECTION_ID | None = None
+
+    @model_validator(mode="after")
+    def validate_distinct_alternatives(self) -> "PlayerDecisionIR":
+        actions = [item.action for item in self.alternatives]
+        if len(set(actions)) != len(actions):
+            raise ValueError("decision alternatives must be distinct actions")
+        return self
+
+
 class CombatSkillKitConceptIRV2(_StrictModel):
     """Current Stage A contract with canonical combat identity enums."""
 
@@ -397,6 +554,8 @@ class CombatSkillKitConceptIRV2(_StrictModel):
     advanced_rotation: list[_ACTION_REFS] = Field(min_length=2, max_length=8)
     team_synergy: TeamSynergyIR
     design_tradeoffs: list[_SHORT_TRADEOFF] = Field(min_length=1, max_length=2)
+    # Optional so historical concepts remain valid; the exploration path asks for it.
+    player_decision: PlayerDecisionIR | None = None
 
     @model_validator(mode="after")
     def validate_concept_loop(self) -> "CombatSkillKitConceptIRV2":
@@ -562,6 +721,13 @@ class DamageActionIRV2(_SkillActionBaseIRV2):
     kind: Literal["damage"]
     unit: Literal["percent_atk", "flat"]
     condition_state_id: str | None = Field(default=None, max_length=40)
+    dynamic_scaling: "DynamicResourceScalingIRV1 | None" = None
+
+    @model_validator(mode="after")
+    def validate_dynamic_scaling_unit(self) -> "DamageActionIRV2":
+        if self.dynamic_scaling is not None and self.unit != "percent_atk":
+            raise ValueError("PER_RESOURCE_SPENT V1 only supports percent_atk Damage")
+        return self
 
 
 class HealActionIRV2(_SkillActionBaseIRV2):
@@ -582,6 +748,29 @@ class ResourceGainActionIRV2(_SkillActionBaseIRV2):
 class ResourceSpendActionIRV2(_SkillActionBaseIRV2):
     kind: Literal["resource_spend"]
     reference_id: str = Field(min_length=1, max_length=40)
+    spend_policy: Literal["FIXED", "ALL_AVAILABLE"] = "FIXED"
+    receipt_ref: str | None = Field(default=None, pattern=_RESOURCE_ID.pattern, max_length=64)
+    minimum_spent_parameter_id: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_]{1,63}$", max_length=64)
+
+    @model_validator(mode="after")
+    def validate_receipt_policy(self) -> "ResourceSpendActionIRV2":
+        if self.spend_policy == "ALL_AVAILABLE" and self.receipt_ref is None:
+            raise ValueError("ALL_AVAILABLE requires a same-execution spend receipt")
+        if self.minimum_spent_parameter_id is not None and self.receipt_ref is None:
+            raise ValueError("minimum spend requires a receipt-bound resource spend")
+        return self
+
+
+class DynamicResourceScalingIRV1(_StrictModel):
+    """A single bounded multiplier term driven by one committed spend receipt."""
+
+    operator: Literal["PER_RESOURCE_SPENT"]
+    receipt_ref: str = Field(pattern=_RESOURCE_ID.pattern, min_length=2, max_length=64)
+    coefficient_parameter_id: str = Field(pattern=r"^[a-z][a-z0-9_]{1,63}$", max_length=64)
+    include_base: bool = True
+
+
+DamageActionIRV2.model_rebuild()
 
 
 class StateApplyActionIRV2(_SkillActionBaseIRV2):
@@ -737,6 +926,7 @@ class CombatSkillKitMechanicIRV2(_StrictModel):
     model_config = ConfigDict(extra="forbid", json_schema_extra={"description": _event_schema_description()})
 
     schema_version: Literal["combat_skillkit_skill_ir_v2"] = COMBAT_SKILLKIT_SKILL_IR_V2
+    dynamic_resource_scaling_version: Literal["dynamic_resource_scaling_v1"] | None = None
     skills: dict[str, SkillMechanicIRV2] = Field(
         min_length=6,
         max_length=6,
@@ -766,6 +956,48 @@ class CombatSkillKitMechanicIRV2(_StrictModel):
         ]
         if len(action_groups) > 18 or sum(len(skill.modes) for skill in self.skills.values()) > 6:
             raise ValueError("Stage B exceeds its bounded action or mode count")
+        program = self.mechanic_program
+        if program is not None and program.dynamic_resource_scaling_version != self.dynamic_resource_scaling_version:
+            raise ValueError("Stage B and Mechanic Program dynamic scaling versions must match")
+        parameter_units = {
+            item.parameter_id: item.unit for item in program.parameters
+        } if program is not None else {}
+        receipt_sources: dict[str, tuple[str, str | None, str]] = {}
+        dynamic_consumers: list[tuple[str, str | None, DynamicResourceScalingIRV1]] = []
+        for slot, skill in self.skills.items():
+            groups = [(None, skill.actions), *((mode.name, mode.actions) for mode in skill.modes)]
+            for mode_name, actions in groups:
+                for action in actions:
+                    if isinstance(action, ResourceSpendActionIRV2) and action.receipt_ref:
+                        if self.dynamic_resource_scaling_version != "dynamic_resource_scaling_v1" or program is None:
+                            raise ValueError("receipt-bound spends require explicit dynamic_resource_scaling_v1 opt-in")
+                        if action.machine_event not in {"on_use", "legal_support_switch"}:
+                            raise ValueError("receipt-bound spends must commit at skill use or legal Support switch")
+                        if action.machine_event == "legal_support_switch" and slot != "support":
+                            raise ValueError("legal_support_switch receipts are restricted to Support")
+                        if action.minimum_spent_parameter_id is not None and parameter_units.get(action.minimum_spent_parameter_id) != "resource_units":
+                            raise ValueError("minimum spend targets must use resource_units")
+                        if action.receipt_ref in receipt_sources:
+                            raise ValueError("spend receipt references must have one producer")
+                        receipt_sources[action.receipt_ref] = (slot, mode_name, action.reference_id)
+                    if isinstance(action, DamageActionIRV2) and action.dynamic_scaling is not None:
+                        if self.dynamic_resource_scaling_version != "dynamic_resource_scaling_v1" or program is None:
+                            raise ValueError("dynamic Damage requires explicit dynamic_resource_scaling_v1 opt-in")
+                        if parameter_units.get(action.dynamic_scaling.coefficient_parameter_id) != "percent_atk_per_resource":
+                            raise ValueError("PER_RESOURCE_SPENT requires a percent_atk_per_resource coefficient target")
+                        if action.machine_event not in {"direct_hit", "on_use", "legal_support_switch"}:
+                            raise ValueError("PER_RESOURCE_SPENT Damage requires a supported execution event")
+                        if action.machine_event == "on_use" and slot != "r":
+                            raise ValueError("on_use Damage is restricted to the explicitly configured R slot")
+                        if action.machine_event == "legal_support_switch" and slot != "support":
+                            raise ValueError("legal_support_switch Damage is restricted to Support")
+                        dynamic_consumers.append((slot, mode_name, action.dynamic_scaling))
+        for slot, mode_name, dynamic in dynamic_consumers:
+            producer = receipt_sources.get(dynamic.receipt_ref)
+            if producer is None:
+                raise ValueError("dynamic Damage references an unknown spend receipt")
+            if producer[:2] != (slot, mode_name):
+                raise ValueError("spend receipts cannot cross skills or skill modes")
         return self
 
 
@@ -871,6 +1103,10 @@ def conditioned_damage_runtime_contract() -> dict[str, Any]:
         ),
         "mode_rule": "A skill Mode only qualifies the current source skill event; it cannot subscribe to a later slot's hit.",
         "expiry_rule": "Generic Runtime expires event_bound states before evaluating conditions on that event.",
+        "creation_order": (
+            "The State must already exist before the incoming direct_hit. A hit from a declared source slot/mode "
+            "must not also create the State that the same event reads."
+        ),
         "required_intent": "skill.reactive_damage with a namespaced State and explicit source_skill_slots",
     }
 
@@ -898,11 +1134,15 @@ class _SkillActionIntentBaseIRV1(_StrictModel):
     target: Literal[
         "self", "enemy", "selected_enemy", "all_enemies", "ally", "next_ally", "team", "partner"
     ]
-    detail: str = Field(default="", max_length=64)
+    detail: str = Field(default="", max_length=64, description="动作表现或效果的简短说明。")
 
     @model_validator(mode="after")
     def require_explicit_gap_without_timing(self) -> "_SkillActionIntentBaseIRV1":
-        if self.timing_intent is None and getattr(self, "kind", None) not in {"interrupt", "trigger"} and not self.runtime_gap:
+        if (
+            self.timing_intent is None
+            and getattr(self, "kind", None) not in {"interrupt", "trigger"}
+            and not (self.runtime_gap or "").strip()
+        ):
             raise ValueError("an unmapped skill action requires an explicit Runtime gap")
         if self.timing_intent is not None and self.runtime_gap:
             raise ValueError("a Runtime-mapped action cannot also declare a mapping gap")
@@ -911,9 +1151,13 @@ class _SkillActionIntentBaseIRV1(_StrictModel):
 
 class DamageActionIntentIRV1(_SkillActionIntentBaseIRV1):
     kind: Literal["damage"]
-    timing_intent: SkillTimingIntentIRV1 | None = None
+    timing_intent: SkillTimingIntentIRV1 | None = Field(
+        default=None,
+        description="按 mechanic_contract 选择真实触发时机。" + Q_AXIS_TIMING_GUIDANCE,
+    )
     unit: Literal["percent_atk", "flat"]
     condition_state: StateReferenceIRV1 | None = None
+    dynamic_scaling: DynamicResourceScalingIRV1 | None = None
 
 
 class HealActionIntentIRV1(_SkillActionIntentBaseIRV1):
@@ -938,6 +1182,17 @@ class ResourceSpendActionIntentIRV1(_SkillActionIntentBaseIRV1):
     kind: Literal["resource_spend"]
     timing_intent: SkillTimingIntentIRV1 | None = None
     resource: ResourceReferenceIRV1
+    spend_policy: Literal["FIXED", "ALL_AVAILABLE"] = "FIXED"
+    receipt_ref: str | None = Field(default=None, pattern=_RESOURCE_ID.pattern, max_length=64)
+    minimum_spent_parameter_id: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_]{1,63}$", max_length=64)
+
+    @model_validator(mode="after")
+    def validate_receipt_policy(self) -> "ResourceSpendActionIntentIRV1":
+        if self.spend_policy == "ALL_AVAILABLE" and self.receipt_ref is None:
+            raise ValueError("ALL_AVAILABLE requires a same-execution spend receipt")
+        if self.minimum_spent_parameter_id is not None and self.receipt_ref is None:
+            raise ValueError("minimum spend requires a receipt-bound Resource spend")
+        return self
 
 
 class StateApplyActionIntentIRV1(_SkillActionIntentBaseIRV1):
@@ -989,8 +1244,23 @@ SkillActionIntentIRV1 = Annotated[
     | TeamFollowupActionIntentIRV1
     | InterruptActionIntentIRV1
     | TriggerActionIntentIRV1,
-    Field(discriminator="kind"),
+    Field(
+        discriminator="kind",
+        description=(
+            "一个动作是由 kind 判别的扁平对象；将 kind、触发、目标和该动作类型允许的字段直接放在同一对象中，"
+            "不得再包入 damage 等嵌套对象，也不得添加未声明字段。"
+        ),
+    ),
 ]
+
+# The normalizer and Provider guidance use the same discriminator branches as
+# strict validation. No separate action type or field vocabulary is maintained.
+_STAGE_B_ACTION_SCHEMA = TypeAdapter(SkillActionIntentIRV1).json_schema()
+_STAGE_B_ACTION_FIELDS = {
+    kind: frozenset(_STAGE_B_ACTION_SCHEMA["$defs"][ref.removeprefix("#/$defs/")]["properties"])
+    for kind, ref in _STAGE_B_ACTION_SCHEMA["discriminator"]["mapping"].items()
+}
+_STAGE_B_COMMON_ACTION_FIELDS = frozenset.intersection(*_STAGE_B_ACTION_FIELDS.values())
 
 
 class _StateIntentBaseIRV1(_StrictModel):
@@ -1081,7 +1351,14 @@ class SkillMechanicIntentIRV1(_StrictModel):
 
     status: Literal["DEFINED", "NO_SKILL"]
     name: str | None = Field(default=None, max_length=32)
-    description: str = Field(default="", max_length=120)
+    description: str = Field(
+        default="",
+        max_length=120,
+        description=(
+            "不超过 120 个字符的简短玩家可见规则摘要；完整机制应分解到触发条件、动作、模式和状态字段，"
+            "不得截断原设计来满足上限。"
+        ),
+    )
     input_type: Literal["direct_action", "passive_trigger", "support_switch", "reaction"] | None = None
     trigger: str = Field(default="", max_length=64)
     role_in_loop: Literal[
@@ -1134,6 +1411,7 @@ class CombatSkillKitMechanicIntentIRV1(_StrictModel):
     """Stage B authoring intent compiled into the existing typed Skill IR V2."""
 
     schema_version: Literal["combat_skillkit_mechanic_intent_ir_v1"] = COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1
+    dynamic_resource_scaling_version: Literal["dynamic_resource_scaling_v1"] | None = None
     skills: dict[str, SkillMechanicIntentIRV1] = Field(
         min_length=6, max_length=6,
         json_schema_extra={"propertyNames": {"enum": list(ALL_SKILL_SLOTS)}},
@@ -1150,6 +1428,19 @@ class CombatSkillKitMechanicIntentIRV1(_StrictModel):
             raise ValueError("all required slots must contain a design")
         if len({item.state.id for item in self.states}) != len(self.states):
             raise ValueError("Stage B state IDs must be unique")
+        has_receipt_action = any(
+            isinstance(action, ResourceSpendActionIntentIRV1) and action.receipt_ref is not None
+            or isinstance(action, DamageActionIntentIRV1) and action.dynamic_scaling is not None
+            for skill in self.skills.values()
+            for action in [*skill.actions, *(nested for mode in skill.modes for nested in mode.actions)]
+        )
+        program_version = self.mechanic_program.dynamic_resource_scaling_version if self.mechanic_program else None
+        if has_receipt_action and self.dynamic_resource_scaling_version != "dynamic_resource_scaling_v1":
+            raise ValueError("receipt-bound actions require explicit dynamic_resource_scaling_v1 opt-in")
+        if self.dynamic_resource_scaling_version != program_version:
+            raise ValueError("Stage B Intent and Mechanic Program scaling versions must match")
+        if has_receipt_action and self.mechanic_program is None:
+            raise ValueError("receipt-bound actions require a Mechanic Program parameter contract")
         return self
 
 
@@ -1267,7 +1558,16 @@ class AuthoringConstellation(_StrictModel):
     target_reassignment_on_invalidation: bool = False
     axis_followup: "AxisFollowupIRV2 | None" = None
     mechanic_modifiers: list[MechanicRuleModifierV1] = Field(default_factory=list, max_length=8)
+    numeric_target_modifiers: list["ConstellationNumericTargetModifierIRV1"] = Field(default_factory=list, max_length=8)
     mechanic_binding_fingerprint: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def validate_numeric_target_modifiers(self) -> "AuthoringConstellation":
+        modifier_ids = [item.modifier_id for item in self.numeric_target_modifiers]
+        target_ids = [item.target_id for item in self.numeric_target_modifiers]
+        if len(set(modifier_ids)) != len(modifier_ids) or len(set(target_ids)) != len(target_ids):
+            raise ValueError("Stage C numeric modifiers must use unique IDs and targets per constellation")
+        return self
 
 
 class CombatAuthoringNumericIRV1(_StrictModel):
@@ -1297,6 +1597,23 @@ class CombatNumericParameterRationaleV1(_StrictModel):
     balance_risk: str = Field(min_length=1, max_length=320)
 
 
+class CombatNumericCalibrationChangeV1(_StrictModel):
+    """An explicit Stage C change to one balance-only target."""
+
+    target_id: str = Field(pattern=r"^[a-z][a-z0-9_]{1,159}$")
+    before: _BOUNDED_DECIMAL
+    after: _BOUNDED_DECIMAL
+    reason: str = Field(min_length=1, max_length=320)
+    affected_design: str = Field(min_length=1, max_length=320)
+    mechanism_impact: Literal["NONE"] = "NONE"
+
+    @model_validator(mode="after")
+    def require_actual_change(self) -> "CombatNumericCalibrationChangeV1":
+        if self.before == self.after:
+            raise ValueError("calibration change must alter its target value")
+        return self
+
+
 class CombatNumericDesignBasisV1(_StrictModel):
     """Model-authored design hypotheses, kept separate from accepted numeric data."""
 
@@ -1310,6 +1627,8 @@ class CombatNumericDesignBasisV1(_StrictModel):
     balance_risks: list[str] = Field(default_factory=list, max_length=8)
     calculation_limits: list[str] = Field(default_factory=list, max_length=12)
     parameter_rationales: list[CombatNumericParameterRationaleV1] = Field(default_factory=list, max_length=80)
+    calibration_changes: list[CombatNumericCalibrationChangeV1] = Field(default_factory=list, max_length=40)
+    mechanism_adjustment_suggestions: list[str] = Field(default_factory=list, max_length=8)
 
 
 class CombatAuthoringNumericProposalIRV2(_StrictModel):
@@ -1358,14 +1677,30 @@ class CombatAuthoringFinalizationV1(_StrictModel):
     runtime_gap_acknowledgement_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
+class CombatAuthoringSavedDesignPlanV1(_StrictModel):
+    """Persist one reviewed prose plan without implying Typed or Runtime completion."""
+
+    schema_version: Literal["combat_design_first_saved_plan_v1"] = "combat_design_first_saved_plan_v1"
+    source_run_id: str = Field(min_length=1, max_length=64)
+    source_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    original_markdown: str = Field(min_length=1)
+    reviewed_markdown: str = Field(min_length=1)
+    saved_at: str = Field(min_length=1, max_length=64)
+    engineering_status: Literal["NOT_ENGINEERED"] = "NOT_ENGINEERED"
+    draft_revision: int | None = Field(default=None, ge=1)
+
+
 class CombatAuthoringDraftV1(_StrictModel):
     schema_version: Literal["combat_authoring_draft_v1"] = "combat_authoring_draft_v1"
     run_id: str = Field(min_length=1, max_length=64)
     character_name: str = Field(default="", max_length=120)
+    display_name: str = Field(default="", max_length=80)
     creative_brief: str = Field(default="", max_length=12000)
     combat_identity: dict[str, Any] = Field(default_factory=dict)
     skills: dict[str, AuthoringDraftSkill] = Field(default_factory=dict)
     core_concept: dict[str, Any] | None = None
+    design_first_plan: CombatAuthoringSavedDesignPlanV1 | None = None
+    design_first_plan_history: list[CombatAuthoringSavedDesignPlanV1] = Field(default_factory=list)
     mechanism_notes: list[str] = Field(default_factory=list, max_length=24)
     states: list[str] = Field(default_factory=list, max_length=24)
     typed_states: list[StateMechanicIRV2] | None = None
@@ -1525,8 +1860,15 @@ def constellation_mechanic_binding_fingerprint(item: AuthoringConstellation) -> 
         "axis_followup": item.axis_followup.model_dump(mode="json") if item.axis_followup else None,
         "mechanic_modifiers": [entry.model_dump(mode="json") for entry in item.mechanic_modifiers],
     }
+    if item.numeric_target_modifiers:
+        # COMPAT: empty target lists must not change fingerprints for historical
+        # constellations that were authored before this optional relation existed.
+        structured["numeric_target_modifiers"] = [
+            entry.model_dump(mode="json") for entry in item.numeric_target_modifiers
+        ]
     if not any((structured["q_mode_overrides"], structured["target_reassignment_on_invalidation"],
-                structured["axis_followup"], structured["mechanic_modifiers"])):
+                structured["axis_followup"], structured["mechanic_modifiers"],
+                structured.get("numeric_target_modifiers", []))):
         return None
     return _fingerprint({"id": item.id, "effect": item.effect, **structured})
 
@@ -1883,6 +2225,40 @@ def compile_skill_mechanic_intent(
     return mechanics, states
 
 
+def stage_b_q_axis_binding_issues(skill: SkillMechanicIntentIRV1) -> list[dict[str, str]]:
+    """Verify that Q's existing axis consumer can start in the bonus's mode."""
+    issues = []
+    for mode_index, mode in enumerate(skill.modes):
+        can_start_axis = any(
+            isinstance(action, StateApplyActionIntentIRV1)
+            and action.state_operation == "create_if_marked_target_exists"
+            and action.timing_intent == "activation"
+            for action in [*skill.actions, *mode.actions]
+        )
+        for index, action in enumerate(mode.actions):
+            if not isinstance(action, DamageActionIntentIRV1) or action.timing_intent not in (
+                "first_axis_beat", "second_axis_beat",
+            ):
+                continue
+            missing = []
+            if not can_start_axis:
+                missing.append("Q activation/create_if_marked_target_exists")
+            if "axis_duration_seconds" not in mode.numeric_fields:
+                missing.append("axis_duration_seconds")
+            if (
+                action.timing_intent == "second_axis_beat"
+                and "maximum_gap_after_first_beat_seconds" not in mode.numeric_fields
+            ):
+                missing.append("maximum_gap_after_first_beat_seconds")
+            if missing:
+                issues.append({
+                    "field_path": f"skills.q.modes[{mode_index}].actions[{index}].timing_intent",
+                    "rule_code": "Q_AXIS_PREREQUISITES_MISSING",
+                    "message": "缺少排轴启动或时窗声明：" + "、".join(missing),
+                })
+    return issues
+
+
 def compile_skillkit_mechanic_intent(
     intent: CombatSkillKitMechanicIntentIRV1,
     concept: CombatSkillKitConceptIRV1 | CombatSkillKitConceptIRV2,
@@ -1916,35 +2292,72 @@ def compile_skillkit_mechanic_intent(
         base_program=intent.mechanic_program,
     )
 
-    legacy_authoring = CombatSkillKitAuthoringIRV1.model_validate({
-        "schema_version": COMBAT_SKILLKIT_AUTHORING_IR_V1,
+    axis_issues = stage_b_q_axis_binding_issues(intent.skills["q"])
+    if axis_issues:
+        raise CreativeIRValidationError(
+            "CREATIVE_IR_REFERENCE_INVALID",
+            [issue["field_path"] for issue in axis_issues],
+            details={"issues": axis_issues},
+        )
+
+    # Keep author-declared capability gaps and per-action gaps ahead of free
+    # text. The latter still has its complete source in the Stage B audit.
+    declared_gaps = list(mechanic_program.capability_gaps) if mechanic_program else []
+    action_gaps: list[tuple[str, str]] = []
+    for slot, skill in intent.skills.items():
+        groups = [(f"skills.{slot}.actions", skill.actions)]
+        groups.extend(
+            (f"skills.{slot}.modes[{index}].actions", mode.actions)
+            for index, mode in enumerate(skill.modes)
+        )
+        for path, actions in groups:
+            for index, action in enumerate(actions):
+                note = (action.runtime_gap or "").strip()
+                if note:
+                    action_gaps.append((f"{path}[{index}].timing_intent", note))
+    remaining = MAX_MECHANIC_CAPABILITY_GAPS - len(declared_gaps) - len(action_gaps)
+    if remaining < 0:
+        raise CreativeIRValidationError(
+            "CAPABILITY_GAP_LIMIT_EXCEEDED", ["mechanic_program.capability_gaps"],
+        )
+    gap_entries: list[tuple[str | None, str]] = list(action_gaps)
+    gap_entries.extend((None, note) for note in intent.mechanism_notes[:remaining])
+    used_ids = {gap.gap_id for gap in declared_gaps}
+    new_gaps = []
+    for path, note in gap_entries:
+        index = len(new_gaps) + 1
+        while f"authoring_intent_{index}" in used_ids:
+            index += 1
+        gap_id = f"authoring_intent_{index}"
+        used_ids.add(gap_id)
+        new_gaps.append(MechanicCapabilityGapV1(
+            gap_id=gap_id,
+            intent=note[:240],
+            missing_primitive="UNMAPPED_AUTHORING_INTENT",
+            represented_part="Skill actions and the original authoring note are retained.",
+            unrepresented_part=note[:160],
+            affects_numeric_simulation=True,
+            requires_human_input=True,
+            recommended_extension="Specify an unambiguous rule mapping and validate it with execution evidence.",
+            field_path=path,
+        ))
+    if mechanic_program is None and new_gaps:
+        mechanic_program = MechanicProgramProposalV1(
+            dynamic_resource_scaling_version=intent.dynamic_resource_scaling_version,
+            capability_gaps=new_gaps,
+        )
+    elif mechanic_program is not None and new_gaps:
+        mechanic_program = mechanic_program.model_copy(update={
+            "capability_gaps": [*declared_gaps, *new_gaps]
+        })
+    mechanics_payload = {
+        "schema_version": COMBAT_SKILLKIT_SKILL_IR_V2,
+        "dynamic_resource_scaling_version": intent.dynamic_resource_scaling_version,
         "skills": {slot: skill.model_dump(mode="json") for slot, skill in skills.items()},
         "states": [state.model_dump(mode="json") for state in states],
-        "mechanism_notes": [
-            *intent.mechanism_notes,
-            *[
-                f"skills.{slot} action[{index}] Runtime GAP: {action.runtime_gap}"
-                for slot, skill_intent in intent.skills.items()
-                for index, action in enumerate([
-                    *skill_intent.actions,
-                    *(nested for mode in skill_intent.modes for nested in mode.actions),
-                ])
-                if action.runtime_gap
-            ],
-        ],
-    })
-    mechanics = authoring_to_mechanics(legacy_authoring)
-    if mechanic_program is not None:
-        note_gaps = list(mechanics.mechanic_program.capability_gaps) if mechanics.mechanic_program else []
-        program_payload = mechanic_program.model_dump(mode="json")
-        program_payload["capability_gaps"] = [
-            *note_gaps,
-            *[gap.model_dump(mode="json") for gap in mechanic_program.capability_gaps],
-        ]
-        mechanics = CombatSkillKitMechanicIRV2.model_validate({
-            **mechanics.model_dump(mode="json"),
-            "mechanic_program": program_payload,
-        })
+        "mechanic_program": mechanic_program.model_dump(mode="json") if mechanic_program else None,
+    }
+    mechanics = CombatSkillKitMechanicIRV2.model_validate(mechanics_payload)
     try:
         validate_mechanics_against_concept(concept, mechanics)
     except CreativeIRValidationError as error:
@@ -2054,9 +2467,9 @@ def compile_reactive_damage_mechanic_program(
     if base is not None and not isinstance(base, MechanicProgramProposalV1):
         raise TypeError("base_program must be a mechanic proposal mapping or typed proposal")
     reactive_items = [
-        (slot, item)
+        (slot, index, item)
         for slot, skill in intents.items()
-        for item in skill.reactive_damage
+        for index, item in enumerate(skill.reactive_damage)
     ]
     if not reactive_items:
         return base
@@ -2092,6 +2505,11 @@ def compile_reactive_damage_mechanic_program(
                 })
 
     action_paths: list[dict[str, Any]] = []
+    # WHY: when a state_apply cannot act as a creator because its machine_event is
+    # not receivable by Runtime, the eventual error surfaces on the conditioned
+    # damage instead of on the action. Recording the reason here lets the check
+    # below report the real cause rather than a misleading "no creation path".
+    rejected_creators: dict[str, str] = {}
     for slot, skill in compiled_skills.items():
         groups = [(None, skill.actions), *((mode.name, mode.actions) for mode in skill.modes)]
         for mode_name, actions in groups:
@@ -2102,6 +2520,17 @@ def compile_reactive_damage_mechanic_program(
                 if path is not None:
                     path["state_type"] = "target_mark" if path["owner_scope"] == "target" else "qualification"
                     action_paths.append(path)
+                    continue
+                rejected_state = getattr(action, "reference_id", None)
+                rejected_event = getattr(action, "machine_event", None)
+                if isinstance(rejected_state, str) and isinstance(rejected_event, str):
+                    if rejected_event not in OPTIONAL_R_EVENT_LOWERING:
+                        rejected_creators[rejected_state] = (
+                            f"技能槽 {slot} 的 state_apply 使用了 {rejected_event}；"
+                            "该事件不接收状态创建，只有 "
+                            + "、".join(sorted(OPTIONAL_R_EVENT_LOWERING))
+                            + " 可以创建状态。"
+                        )
 
     explicit_paths = list(state_creation_paths or [])
     blocked_paths = list(blocked_state_creation_paths or [])
@@ -2163,9 +2592,9 @@ def compile_reactive_damage_mechanic_program(
                 fail(path, "MECHANIC_PROGRAM_ID_CONFLICT", f"{key} 已被不同机制占用。")
         return merged
 
-    for owner_slot, reactive in reactive_items:
+    for owner_slot, index, reactive in reactive_items:
         reactive_id = _fingerprint(reactive.model_dump(mode="json"))[:16]
-        path = f"skills.{owner_slot}.reactive_damage.{reactive_id}"
+        path = f"skills.{owner_slot}.reactive_damage[{index}]"
         state_id = reactive.state.id
         symbols = MechanicSymbolTable.build(
             resource_ids=resource_ids,
@@ -2180,6 +2609,12 @@ def compile_reactive_damage_mechanic_program(
         candidates = [item for item in known_paths if item.get("state_id") == state_id]
         blocked = [item for item in blocked_paths if item.get("state_id") == state_id]
         if not candidates:
+            # WHY check rejected creators first: if a state_apply exists but its
+            # event cannot carry state creation, the actionable cause is that
+            # action, not the conditioned damage that merely cites the state.
+            rejected_reason = rejected_creators.get(state_id)
+            if rejected_reason is not None:
+                fail(f"{path}.state.id", "ACTION_EVENT_UNSUPPORTED", rejected_reason)
             message = (
                 str(blocked[0].get("reason", "状态创建路径无效。"))
                 if blocked else "状态只有在存在可执行创建动作时才能作为条件；文字声明不构成来源。"
@@ -2485,6 +2920,15 @@ class AxisFollowupIRV2(_StrictModel):
         return self
 
 
+class ConstellationNumericTargetModifierIRV1(_StrictModel):
+    """A Stage C constellation adds one declared target to another typed target."""
+
+    modifier_id: str = Field(pattern=r"^[a-z][a-z0-9_]{1,63}$")
+    target_id: _NUMERIC_VALUE_ID
+    operand_target_id: _NUMERIC_VALUE_ID
+    operation: Literal["ADD"] = "ADD"
+
+
 class ConstellationIRV2(_StrictModel):
     """Stage C v2 constellation effects name a runtime consumer explicitly."""
 
@@ -2495,6 +2939,7 @@ class ConstellationIRV2(_StrictModel):
     target_reassignment_on_invalidation: bool = False
     axis_followup: AxisFollowupIRV2 | None = None
     mechanic_modifiers: list[MechanicRuleModifierV1] = Field(default_factory=list, max_length=8)
+    numeric_target_modifiers: list[ConstellationNumericTargetModifierIRV1] = Field(default_factory=list, max_length=8)
 
     @model_validator(mode="after")
     def validate_constellation_scope(self) -> "ConstellationIRV2":
@@ -2508,6 +2953,10 @@ class ConstellationIRV2(_StrictModel):
             raise ValueError("axis follow-up damage is a C6 modifier")
         if any(item.constellation_id != self.id for item in self.mechanic_modifiers):
             raise ValueError("generic mechanic modifiers must name their containing constellation")
+        modifier_ids = [item.modifier_id for item in self.numeric_target_modifiers]
+        target_ids = [item.target_id for item in self.numeric_target_modifiers]
+        if len(set(modifier_ids)) != len(modifier_ids) or len(set(target_ids)) != len(target_ids):
+            raise ValueError("constellation numeric target modifiers must be unique by ID and target")
         if len({item.mode_name for item in self.q_mode_overrides}) != len(self.q_mode_overrides):
             raise ValueError("Q mode overrides must name unique modes")
         for override in self.q_mode_overrides:
@@ -2605,9 +3054,15 @@ class NumericTargetIR:
     growth_scaled: bool = False
     skill_slot: str | None = None
     mode_name: str | None = None
+    calibration_role: Literal["MECHANISM", "BALANCE"] = "MECHANISM"
 
-    def as_prompt_value(self, *, default_growth_curve_id: str | None) -> dict[str, Any]:
-        return {
+    def as_prompt_value(
+        self,
+        *,
+        default_growth_curve_id: str | None,
+        include_calibration_role: bool = False,
+    ) -> dict[str, Any]:
+        value = {
             "key": self.key,
             "field_path": self.field_path,
             "unit": self.unit,
@@ -2618,6 +3073,9 @@ class NumericTargetIR:
                 else None
             ),
         }
+        if include_calibration_role:
+            value["calibration_role"] = self.calibration_role
+        return value
 
 
 def stable_mechanic_mode_id(mode: SkillModeIRV2) -> str:
@@ -2874,6 +3332,14 @@ def validate_mechanics_against_concept(
                     elif resource is not None and action.kind == "resource_spend" and slot not in resource.spent_by_slots:
                         errors.append(f"{path}.kind")
                         reference_issues.append({"field_path": f"{path}.kind", "rule_code": "RESOURCE_DIRECTION_CONFLICT"})
+                    elif (
+                        resource is not None
+                        and isinstance(action, ResourceSpendActionIRV2)
+                        and action.receipt_ref is not None
+                        and resource.quantity_kind != "discrete_stack"
+                    ):
+                        errors.append(f"{path}.reference_id")
+                        reference_issues.append({"field_path": f"{path}.reference_id", "rule_code": "SPEND_RECEIPT_REQUIRES_DISCRETE_STACK_RESOURCE"})
                 elif action.kind in _STATE_KINDS:
                     try:
                         symbols.resolve_state(action.reference_id)
@@ -2937,6 +3403,33 @@ def validate_mechanics_against_concept(
         described_paths = {issue["field_path"] for issue in reference_issues}
         reference_issues.extend({"field_path": path, "rule_code": "CREATIVE_IR_REFERENCE_INVALID"} for path in errors if path not in described_paths)
         raise CreativeIRValidationError("CREATIVE_IR_REFERENCE_INVALID", errors, details={"issues": reference_issues})
+
+
+@dataclass(frozen=True)
+class _AuthoringMechanicSourceFragment:
+    """Validated subset of a still-incomplete Authoring Draft."""
+
+    skills: Mapping[str, SkillMechanicIRV2]
+    states: list[StateMechanicIRV2]
+    mechanic_program: None = None
+
+
+def validate_authoring_mechanic_sources(
+    concept: CombatSkillKitConceptIRV1 | CombatSkillKitConceptIRV2,
+    skills: Mapping[str, SkillMechanicIRV2],
+    states: list[StateMechanicIRV2],
+) -> None:
+    """Validate saved manual source fragments with the normal Stage B rules.
+
+    Authoring Drafts are intentionally saveable while incomplete, so this
+    checks the submitted Typed IR subset without requiring all six skill slots.
+    Final compilation still validates the complete mechanic contract.
+    """
+
+    validate_mechanics_against_concept(
+        concept,
+        _AuthoringMechanicSourceFragment(skills=skills, states=states),  # type: ignore[arg-type]
+    )
 
 
 def _machine_event_is_supported(action: Any, *, slot: str, mode_name: str | None) -> bool:
@@ -3023,7 +3516,7 @@ def normalize_stage_b_response_v2(
     payload: Mapping[str, Any],
     concept: CombatSkillKitConceptIRV1 | CombatSkillKitConceptIRV2,
 ) -> tuple[dict[str, Any], list[dict[str, str]]]:
-    """Normalize the recorded slot alias, then apply only lossless Stage B rewrites."""
+    """Apply only lossless Stage B normalizations with explicit source evidence."""
 
     result = copy.deepcopy(dict(payload))
     operations: list[dict[str, str]] = []
@@ -3045,6 +3538,130 @@ def normalize_stage_b_response_v2(
             "skills.basic_attack",
             "Both names refer to the same ordinary-attack slot; the skill object is moved without changing its content.",
         )
+
+    if result.get("schema_version") == COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1 and isinstance(skills, dict):
+        for slot, skill in skills.items():
+            if not isinstance(skill, dict):
+                continue
+            groups = [(f"skills.{slot}.actions", skill.get("actions"))]
+            modes = skill.get("modes")
+            if isinstance(modes, list):
+                groups.extend(
+                    (f"skills.{slot}.modes[{index}].actions", mode.get("actions"))
+                    for index, mode in enumerate(modes) if isinstance(mode, dict)
+                )
+            for group_path, actions in groups:
+                for index, action in enumerate(actions if isinstance(actions, list) else []):
+                    if not isinstance(action, dict):
+                        continue
+                    kind = action.get("kind")
+                    if not isinstance(kind, str) or kind not in _STAGE_B_ACTION_FIELDS:
+                        continue
+                    # These two keys were observed as empty placeholders on the wire.
+                    # Keep nonempty or wrongly typed extras for strict validation.
+                    for key in ("kind_note", "kind_placeholder_removed"):
+                        if key in _STAGE_B_ACTION_FIELDS[kind] or key not in action:
+                            continue
+                        if action[key] not in (None, ""):
+                            continue
+                        action.pop(key)
+                        action_path = f"{group_path}[{index}]"
+                        record(
+                            f"{action_path}.{key}",
+                            "REMOVE_EMPTY_ACTION_NOTE",
+                            action_path,
+                            "An observed empty action note has no design or execution data.",
+                        )
+
+        # INVARIANT: namespace tags make Resource and State ownership explicit,
+        # but the current typed IR also requires globally distinct identifier
+        # strings. Rename only a uniquely declared State that collides with a
+        # Stage A Resource; every typed reference is updated together, while
+        # prose and Resource references stay byte-for-byte unchanged.
+        try:
+            validated_intent = CombatSkillKitMechanicIntentIRV1.model_validate(result)
+        except ValidationError:
+            return result, operations
+
+        resource_ids = {resource.resource_id for resource in concept.resources}
+        state_declaration_paths: dict[str, list[str]] = {}
+        for index, state in enumerate(validated_intent.states):
+            state_declaration_paths.setdefault(state.state.id, []).append(
+                f"states[{index}].state.id"
+            )
+        if validated_intent.mechanic_program is not None:
+            for index, state in enumerate(validated_intent.mechanic_program.states):
+                state_declaration_paths.setdefault(state.state_id, []).append(
+                    f"mechanic_program.states[{index}].state_id"
+                )
+
+        occupied_ids = resource_ids | set(state_declaration_paths)
+
+        def new_state_id_for(colliding_id: str) -> str:
+            stem = colliding_id[:34].rstrip("_") or "state"
+            candidate = f"{stem}_state"
+            suffix = 2
+            while candidate in occupied_ids or not _STATE_ID.fullmatch(candidate):
+                suffix_text = f"_state_{suffix}"
+                candidate = f"{colliding_id[:40 - len(suffix_text)].rstrip('_')}{suffix_text}"
+                suffix += 1
+            return candidate
+
+        def display_path(parts: tuple[Any, ...]) -> str:
+            rendered = ""
+            for part in parts:
+                if isinstance(part, int):
+                    rendered += f"[{part}]"
+                else:
+                    rendered = f"{rendered}.{part}" if rendered else str(part)
+            return rendered or "$root"
+
+        def rename_state_references(
+            value: Any,
+            parts: tuple[Any, ...],
+            old_id: str,
+            replacement_id: str,
+            source_path: str,
+        ) -> None:
+            if isinstance(value, dict):
+                if value.get("namespace") == "state" and value.get("id") == old_id:
+                    value["id"] = replacement_id
+                    record(
+                        source_path,
+                        "RESOURCE_STATE_NAMESPACE_ID_COLLISION",
+                        display_path((*parts, "id")),
+                        (
+                            f"Stage A owns {old_id!r} as a Resource and exactly one declared Stage B State owns the same "
+                            f"identifier. Only typed State references were renamed to {replacement_id!r}; mechanics and prose are unchanged."
+                        ),
+                    )
+                for key, child in list(value.items()):
+                    child_parts = (*parts, key)
+                    if key == "state_id" and child == old_id:
+                        value[key] = replacement_id
+                        record(
+                            source_path,
+                            "RESOURCE_STATE_NAMESPACE_ID_COLLISION",
+                            display_path(child_parts),
+                            (
+                                f"Stage A owns {old_id!r} as a Resource and exactly one declared Stage B State owns the same "
+                                f"identifier. Only typed State references were renamed to {replacement_id!r}; mechanics and prose are unchanged."
+                            ),
+                        )
+                    else:
+                        rename_state_references(child, child_parts, old_id, replacement_id, source_path)
+            elif isinstance(value, list):
+                for index, child in enumerate(value):
+                    rename_state_references(child, (*parts, index), old_id, replacement_id, source_path)
+
+        for state_id, declaration_paths in state_declaration_paths.items():
+            if state_id not in resource_ids or len(declaration_paths) != 1:
+                continue
+            replacement_id = new_state_id_for(state_id)
+            source_path = declaration_paths[0]
+            rename_state_references(result, (), state_id, replacement_id, source_path)
+            occupied_ids.add(replacement_id)
+        return result, operations
 
     if result.get("schema_version") != COMBAT_SKILLKIT_SKILL_IR_V2:
         return result, operations
@@ -3224,12 +3841,31 @@ def build_numeric_targets(
             ))
     if mechanic_program is not None:
         for parameter in mechanic_program.parameters:
+            semantic_purpose = parameter.purpose.casefold()
+            mechanism_markers = (
+                "threshold", "trigger", "cooldown", "duration", "interval", "window",
+                "resource", "state", "cap", "cost", "threshold", "上限", "阈值", "触发",
+                "冷却", "持续", "间隔", "窗口", "资源", "状态", "消耗", "获取",
+            )
+            mechanism_deciding = any(marker in semantic_purpose for marker in mechanism_markers)
             targets.append(NumericTargetIR(
                 key=f"mechanic_{parameter.parameter_id}",
                 field_path=f"mechanic_program.parameters.{parameter.parameter_id}",
                 unit=parameter.unit,
                 purpose=parameter.purpose,
                 growth_scaled=parameter.growth_scaled,
+                calibration_role=(
+                    "BALANCE"
+                    if parameter.unit == "percent_atk_per_resource"
+                    or (
+                        not mechanism_deciding
+                        and (
+                            parameter.growth_scaled
+                            or parameter.unit in {"percent_atk", "percent_hp", "percent_def", "flat"}
+                        )
+                    )
+                    else "MECHANISM"
+                ),
             ))
 
     keys = [item.key for item in targets]
@@ -3308,6 +3944,20 @@ def validate_numeric_ir_v2(
             assignments[target_id] = curve.curve_id
 
     for constellation in numeric.constellations:
+        seen_numeric_targets: set[str] = set()
+        for modifier_index, modifier in enumerate(constellation.numeric_target_modifiers):
+            prefix = f"constellations.{constellation.id}.numeric_target_modifiers[{modifier_index}]"
+            target = targets_by_id.get(modifier.target_id)
+            operand = targets_by_id.get(modifier.operand_target_id)
+            if target is None:
+                errors.append(f"{prefix}.target_id")
+            if operand is None or not modifier.operand_target_id.startswith("mechanic_"):
+                errors.append(f"{prefix}.operand_target_id")
+            if target is not None and operand is not None and target.unit != operand.unit:
+                errors.append(f"{prefix}.operand_target_id")
+            if modifier.target_id in seen_numeric_targets:
+                errors.append(f"{prefix}.target_id")
+            seen_numeric_targets.add(modifier.target_id)
         if constellation.q_mode_overrides:
             for override_index, override in enumerate(constellation.q_mode_overrides):
                 path_prefix = f"constellations.{constellation.id}.q_mode_overrides[{override_index}]"
@@ -3491,6 +4141,7 @@ def authoring_numeric_ir_to_skillkit_numeric_ir_v2(
             "target_reassignment_on_invalidation": item.target_reassignment_on_invalidation,
             "axis_followup": item.axis_followup.model_dump(mode="json") if item.axis_followup else None,
             "mechanic_modifiers": [modifier.model_dump(mode="json") for modifier in item.mechanic_modifiers],
+            "numeric_target_modifiers": [modifier.model_dump(mode="json") for modifier in item.numeric_target_modifiers],
         })
         for item in authoring_numeric.constellations
     ]
@@ -3613,6 +4264,7 @@ def compile_creative_ir_to_skillkit_v2(
             "name": item.name,
             "purpose": item.purpose,
             "accumulates": item.accumulates,
+            "quantity_kind": item.quantity_kind,
             **({"cap": float(values[f"resource_{item.resource_id}_cap"])} if item.accumulates else {}),
         }
         for item in concept.resources
@@ -3732,6 +4384,44 @@ def compile_creative_ir_to_skillkit_v2(
         mechanics, mechanic_program, resources=resources, values=values,
         growth_factors=growth_factors_by_target, character_id=base_kit["character_id"],
     )
+    mechanic_program, typed_action_gaps = _lower_typed_actions_to_generic(
+        mechanics,
+        mechanic_program,
+        resources=resources,
+        values=values,
+        growth_factors_by_target=growth_factors_by_target,
+        numeric_targets=targets,
+        numeric_constellations=(numeric.constellations if isinstance(numeric, CombatSkillKitNumericIRV2) else []),
+        character_id=base_kit["character_id"],
+        requested_features=(
+            set(concept.core_mechanic.mechanic_features)
+            if isinstance(concept, CombatSkillKitConceptIRV2)
+            else set()
+        ),
+    )
+
+    mechanism_execution = _mechanism_execution_summary(
+        concept,
+        mechanics,
+        mechanic_program=mechanic_program,
+    )
+    if typed_action_gaps:
+        known_gap_ids = {
+            item.get("gap_id")
+            for item in mechanism_execution["capability_gaps"]
+            if isinstance(item, Mapping)
+        }
+        mechanism_execution["capability_gaps"].extend(
+            gap.model_dump(mode="json")
+            for gap in typed_action_gaps
+            if gap.gap_id not in known_gap_ids
+        )
+        mechanism_execution["unmapped_action_paths"] = list(dict.fromkeys([
+            *mechanism_execution["unmapped_action_paths"],
+            *(gap.field_path for gap in typed_action_gaps if gap.field_path),
+        ]))
+        if mechanism_execution["status"] != "STRUCTURAL_ONLY":
+            mechanism_execution["status"] = "STRUCTURED_NOT_EXECUTABLE"
 
     base_identity = base_kit.get("combat_identity", {})
     identity = {
@@ -3782,7 +4472,7 @@ def compile_creative_ir_to_skillkit_v2(
         "validation_metadata": {
             "review_state": "REVIEW_REQUIRED",
             "findings": [],
-            "mechanism_execution": _mechanism_execution_summary(concept, mechanics),
+            "mechanism_execution": mechanism_execution,
             **(
                 {
                     "generic_mechanic_program": {
@@ -3873,6 +4563,14 @@ def _lower_optional_r_to_generic(
         value_key = _action_value_key("r", group, index, action.kind, action)
         parameter = f"typed_r_{group}_{action_identity}_{action.kind}"
         add_parameter(parameter, values[value_key], action.unit, factors=growth_factors.get(value_key) if action.kind == "damage" else None)
+        if action.kind == "damage":
+            bindings = data.setdefault("numeric_target_bindings", [])
+            binding = {
+                "target_id": value_key, "unit": action.unit,
+                "binding_kind": "parameter", "parameter_id": parameter,
+            }
+            if binding not in bindings:
+                bindings.append(binding)
         target = AUTHORING_TARGET_TO_RUNTIME_TARGET[action.target]
         return {"operation_id": f"emit_{group}_{action_identity}", "operation": "emit_effect", "effect": {
             "effect_id": f"typed_r_{group}_{action_identity}", "effect_type": action.kind, "target": target,
@@ -4025,6 +4723,10 @@ def _lower_optional_r_to_generic(
                 continue
             if action.kind in _RESOURCE_KINDS:
                 continue
+            if isinstance(action, DamageActionIRV2) and action.dynamic_scaling is not None:
+                # Receipt-bound Damage has a single consumer in the typed
+                # lowerer. The optional R path must not emit a fixed duplicate.
+                continue
             conditions = [{"condition_id": "owner_r", "expression": {"operator": "skill_slot", "actor_scope": "owner", "expected_skill_slot": "r"}}]
             if event == "target_invalidated":
                 # Target invalidation is not a fresh R use/hit. Its target-scoped
@@ -4081,6 +4783,1061 @@ def _lower_optional_r_to_generic(
     return MechanicProgramV1.model_validate(data)
 
 
+def _lower_typed_actions_to_generic(
+    mechanics: Any,
+    program: MechanicProgramV1 | None,
+    *,
+    resources: list[dict[str, Any]],
+    values: Mapping[str, Decimal],
+    growth_factors_by_target: Mapping[str, list[Decimal]],
+    numeric_targets: list[NumericTargetIR],
+    numeric_constellations: list[Any],
+    character_id: str,
+    requested_features: set[str],
+) -> tuple[MechanicProgramV1 | None, list[MechanicCapabilityGapV1]]:
+    """Lower supported Typed resource and state actions into Generic Runtime.
+
+    This uses only typed action kinds, explicit event IDs, references and the
+    declared state lifecycle. Creative prose never supplies missing semantics.
+    Magnitude settlement, follow-up scheduling and unsupported state relations
+    remain capability gaps.
+    """
+
+    if program is None:
+        data: dict[str, Any] = {
+            "owner_actor_id": character_id,
+            "states": [],
+            "parameters": {},
+            "parameter_units": {},
+            "parameter_level_scaling": {},
+            "parameter_skill_slots": {},
+            "resources": [
+                {
+                    key: resource[key]
+                    for key in ("resource_id", "cap", "accumulates", "quantity_kind")
+                    if key in resource
+                }
+                for resource in resources
+            ],
+            "dynamic_resource_scaling_version": getattr(
+                getattr(mechanics, "mechanic_program", None),
+                "dynamic_resource_scaling_version",
+                None,
+            ),
+            "numeric_target_bindings": [],
+            "constellation_numeric_modifiers": [],
+            "rules": [],
+            "capability_gaps": [],
+            "represented_feature_ids": [],
+            "feature_bindings": [],
+        }
+    else:
+        data = program.model_dump(mode="python")
+
+    numeric_targets_by_id = {item.key: item for item in numeric_targets}
+    target_bindings = {
+        item["target_id"]: item for item in data.get("numeric_target_bindings", [])
+    }
+
+    def bind_numeric_target(
+        target_id: str,
+        unit: str,
+        *,
+        binding_kind: str,
+        parameter_id: str | None = None,
+        resource_id: str | None = None,
+        path: str,
+    ) -> None:
+        target = numeric_targets_by_id.get(target_id)
+        if target is None or target_id not in values:
+            raise CreativeIRValidationError("NUMERIC_TARGET_BINDING_UNKNOWN", [path])
+        if target.unit != unit:
+            raise CreativeIRValidationError("NUMERIC_TARGET_BINDING_UNIT_MISMATCH", [path])
+        binding = {
+            "target_id": target_id,
+            "unit": unit,
+            "binding_kind": binding_kind,
+            "parameter_id": parameter_id,
+            "resource_id": resource_id,
+        }
+        previous = target_bindings.get(target_id)
+        if previous is not None and previous != binding:
+            raise CreativeIRValidationError("NUMERIC_TARGET_BINDING_CONFLICT", [path])
+        if previous is None:
+            data["numeric_target_bindings"].append(binding)
+            target_bindings[target_id] = binding
+
+    generated_action_ids: set[str] = set()
+    typed_feature_candidates: list[dict[str, Any]] = []
+    seen_action_ids: set[str] = set()
+    gaps: list[MechanicCapabilityGapV1] = []
+    state_specs = {item["state_id"]: item for item in data["states"]}
+
+    def current_rules() -> list[MechanicRuleV1]:
+        return [
+            rule if isinstance(rule, MechanicRuleV1) else MechanicRuleV1.model_validate(rule)
+            for rule in data["rules"]
+        ]
+
+    def action_path(slot: str, mode_index: int | None, action_index: int) -> str:
+        if mode_index is None:
+            return f"skills.{slot}.actions[{action_index}]"
+        return f"skills.{slot}.modes[{mode_index}].actions[{action_index}]"
+
+    def action_identity(slot: str, group_id: str, action: SkillActionIRV2) -> str:
+        return stable_mechanic_action_id(slot, group_id, action)
+
+    def source_rule_matches(
+        rule: Any,
+        *,
+        slot: str,
+        mode_name: str | None,
+        allow_state_condition: str | None = None,
+        state_actor_scope: str | None = None,
+    ) -> bool:
+        if rule.actor_scope != "owner":
+            return False
+        conditions = [binding.expression for binding in rule.conditions]
+        slot_conditions = [item for item in conditions if item.operator == "skill_slot"]
+        mode_conditions = [item for item in conditions if item.operator == "skill_mode"]
+        state_conditions = [item for item in conditions if item.operator == "state_exists"]
+        if len(slot_conditions) != 1 or slot_conditions[0].expected_skill_slot != slot or slot_conditions[0].actor_scope != "owner":
+            return False
+        if mode_name is None:
+            if mode_conditions:
+                return False
+        elif len(mode_conditions) != 1 or mode_conditions[0].expected_mode_id != mode_name or mode_conditions[0].actor_scope != "owner":
+            return False
+        if allow_state_condition is None:
+            return not state_conditions and len(conditions) == 1 + len(mode_conditions)
+        return (
+            len(state_conditions) == 1
+            and state_conditions[0].state_id == allow_state_condition
+            and state_conditions[0].actor_scope in {None, state_actor_scope}
+            and len(conditions) == 2 + len(mode_conditions)
+        )
+
+    def source_rule_overlaps(
+        rule: Any,
+        *,
+        slot: str,
+        mode_name: str | None,
+    ) -> bool:
+        if rule.actor_scope == "other":
+            return False
+
+        def condition_can_match_source(expression: Any) -> bool:
+            if expression.operator == "skill_slot":
+                return (
+                    expression.expected_skill_slot == slot
+                    and expression.actor_scope != "other"
+                )
+            if expression.operator == "skill_mode":
+                return (
+                    expression.expected_mode_id == mode_name
+                    and expression.actor_scope != "other"
+                )
+            if expression.operator == "all":
+                return all(condition_can_match_source(item) for item in expression.conditions)
+            if expression.operator == "any":
+                return any(condition_can_match_source(item) for item in expression.conditions)
+            # State, resource and timing predicates may be true for this event.
+            # Keep overlap conservative unless a source predicate excludes it.
+            return True
+
+        return all(
+            condition_can_match_source(binding.expression)
+            for binding in rule.conditions
+        )
+
+    def existing_state_action(
+        *,
+        action: SkillActionIRV2,
+        slot: str,
+        mode_name: str | None,
+        event_type: str,
+        state_spec: Mapping[str, Any],
+    ) -> tuple[MechanicRuleV1, list[str]] | None:
+        """Return the exact rule and operation IDs for an existing Typed state action."""
+
+        matching_rules = []
+        for rule in current_rules():
+            if rule.event_type != event_type or not source_rule_overlaps(
+                rule, slot=slot, mode_name=mode_name
+            ):
+                continue
+            represents_action = any(
+                (
+                    action.kind == "state_apply"
+                    and (
+                        operation.operation in {"state_create", "state_replace", "state_refresh"}
+                        and operation.state_id == action.reference_id
+                        or operation.effect
+                        and operation.effect.effect_type == "state_apply"
+                        and operation.effect.state_id == action.reference_id
+                    )
+                )
+                or (
+                    action.kind == "state_consume"
+                    and operation.effect
+                    and operation.effect.effect_type == "state_consume"
+                    and operation.effect.state_id == action.reference_id
+                )
+                or (
+                    action.kind == "state_clear"
+                    and operation.operation == "state_clear"
+                    and operation.state_id == action.reference_id
+                )
+                for operation in rule.operations
+            )
+            if represents_action:
+                if (
+                    rule.rule_id.startswith("typed_rule_")
+                    and all(
+                        operation.operation_id.startswith("typed_action_op_")
+                        for operation in rule.operations
+                    )
+                    and not source_rule_matches(
+                        rule, slot=slot, mode_name=mode_name
+                    )
+                ):
+                    # A main-action rule intentionally also applies inside a
+                    # Mode; it does not replace that Mode's distinct typed action.
+                    continue
+                if rule.rule_id.startswith("typed_r_") and not source_rule_matches(
+                    rule, slot=slot, mode_name=mode_name
+                ):
+                    # The Optional-R lowerer can emit both main and Mode
+                    # actions for one state without one replacing the other.
+                    continue
+                matching_rules.append(rule)
+        if not matching_rules:
+            return None
+        if len(matching_rules) != 1:
+            raise CreativeIRValidationError(
+                "TYPED_ACTION_PROGRAM_CONFLICT",
+                [f"skills.{slot}.actions"],
+            )
+
+        rule = matching_rules[0]
+        program_state = state_specs.get(action.reference_id or "")
+        if program_state is None or any(
+            program_state.get(key) != value for key, value in state_spec.items()
+        ):
+            raise CreativeIRValidationError(
+                "TYPED_ACTION_STATE_BINDING_CONFLICT",
+                [f"skills.{slot}.actions"],
+            )
+        if action.kind == "state_apply":
+            matching_operations = [
+                operation
+                for operation in rule.operations
+                if operation.effect
+                and operation.effect.effect_type == "state_apply"
+                and operation.effect.state_id == action.reference_id
+                and operation.effect.target == ("owner" if action.target == "self" else "target")
+            ]
+            conditions_exact = source_rule_matches(
+                rule, slot=slot, mode_name=mode_name
+            )
+        elif action.kind == "state_consume":
+            matching_operations = [
+                operation
+                for operation in rule.operations
+                if operation.effect
+                and operation.effect.effect_type == "state_consume"
+                and operation.effect.state_id == action.reference_id
+                and operation.effect.target == ("owner" if action.target == "self" else "target")
+            ]
+            if action.state_operation == "consume_then_refresh":
+                matching_operations.extend(
+                    operation
+                    for operation in rule.operations
+                    if operation.effect
+                    and operation.effect.effect_type == "state_apply"
+                    and operation.effect.state_id == action.reference_id
+                )
+            conditions_exact = source_rule_matches(
+                rule,
+                slot=slot,
+                mode_name=mode_name,
+                allow_state_condition=action.reference_id,
+                state_actor_scope=state_spec["owner_scope"],
+            )
+        else:
+            matching_operations = [
+                operation
+                for operation in rule.operations
+                if operation.operation == "state_clear"
+                and operation.state_id == action.reference_id
+            ]
+            conditions_exact = source_rule_matches(
+                rule, slot=slot, mode_name=mode_name
+            )
+        exact_operations = bool(matching_operations)
+        if not exact_operations or not conditions_exact:
+            raise CreativeIRValidationError(
+                "TYPED_ACTION_PROGRAM_CONFLICT",
+                [f"skills.{slot}.actions"],
+                details={
+                    "typed_action_kind": action.kind,
+                    "typed_state_id": action.reference_id,
+                    "rule_id": rule.rule_id,
+                    "program_operations": [operation.operation for operation in rule.operations],
+                    "condition_operators": [
+                        binding.expression.operator for binding in rule.conditions
+                    ],
+                },
+            )
+        return rule, list(dict.fromkeys(operation.operation_id for operation in matching_operations))
+
+    def add_parameter(parameter_id: str, value: Decimal, unit: str, path: str) -> bool:
+        if parameter_id in data["parameters"]:
+            if (
+                Decimal(str(data["parameters"][parameter_id])) != value
+                or data["parameter_units"].get(parameter_id) != unit
+                or parameter_id in data["parameter_level_scaling"]
+            ):
+                raise CreativeIRValidationError("TYPED_ACTION_PARAMETER_CONFLICT", [path])
+            return True
+        if len(data["parameters"]) >= MAX_MECHANIC_PARAMETERS:
+            return False
+        data["parameters"][parameter_id] = value
+        data["parameter_units"][parameter_id] = unit
+        return True
+
+    def state_spec_for(
+        action: SkillActionIRV2,
+        *,
+        path: str,
+    ) -> dict[str, Any] | None:
+        if action.target == "self":
+            owner_scope, state_type = "owner", "qualification"
+        elif action.target in {"enemy", "selected_enemy", "all_enemies"}:
+            owner_scope, state_type = "target", "target_mark"
+        else:
+            return None
+
+        state = next(
+            (item for item in mechanics.states if item.state_id == action.reference_id),
+            None,
+        )
+        if state is None:
+            return None
+        existing = state_specs.get(state.state_id)
+        if existing is None and len(state_specs) >= MAX_MECHANIC_STATES:
+            return None
+
+        identity_fields = {
+            "state_id": state.state_id,
+            "state_type": state_type,
+            "lifecycle": state.lifecycle,
+            "owner_scope": owner_scope,
+        }
+        if existing is not None:
+            if any(existing.get(key) != value for key, value in identity_fields.items()):
+                raise CreativeIRValidationError("TYPED_ACTION_STATE_BINDING_CONFLICT", [path])
+            if state.lifecycle == "timed":
+                parameter_id = existing.get("duration_parameter_id")
+                value_key = f"mechanic_{parameter_id}" if parameter_id else None
+                if not value_key or value_key not in values:
+                    value_key = f"state_{state.state_id}_duration_seconds"
+                if (
+                    not parameter_id
+                    or value_key not in values
+                    or Decimal(str(data["parameters"].get(parameter_id))) != Decimal(str(values[value_key]))
+                    or data["parameter_units"].get(parameter_id) != "seconds"
+                ):
+                    raise CreativeIRValidationError("TYPED_ACTION_STATE_BINDING_CONFLICT", [path])
+            elif state.lifecycle == "event_bound":
+                expires_on = OPTIONAL_R_EVENT_LOWERING.get(state.expires_on)
+                if expires_on is None or existing.get("expires_on_event") != expires_on:
+                    return None
+            return existing
+
+        spec = dict(identity_fields)
+        if state.lifecycle == "timed":
+            parameter_id = f"typed_state_duration_{state.state_id}"
+            value_key = f"state_{state.state_id}_duration_seconds"
+            if value_key not in values:
+                raise CreativeIRValidationError("MECHANIC_NUMERIC_TARGET_MISSING", [path])
+            if not add_parameter(parameter_id, values[value_key], "seconds", path):
+                return None
+            spec["duration_parameter_id"] = parameter_id
+        elif state.lifecycle == "event_bound":
+            expires_on = OPTIONAL_R_EVENT_LOWERING.get(state.expires_on)
+            if expires_on is None:
+                return None
+            spec["expires_on_event"] = expires_on
+        data["states"].append(spec)
+        state_specs[state.state_id] = spec
+        return spec
+
+    def capability_gap(
+        *,
+        slot: str,
+        group_id: str,
+        action: SkillActionIRV2,
+        path: str,
+        reason: str,
+    ) -> None:
+        identity = action_identity(slot, group_id, action)
+        gaps.append(MechanicCapabilityGapV1(
+            gap_id=f"typed_gap_{slot}_{identity[2:]}",
+            intent=f"技能 {slot} 的 Typed {action.kind} 动作需要 {action.machine_event or '明确触发事件'}。",
+            missing_primitive="TYPED_ACTION_RUNTIME_MAPPING_MISSING",
+            represented_part="Typed 动作、引用和来源标识仍保留在设计草稿中。",
+            unrepresented_part=reason[:160],
+            affects_numeric_simulation=True,
+            requires_human_input=True,
+            recommended_extension="保留创作设计；待现有 Runtime 能表达该语义后重新编译并验证。",
+            field_path=path,
+            evidence=[f"action_id={identity}; machine_event={action.machine_event or 'none'}"],
+        ))
+
+    def remember_typed_feature_candidate(
+        *,
+        feature_id: str,
+        rule_id: str,
+        operation_ids: list[str],
+        slot: str,
+        group_id: str,
+        action: SkillActionIRV2,
+        path: str,
+    ) -> None:
+        if not operation_ids:
+            return
+        typed_feature_candidates.append({
+            "feature_id": feature_id,
+            "rule_id": rule_id,
+            "operation_ids": operation_ids,
+            "slot": slot,
+            "group_id": group_id,
+            "action": action,
+            "path": path,
+        })
+
+    for slot in ALL_SKILL_SLOTS:
+        skill = mechanics.skills.get(slot)
+        if not isinstance(skill, SkillMechanicIRV2) or skill.status != "DEFINED":
+            continue
+        action_groups = [
+            (None, None, "main", skill.actions),
+            *(
+                (mode_index, mode.name, stable_mechanic_group_id(mode), mode.actions)
+                for mode_index, mode in enumerate(skill.modes)
+            ),
+        ]
+        for mode_index, mode_name, group_id, actions in action_groups:
+            for index, action in enumerate(actions):
+                path = action_path(slot, mode_index, index)
+                event_type = OPTIONAL_R_EVENT_LOWERING.get(action.machine_event)
+                identity = action_identity(slot, group_id, action)
+                action_key = f"{slot}:{identity}"
+                if action.kind in _RESOURCE_KINDS | _STATE_KINDS or (
+                    isinstance(action, DamageActionIRV2) and action.dynamic_scaling is not None
+                ):
+                    if action_key in seen_action_ids:
+                        raise CreativeIRValidationError("TYPED_ACTION_ID_DUPLICATE", [path])
+                    seen_action_ids.add(action_key)
+
+                if action.kind in _RESOURCE_KINDS:
+                    if event_type is None:
+                        capability_gap(
+                            slot=slot,
+                            group_id=group_id,
+                            action=action,
+                            path=path,
+                            reason="资源动作的触发事件没有对应的 Generic Runtime 事件。",
+                        )
+                        continue
+                    resource_id = action.reference_id
+                    value_key = _resource_value_key(slot, group_id, index, action)
+                    receipt_spend = (
+                        isinstance(action, ResourceSpendActionIRV2)
+                        and action.receipt_ref is not None
+                    )
+                    fixed_amount = not (
+                        isinstance(action, ResourceSpendActionIRV2)
+                        and action.spend_policy == "ALL_AVAILABLE"
+                    )
+                    amount = values.get(value_key) if fixed_amount else None
+                    if fixed_amount and amount is None:
+                        raise CreativeIRValidationError("MECHANIC_NUMERIC_TARGET_MISSING", [path])
+                    direction = "gain" if action.kind == "resource_gain" else "spend"
+                    if receipt_spend:
+                        resource_spec = next((item for item in data["resources"] if item.get("resource_id") == resource_id), None)
+                        if resource_spec is None or resource_spec.get("quantity_kind") != "discrete_stack":
+                            raise CreativeIRValidationError("SPEND_RECEIPT_REQUIRES_DISCRETE_STACK_RESOURCE", [path])
+                    overlaps: list[tuple[Any, Any]] = []
+                    for existing_rule in current_rules():
+                        if existing_rule.event_type != event_type:
+                            continue
+                        for operation in existing_rule.operations:
+                            if operation.resource_id == resource_id and operation.operation in {
+                                "resource_delta", "resource_set", "resource_spend_receipt"
+                            }:
+                                if source_rule_overlaps(
+                                    existing_rule,
+                                    slot=slot,
+                                    mode_name=mode_name,
+                                ):
+                                    overlaps.append((existing_rule, operation))
+                    exact_existing = len(overlaps) == 1 and (
+                        source_rule_matches(
+                            overlaps[0][0],
+                            slot=slot,
+                            mode_name=mode_name,
+                        )
+                        and
+                        (
+                            (
+                                not overlaps[0][1].operation_id.startswith("typed_action_op_")
+                                or overlaps[0][1].operation_id
+                                == f"typed_action_op_{slot}_{identity[2:]}_{action.kind}"
+                            )
+                            and (
+                                (
+                                    not receipt_spend
+                                    and overlaps[0][1].operation == "resource_delta"
+                                    and overlaps[0][1].direction == direction
+                                    and overlaps[0][1].amount_parameter_id is not None
+                                    and Decimal(str(data["parameters"].get(overlaps[0][1].amount_parameter_id))) == amount
+                                    and data["parameter_units"].get(overlaps[0][1].amount_parameter_id) == "resource_units"
+                                    and overlaps[0][1].amount_parameter_id not in data["parameter_level_scaling"]
+                                )
+                                or (
+                                    receipt_spend
+                                    and overlaps[0][1].operation == "resource_spend_receipt"
+                                    and overlaps[0][1].receipt_ref == action.receipt_ref
+                                    and overlaps[0][1].spend_policy == action.spend_policy
+                                    and overlaps[0][1].minimum_spent_parameter_id == action.minimum_spent_parameter_id
+                                    and (
+                                        not fixed_amount
+                                        or overlaps[0][1].amount_parameter_id is not None
+                                        and Decimal(str(data["parameters"].get(overlaps[0][1].amount_parameter_id))) == amount
+                                    )
+                                )
+                            )
+                        )
+                    )
+                    if overlaps:
+                        if exact_existing:
+                            existing_rule, existing_operation = overlaps[0]
+                            remember_typed_feature_candidate(
+                                feature_id="resource_tracking",
+                                rule_id=existing_rule.rule_id,
+                                operation_ids=[existing_operation.operation_id],
+                                slot=slot,
+                                group_id=group_id,
+                                action=action,
+                                path=path,
+                            )
+                            generated_action_ids.add(action_key)
+                            continue
+                        if all(
+                            rule.rule_id.startswith("typed_rule_")
+                            and operation.operation_id.startswith("typed_action_op_")
+                            for rule, operation in overlaps
+                        ):
+                            # Main and Mode resource actions can both apply to a
+                            # Mode event; each keeps its own source-bound rule.
+                            pass
+                        else:
+                            raise CreativeIRValidationError("TYPED_RESOURCE_PROGRAM_CONFLICT", [path])
+                    if len(data["rules"]) >= MAX_MECHANIC_RULES:
+                        capability_gap(
+                            slot=slot,
+                            group_id=group_id,
+                            action=action,
+                            path=path,
+                            reason="Generic Runtime 的规则容量已满，无法加入该资源结算。",
+                        )
+                        continue
+                    parameter_id = None
+                    if fixed_amount:
+                        parameter_id = f"typed_action_amount_{slot}_{identity[2:]}"
+                        if not add_parameter(parameter_id, Decimal(str(amount)), "resource_units", path):
+                            raise CreativeIRValidationError("MECHANIC_PARAMETER_LIMIT_EXCEEDED", [path])
+                        bind_numeric_target(
+                            value_key,
+                            "resource_units",
+                            binding_kind="parameter",
+                            parameter_id=parameter_id,
+                            path=path,
+                        )
+                    condition_payload = [{
+                        "condition_id": "typed_source_slot",
+                        "expression": {
+                            "operator": "skill_slot",
+                            "actor_scope": "owner",
+                            "expected_skill_slot": slot,
+                        },
+                    }]
+                    if mode_name is not None:
+                        condition_payload.append({
+                            "condition_id": "typed_source_mode",
+                            "expression": {
+                                "operator": "skill_mode",
+                                "actor_scope": "owner",
+                                "expected_mode_id": mode_name,
+                            },
+                        })
+                    rule_id = f"typed_rule_{slot}_{identity[2:]}"
+                    operation_id = f"typed_action_op_{slot}_{identity[2:]}_{action.kind}"
+                    operation_payload = (
+                        {
+                            "operation_id": operation_id,
+                            "operation": "resource_spend_receipt",
+                            "resource_id": resource_id,
+                            "receipt_ref": action.receipt_ref,
+                            "spend_policy": action.spend_policy,
+                            **({"amount_parameter_id": parameter_id} if parameter_id else {}),
+                            **({"minimum_spent_parameter_id": action.minimum_spent_parameter_id}
+                               if action.minimum_spent_parameter_id else {}),
+                        }
+                        if receipt_spend else {
+                            "operation_id": operation_id,
+                            "operation": "resource_delta",
+                            "resource_id": resource_id,
+                            "amount_parameter_id": parameter_id,
+                            "direction": direction,
+                        }
+                    )
+                    data["rules"].append({
+                        "rule_id": rule_id,
+                        "event_type": event_type,
+                        "actor_scope": "owner",
+                        "conditions": condition_payload,
+                        "operations": [operation_payload],
+                        # Receipt idempotency is keyed by skill_execution_id,
+                        # which is independent of the stable action definition ID.
+                        "dedupe_scope": "event" if receipt_spend else "source_action",
+                        "priority": 100 - index,
+                    })
+                    remember_typed_feature_candidate(
+                        feature_id="resource_tracking",
+                        rule_id=rule_id,
+                        operation_ids=[operation_id],
+                        slot=slot,
+                        group_id=group_id,
+                        action=action,
+                        path=path,
+                    )
+                    generated_action_ids.add(action_key)
+                    continue
+
+                if isinstance(action, DamageActionIRV2) and action.dynamic_scaling is not None:
+                    if event_type is None:
+                        raise CreativeIRValidationError("DYNAMIC_DAMAGE_EVENT_UNSUPPORTED", [path])
+                    if data.get("dynamic_resource_scaling_version") != "dynamic_resource_scaling_v1":
+                        raise CreativeIRValidationError("DYNAMIC_RESOURCE_SCALING_OPT_IN_REQUIRED", [path])
+                    if len(data["rules"]) >= MAX_MECHANIC_RULES:
+                        raise CreativeIRValidationError("MECHANIC_RULE_LIMIT_EXCEEDED", [path])
+                    receipt_operation = next((
+                        operation
+                        for rule in current_rules()
+                        for operation in rule.operations
+                        if operation.operation == "resource_spend_receipt"
+                        and operation.receipt_ref == action.dynamic_scaling.receipt_ref
+                    ), None)
+                    if receipt_operation is None:
+                        raise CreativeIRValidationError("SPEND_RECEIPT_UNKNOWN", [path])
+                    if receipt_operation.resource_id not in {item.get("resource_id") for item in data["resources"]}:
+                        raise CreativeIRValidationError("RESOURCE_REFERENCE_UNKNOWN", [path])
+                    coefficient_id = action.dynamic_scaling.coefficient_parameter_id
+                    if data["parameter_units"].get(coefficient_id) != "percent_atk_per_resource":
+                        raise CreativeIRValidationError("DYNAMIC_DAMAGE_COEFFICIENT_UNIT_INVALID", [path])
+
+                    identity = action_identity(slot, group_id, action)
+                    base_target_id = None
+                    base_parameter_id = None
+                    if action.dynamic_scaling.include_base:
+                        base_target_id = _action_value_key(slot, group_id, index, action.kind, action)
+                        if base_target_id not in values:
+                            raise CreativeIRValidationError("NUMERIC_TARGET_BINDING_UNKNOWN", [path])
+                        base_parameter_id = f"typed_damage_base_{slot}_{identity[2:]}"
+                        if not add_parameter(
+                            base_parameter_id,
+                            Decimal(str(values[base_target_id])),
+                            "percent_atk",
+                            path,
+                        ):
+                            raise CreativeIRValidationError("MECHANIC_PARAMETER_LIMIT_EXCEEDED", [path])
+                        base_curve = growth_factors_by_target.get(base_target_id)
+                        if base_curve is not None:
+                            data["parameter_level_scaling"][base_parameter_id] = [
+                                Decimal(str(value))
+                                for value in _expand_curve(Decimal(str(values[base_target_id])), base_curve)
+                            ]
+                            data["parameter_skill_slots"][base_parameter_id] = slot
+                        bind_numeric_target(
+                            base_target_id,
+                            "percent_atk",
+                            binding_kind="parameter",
+                            parameter_id=base_parameter_id,
+                            path=path,
+                        )
+
+                    damage_binding = MechanicDynamicDamageV1(
+                        effect_id=f"dynamic_{slot}_{identity[2:]}"[:64],
+                        damage_action_id=identity,
+                        receipt_ref=action.dynamic_scaling.receipt_ref,
+                        resource_id=receipt_operation.resource_id,
+                        skill_slot=slot,
+                        skill_mode_id=mode_name,
+                        target={
+                            "self": "owner",
+                            "enemy": "target",
+                            "selected_enemy": "target",
+                            "all_enemies": "all_enemies",
+                            "ally": "target",
+                            "next_ally": "next_actor",
+                            "team": "team",
+                            "partner": "next_actor",
+                        }[action.target],
+                        base_parameter_id=base_parameter_id,
+                        base_target_id=base_target_id,
+                        coefficient_parameter_id=coefficient_id,
+                    )
+                    condition_payload = [{
+                        "condition_id": "typed_source_slot",
+                        "expression": {
+                            "operator": "skill_slot",
+                            "actor_scope": "owner",
+                            "expected_skill_slot": slot,
+                        },
+                    }]
+                    if mode_name is not None:
+                        condition_payload.append({
+                            "condition_id": "typed_source_mode",
+                            "expression": {
+                                "operator": "skill_mode",
+                                "actor_scope": "owner",
+                                "expected_mode_id": mode_name,
+                            },
+                        })
+                    rule_id = f"typed_dynamic_damage_{slot}_{identity[2:]}"[:64]
+                    operation_id = f"typed_dynamic_op_{slot}_{identity[2:]}"[:64]
+                    data["rules"].append({
+                        "rule_id": rule_id,
+                        "event_type": event_type,
+                        "actor_scope": "owner",
+                        "conditions": condition_payload,
+                        "operations": [{
+                            "operation_id": operation_id,
+                            "operation": "emit_dynamic_damage",
+                            "dynamic_damage": damage_binding.model_dump(mode="python"),
+                        }],
+                        "dedupe_scope": "event",
+                        "priority": 100 - index,
+                    })
+                    generated_action_ids.add(f"{slot}:{identity}")
+                    continue
+
+                if action.kind not in _STATE_KINDS:
+                    continue
+
+                # Optional R's established lowerer may already have emitted the
+                # exact producer required by a cross-skill R state dependency.
+                source_group = "main" if mode_index is None else f"mode_{mode_index}"
+                if action.kind == "state_apply" and any(
+                    rule.rule_id == f"typed_r_closure_{slot}_{source_group}_{index}"
+                    for rule in current_rules()
+                ):
+                    generated_action_ids.add(action_key)
+                    continue
+
+                supported_state_operations = {
+                    "state_apply": {"create", "create_after_direct_hit", "create_after_legal_hit"},
+                    "state_consume": {"consume_on_direct_hit", "consume_then_refresh"},
+                    "state_clear": {"clear"},
+                }
+                if (
+                    event_type is None
+                    or action.state_operation not in supported_state_operations[action.kind]
+                ):
+                    reason = (
+                        "当前 Generic Runtime 无法表示“存在其他状态才创建”的前置关系。"
+                        if action.kind == "state_apply" and action.state_operation == "create_if_marked_target_exists"
+                        else "该状态动作的触发事件或操作尚无对应的 Generic Runtime 转换。"
+                    )
+                    capability_gap(slot=slot, group_id=group_id, action=action, path=path, reason=reason)
+                    continue
+                if len(data["rules"]) >= MAX_MECHANIC_RULES:
+                    capability_gap(
+                        slot=slot,
+                        group_id=group_id,
+                        action=action,
+                        path=path,
+                        reason="Generic Runtime 的规则容量已满，无法加入该状态转换。",
+                    )
+                    continue
+                spec = state_spec_for(action, path=path)
+                if spec is None:
+                    state = next((item for item in mechanics.states if item.state_id == action.reference_id), None)
+                    reason = (
+                        f"状态生命周期依赖的终止事件 {state.expires_on} 尚未被 Generic Runtime 表达。"
+                        if state is not None and state.lifecycle == "event_bound"
+                        and OPTIONAL_R_EVENT_LOWERING.get(state.expires_on) is None
+                        else "该状态目标或生命周期无法由当前 Generic Runtime 表达。"
+                    )
+                    capability_gap(slot=slot, group_id=group_id, action=action, path=path, reason=reason)
+                    continue
+                existing_state_mapping = existing_state_action(
+                    action=action,
+                    slot=slot,
+                    mode_name=mode_name,
+                    event_type=event_type,
+                    state_spec=spec,
+                )
+                if existing_state_mapping is not None:
+                    existing_rule, operation_ids = existing_state_mapping
+                    remember_typed_feature_candidate(
+                        feature_id="state_lifecycle",
+                        rule_id=existing_rule.rule_id,
+                        operation_ids=operation_ids,
+                        slot=slot,
+                        group_id=group_id,
+                        action=action,
+                        path=path,
+                    )
+                    generated_action_ids.add(action_key)
+                    continue
+                if slot == "r":
+                    capability_gap(
+                        slot=slot,
+                        group_id=group_id,
+                        action=action,
+                        path=path,
+                        reason="该 R 状态动作不在现有 Optional-R Generic Runtime 转换范围内。",
+                    )
+                    continue
+                if event_type == "target_invalidated":
+                    if action.kind != "state_clear" or spec["owner_scope"] != "target":
+                        capability_gap(
+                            slot=slot,
+                            group_id=group_id,
+                            action=action,
+                            path=path,
+                            reason="当前失效事件只能确定性清理绑定到该目标的状态。",
+                        )
+                        continue
+                    actor_scope = "any"
+                    conditions = []
+                else:
+                    actor_scope = "owner"
+                    conditions = [{
+                        "condition_id": "typed_source_slot",
+                        "expression": {
+                            "operator": "skill_slot",
+                            "actor_scope": "owner",
+                            "expected_skill_slot": slot,
+                        },
+                    }]
+                    if mode_name is not None:
+                        conditions.append({
+                            "condition_id": "typed_source_mode",
+                            "expression": {
+                                "operator": "skill_mode",
+                                "actor_scope": "owner",
+                                "expected_mode_id": mode_name,
+                            },
+                        })
+                if action.kind == "state_consume":
+                    conditions.append({
+                        "condition_id": "typed_state_available",
+                        "expression": {
+                            "operator": "state_exists",
+                            "state_id": action.reference_id,
+                            "actor_scope": spec["owner_scope"],
+                        },
+                    })
+
+                effect_target = (
+                    "owner" if action.target == "self"
+                    else "target"
+                )
+                operation_id = f"typed_action_op_{slot}_{identity[2:]}_{action.kind}"
+                operations: list[dict[str, Any]]
+                if action.kind == "state_clear":
+                    operations = [{
+                        "operation_id": operation_id,
+                        "operation": "state_clear",
+                        "state_id": action.reference_id,
+                    }]
+                else:
+                    operations = [{
+                        "operation_id": operation_id,
+                        "operation": "emit_effect",
+                        "effect": {
+                            "effect_id": f"typed_action_effect_{slot}_{identity[2:]}_{action.kind}",
+                            "effect_type": action.kind,
+                            "target": effect_target,
+                            "state_id": action.reference_id,
+                            "once_per_source_action": action.target != "all_enemies",
+                        },
+                    }]
+                    if action.kind == "state_consume" and action.state_operation == "consume_then_refresh":
+                        operations.append({
+                            "operation_id": f"typed_action_refresh_{slot}_{identity[2:]}",
+                            "operation": "emit_effect",
+                            "effect": {
+                                "effect_id": f"typed_action_effect_{slot}_{identity[2:]}_refresh",
+                                "effect_type": "state_apply",
+                                "target": effect_target,
+                                "state_id": action.reference_id,
+                                "once_per_source_action": action.target != "all_enemies",
+                            },
+                        })
+                rule_id = f"typed_rule_{slot}_{identity[2:]}"
+                if any(rule.rule_id == rule_id for rule in current_rules()):
+                    raise CreativeIRValidationError("TYPED_ACTION_ID_DUPLICATE", [path])
+                data["rules"].append({
+                    "rule_id": rule_id,
+                    "event_type": event_type,
+                    "actor_scope": actor_scope,
+                    "conditions": conditions,
+                    "operations": operations,
+                    "dedupe_scope": (
+                        "source_action_target"
+                        if action.kind in _STATE_KINDS and action.target == "all_enemies"
+                        else "source_action"
+                    ),
+                    "priority": 100 - index,
+                })
+                remember_typed_feature_candidate(
+                    feature_id="state_lifecycle",
+                    rule_id=rule_id,
+                    operation_ids=[item["operation_id"] for item in operations],
+                    slot=slot,
+                    group_id=group_id,
+                    action=action,
+                    path=path,
+                )
+                generated_action_ids.add(action_key)
+
+    for candidate in typed_feature_candidates:
+        feature_id = candidate["feature_id"]
+        if feature_id not in requested_features:
+            continue
+
+        rule_id = candidate["rule_id"]
+        operation_ids = candidate["operation_ids"]
+        slot = candidate["slot"]
+        group_id = candidate["group_id"]
+        action = candidate["action"]
+        path = candidate["path"]
+
+        conflicting_claim = any(
+            isinstance(binding, Mapping)
+            and binding.get("rule_id") == rule_id
+            and binding.get("feature_id") != feature_id
+            and set(binding.get("operation_ids", [])).intersection(operation_ids)
+            for binding in data["feature_bindings"]
+        )
+        if conflicting_claim:
+            capability_gap(
+                slot=slot,
+                group_id=group_id,
+                action=action,
+                path=path,
+                reason="该规则操作已由其他 Feature 声明；需要各 Feature 提供独立的验收期望。",
+            )
+            continue
+
+        existing_index = next(
+            (
+                index
+                for index, binding in enumerate(data["feature_bindings"])
+                if isinstance(binding, Mapping)
+                and binding.get("feature_id") == feature_id
+                and binding.get("rule_id") == rule_id
+            ),
+            None,
+        )
+        if existing_index is not None:
+            binding = data["feature_bindings"][existing_index]
+            merged_operation_ids = list(dict.fromkeys([
+                *binding.get("operation_ids", []),
+                *operation_ids,
+            ]))
+            if len(merged_operation_ids) > 8:
+                capability_gap(
+                    slot=slot,
+                    group_id=group_id,
+                    action=action,
+                    path=path,
+                    reason="该 Feature 与同一规则关联的可追踪操作超过现有绑定容量。",
+                )
+                continue
+            data["feature_bindings"][existing_index] = {
+                **binding,
+                "operation_ids": merged_operation_ids,
+            }
+            continue
+
+        if len(data["feature_bindings"]) >= MAX_MECHANIC_FEATURE_BINDINGS:
+            capability_gap(
+                slot=slot,
+                group_id=group_id,
+                action=action,
+                path=path,
+                reason="Generic Runtime 的 Feature 绑定容量已满，无法登记该 Typed 动作。",
+            )
+            continue
+        binding = MechanicFeatureBindingV1(
+            feature_id=feature_id,
+            rule_id=rule_id,
+            operation_ids=operation_ids,
+        )
+        data["feature_bindings"].append(binding.model_dump(mode="python"))
+
+    # Keep historical typed proposals intact and attach generated rules only
+    # when their typed sources are not already represented by an explicit rule.
+    if program is None and not generated_action_ids:
+        return None, gaps
+    for constellation in numeric_constellations:
+        for modifier in getattr(constellation, "numeric_target_modifiers", []):
+            operand_binding = target_bindings.get(modifier.operand_target_id)
+            if operand_binding is None or operand_binding.get("binding_kind") != "parameter":
+                raise CreativeIRValidationError(
+                    "CONSTELLATION_NUMERIC_OPERAND_INVALID",
+                    [f"constellations.{constellation.id}.numeric_target_modifiers.{modifier.modifier_id}.operand_target_id"],
+                )
+            if modifier.target_id not in target_bindings:
+                raise CreativeIRValidationError(
+                    "CONSTELLATION_NUMERIC_TARGET_INVALID",
+                    [f"constellations.{constellation.id}.numeric_target_modifiers.{modifier.modifier_id}.target_id"],
+                )
+            data["constellation_numeric_modifiers"].append({
+                "modifier_id": modifier.modifier_id,
+                "constellation_id": constellation.id,
+                "target_id": modifier.target_id,
+                "operand_parameter_id": operand_binding["parameter_id"],
+                "operation": modifier.operation,
+            })
+    if data["rules"]:
+        compiled = MechanicProgramV1.model_validate(data)
+    elif program is not None:
+        compiled = MechanicProgramV1.model_validate(data)
+    else:
+        compiled = None
+
+    if compiled is not None and gaps:
+        program_payload = compiled.model_dump(mode="python")
+        current_gap_ids = {item["gap_id"] for item in program_payload["capability_gaps"]}
+        for gap in gaps:
+            if len(program_payload["capability_gaps"]) >= 16:
+                break
+            if gap.gap_id not in current_gap_ids:
+                program_payload["capability_gaps"].append(gap.model_dump(mode="python"))
+                current_gap_ids.add(gap.gap_id)
+        compiled = MechanicProgramV1.model_validate(program_payload)
+
+    return compiled, gaps
+
+
 def _compile_generic_mechanic_program(
     proposal: MechanicProgramProposalV1,
     concept: CombatSkillKitConceptIRV1 | CombatSkillKitConceptIRV2,
@@ -4096,6 +5853,7 @@ def _compile_generic_mechanic_program(
     parameter_units: dict[str, str] = {}
     parameter_level_scaling: dict[str, list[Decimal]] = {}
     parameter_skill_slots: dict[str, str] = {}
+    numeric_target_bindings: list[MechanicNumericTargetBindingV1] = []
     for item in proposal.parameters:
         target_id = f"mechanic_{item.parameter_id}"
         if target_id not in values:
@@ -4106,6 +5864,12 @@ def _compile_generic_mechanic_program(
         base_value = values[target_id]
         parameters[item.parameter_id] = base_value
         parameter_units[item.parameter_id] = item.unit
+        numeric_target_bindings.append(MechanicNumericTargetBindingV1(
+            target_id=target_id,
+            unit=item.unit,
+            binding_kind="parameter",
+            parameter_id=item.parameter_id,
+        ))
         if item.growth_scaled:
             factors = growth_factors_by_target.get(target_id)
             if factors is None:
@@ -4125,7 +5889,15 @@ def _compile_generic_mechanic_program(
             resource_id=resource.resource_id,
             cap=float(cap) if cap is not None else None,
             accumulates=resource.accumulates,
+            quantity_kind=resource.quantity_kind,
         ))
+        if resource.accumulates:
+            numeric_target_bindings.append(MechanicNumericTargetBindingV1(
+                target_id=f"resource_{resource.resource_id}_cap",
+                unit="resource_units",
+                binding_kind="resource_cap",
+                resource_id=resource.resource_id,
+            ))
 
     constellation_modifiers: list[MechanicRuleModifierV1] = []
     if isinstance(numeric, CombatSkillKitNumericIRV2):
@@ -4134,12 +5906,14 @@ def _compile_generic_mechanic_program(
 
     return MechanicProgramV1(
         owner_actor_id=character_id,
+        dynamic_resource_scaling_version=proposal.dynamic_resource_scaling_version,
         states=proposal.states,
         parameters=parameters,
         parameter_units=parameter_units,
         parameter_level_scaling=parameter_level_scaling,
         parameter_skill_slots=parameter_skill_slots,
         resources=resource_values,
+        numeric_target_bindings=numeric_target_bindings,
         rules=proposal.rules,
         constellation_modifiers=constellation_modifiers,
         capability_gaps=proposal.capability_gaps,
@@ -4342,9 +6116,14 @@ def _compile_action_group(
             "execution_status": execution_status,
         }
         if action.kind in _MAGNITUDE_KINDS:
-            value_key = _action_value_key(slot, group_key, action_index, action.kind, action)
+            has_numeric_base = not (
+                isinstance(action, DamageActionIRV2)
+                and action.dynamic_scaling is not None
+                and not action.dynamic_scaling.include_base
+            )
+            value_key = _action_value_key(slot, group_key, action_index, action.kind, action) if has_numeric_base else None
             multiplier_key = _damage_curve_key(slot, group_key, action_index, action)
-            amount = float(values[value_key])
+            amount = float(values[value_key]) if value_key is not None else None
             effects.append(CombatEffectV2(
                 effect_id=f"{slot}_{group_key}_{action_index}_{action.kind}",
                 event=machine_event or "proposal_only",
@@ -4356,7 +6135,7 @@ def _compile_action_group(
                 once_per_action=action.kind == "damage",
                 details={
                     **detail,
-                    "multiplier_key": multiplier_key if action.kind == "damage" else None,
+                    "multiplier_key": multiplier_key if action.kind == "damage" and value_key is not None else None,
                     "numeric_value_key": value_key,
                     **(
                         {"state_id": action.condition_state_id}
@@ -4365,12 +6144,19 @@ def _compile_action_group(
                     ),
                 },
             ).model_dump(mode="json"))
-            if action.kind == "damage":
+            if action.kind == "damage" and value_key is not None:
                 level_scaling[multiplier_key] = _expand_curve(
                     values[value_key], growth_factors_by_target[value_key]
                 )
             continue
         if action.kind in _RESOURCE_KINDS:
+            if (
+                isinstance(action, ResourceSpendActionIRV2)
+                and action.spend_policy == "ALL_AVAILABLE"
+                and action.receipt_ref is not None
+            ):
+                # Generic Mechanic Program owns the committed actual-amount receipt.
+                continue
             value_key = _resource_value_key(slot, group_key, action_index, action)
             operation = "cost" if action.kind == "resource_spend" and machine_event == "on_use" else (
                 "spend" if action.kind == "resource_spend" else "gain"
@@ -4464,6 +6250,8 @@ def _skill_mechanism_execution_status(skill: SkillMechanicIR | SkillMechanicIRV2
 def _mechanism_execution_summary(
     concept: CombatSkillKitConceptIRV1 | CombatSkillKitConceptIRV2,
     mechanics: CombatSkillKitMechanicIRV1 | CombatSkillKitMechanicIRV2,
+    *,
+    mechanic_program: MechanicProgramV1 | None = None,
 ) -> dict[str, Any]:
     paths = []
     for slot, skill in mechanics.skills.items():
@@ -4476,7 +6264,7 @@ def _mechanism_execution_summary(
         if isinstance(concept, CombatSkillKitConceptIRV2)
         else []
     )
-    mechanic_program = getattr(mechanics, "mechanic_program", None)
+    mechanic_program = mechanic_program or getattr(mechanics, "mechanic_program", None)
     generic_features = {binding.feature_id for binding in mechanic_program.feature_bindings} if mechanic_program else set()
     unsupported_features = sorted(set(requested_features) - generic_features)
     capability_gap_models = list(mechanic_program.capability_gaps) if mechanic_program else []
@@ -4536,6 +6324,12 @@ def _action_numeric_target(
     mode_name: str | None = None,
 ) -> list[NumericTargetIR]:
     if action.kind in _MAGNITUDE_KINDS:
+        if (
+            isinstance(action, DamageActionIRV2)
+            and action.dynamic_scaling is not None
+            and not action.dynamic_scaling.include_base
+        ):
+            return []
         if isinstance(action, _SkillActionBaseIRV2):
             action_id = stable_mechanic_action_id(slot, group_key, action)
             value_path = f"skills.{slot}.mechanic_ir.{group_key}.actions.{action_id}.value"
@@ -4553,8 +6347,14 @@ def _action_numeric_target(
             unit=action.unit or "percent_atk",
             purpose=f"{slot} {group_key} {action.kind} · {_action_trigger_text(action)}",
             growth_scaled=action.kind == "damage",
+            calibration_role="BALANCE",
         )]
     if action.kind in _RESOURCE_KINDS:
+        if (
+            isinstance(action, ResourceSpendActionIRV2)
+            and action.spend_policy == "ALL_AVAILABLE"
+        ):
+            return []
         if isinstance(action, _SkillActionBaseIRV2):
             action_id = stable_mechanic_action_id(slot, group_key, action)
             value_path = f"skills.{slot}.mechanic_ir.{group_key}.actions.{action_id}.amount"
@@ -4913,6 +6713,7 @@ __all__ = [
     "CreativeIRValidationError",
     "CombatAuthoringNumericProposalIRV2",
     "CombatNumericDesignBasisV1",
+    "CombatNumericCalibrationChangeV1",
     "CombatNumericParameterRationaleV1",
     "NumericTargetIR",
     "numeric_ir_from_payload",
@@ -4920,6 +6721,7 @@ __all__ = [
     "build_numeric_targets",
     "authoring_numeric_ir_to_skillkit_numeric_ir_v2",
     "compile_creative_ir_to_skillkit_v2",
+    "validate_authoring_mechanic_sources",
     "validate_mechanics_against_concept",
     "validate_stage_b_skill_slots",
     "validate_numeric_ir",

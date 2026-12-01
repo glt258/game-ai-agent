@@ -8,12 +8,18 @@ records effects instead of applying game physics.
 from __future__ import annotations
 
 import heapq
+import hashlib
+import json
 from copy import deepcopy
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from math import isfinite
 from typing import Any, Mapping
 
+from .damage_intent import (
+    DamageApplicationKey, DamageIntentV1, DamageNumericSourceV1, DamageSpendScalingV1,
+    compute_intent_multiplier, make_damage_intent,
+)
 from .mechanic_ir import (
     MAX_DERIVED_DEPTH,
     MAX_DERIVED_EVENTS,
@@ -26,8 +32,11 @@ from .mechanic_ir import (
     MechanicEventV1,
     MechanicOperationV1,
     MechanicProgramV1,
+    MechanicRuleV1,
+    MechanicSpendReceiptV1,
     MechanicScheduleV1,
     MechanicStateSpecV1,
+    mechanic_rule_order,
 )
 
 
@@ -38,6 +47,8 @@ class MechanicProgramExecutionError(ValueError):
 @dataclass
 class _Runtime:
     program: MechanicProgramV1
+    original_program: MechanicProgramV1
+    constellation_modifications: list[dict[str, Any]]
     states: dict[str, Any]
     computed_values: dict[str, Any]
     resources: dict[str, Decimal]
@@ -45,6 +56,7 @@ class _Runtime:
     schedules: dict[str, dict[str, Any]]
     fired_schedule_payloads: dict[str, dict[str, Any]]
     effects: list[dict[str, Any]]
+    damage_intents: dict[DamageApplicationKey, DamageIntentV1]
     event_history: list[MechanicEventV1]
     actor_identities: Mapping[str, Mapping[str, str]]
     constellation_levels: Mapping[str, int]
@@ -52,6 +64,8 @@ class _Runtime:
     used_events: set[str]
     used_rule_sources: set[tuple[str, Any]]
     used_effects: set[tuple[str, str]]
+    spend_receipts: dict[tuple[str, str, str, str | None, str], MechanicSpendReceiptV1]
+    spend_outcomes: dict[tuple[str, str, str, str | None, str], dict[str, Any]]
     actor_states: dict[str, dict[str, Any]]
     actor_resources: dict[str, dict[str, Decimal]]
     computed_by_actor: dict[str, dict[str, Any]]
@@ -111,6 +125,12 @@ def interpret_mechanic_program(
             resource_spec.cap is not None and resources[resource_id] > Decimal(str(resource_spec.cap))
         ):
             raise MechanicProgramExecutionError(f"MECHANIC_INITIAL_RESOURCE_OUT_OF_RANGE:{resource_id}")
+        if (
+            program.dynamic_resource_scaling_version is not None
+            and resource_spec.quantity_kind == "discrete_stack"
+            and resources[resource_id] != resources[resource_id].to_integral_value()
+        ):
+            raise MechanicProgramExecutionError(f"MECHANIC_STACK_RESOURCE_MUST_BE_INTEGER:{resource_id}")
 
     states: dict[str, Any] = {}
     for state_id, value in (initial_states or {}).items():
@@ -124,6 +144,8 @@ def interpret_mechanic_program(
 
     runtime = _Runtime(
         program=effective_program,
+        original_program=program,
+        constellation_modifications=modifier_trace,
         states=states,
         computed_values={},
         resources=resources,
@@ -131,6 +153,7 @@ def interpret_mechanic_program(
         schedules={},
         fired_schedule_payloads={},
         effects=[],
+        damage_intents={},
         event_history=[],
         actor_identities=actor_identities or {},
         constellation_levels=constellation_levels or {},
@@ -138,6 +161,8 @@ def interpret_mechanic_program(
         used_events=set(),
         used_rule_sources=set(),
         used_effects=set(),
+        spend_receipts={},
+        spend_outcomes={},
         actor_states={program.owner_actor_id: states},
         actor_resources={program.owner_actor_id: resources},
         computed_by_actor={},
@@ -155,6 +180,12 @@ def interpret_mechanic_program(
             spec = next(item for item in program.resources if item.resource_id == key)
             if ledger[key] < 0 or (spec.cap is not None and ledger[key] > Decimal(str(spec.cap))):
                 raise MechanicProgramExecutionError("MECHANIC_INITIAL_RESOURCE_OUT_OF_RANGE")
+            if (
+                program.dynamic_resource_scaling_version is not None
+                and spec.quantity_kind == "discrete_stack"
+                and ledger[key] != ledger[key].to_integral_value()
+            ):
+                raise MechanicProgramExecutionError("MECHANIC_STACK_RESOURCE_MUST_BE_INTEGER")
     pending: list[tuple[int, int, str, MechanicEventV1]] = []
     for event in normalized_events:
         heapq.heappush(pending, (event.at_ms, event.sequence, event.event_id, event))
@@ -162,7 +193,12 @@ def interpret_mechanic_program(
     trace: list[dict[str, Any]] = []
     derived_count = 0
     last_time_ms = 0
-    rules = sorted(effective_program.rules, key=lambda item: (-item.priority, item.rule_id))
+    receipt_ordering = effective_program.dynamic_resource_scaling_version is not None
+    rules = sorted(
+        effective_program.rules,
+        key=lambda rule: mechanic_rule_order(rule, receipt_ordering=receipt_ordering),
+    )
+    damage_actions, fixed_damage_actions = _damage_action_scopes(rules)
     state_specs = {item.state_id: item for item in effective_program.states}
     resources_by_id = {item.resource_id: item for item in effective_program.resources}
 
@@ -181,6 +217,13 @@ def interpret_mechanic_program(
             if derived_count > MAX_DERIVED_EVENTS:
                 raise MechanicProgramExecutionError("MECHANIC_DERIVED_EVENT_LIMIT")
         last_time_ms = at_ms
+        try:
+            damage_action_id = _select_damage_action(
+                event, effective_program.owner_actor_id, damage_actions, fixed_damage_actions.values(),
+            )
+        except _OperationFailure as error:
+            trace.append(_event_trace(event, "REJECTED", reason_code=error.reason_code, rejected_operations=1))
+            continue
         _bind_actor(runtime, event.source.actor_id or program.owner_actor_id)
         expired_states = _expire_timed_states(runtime, state_specs, at_ms, event)
         _advance_schedules(runtime, at_ms, event, pending, trace)
@@ -240,13 +283,30 @@ def interpret_mechanic_program(
             try:
                 for operation in rule.operations:
                     before_operation = _snapshot_runtime(runtime)
-                    record = _execute_operation(operation, runtime, event, state_specs, resources_by_id, pending)
+                    record = _execute_operation(
+                        operation, runtime, event, state_specs, resources_by_id, pending,
+                        damage_action_id=damage_action_id,
+                        fixed_damage_action_id=fixed_damage_actions.get((rule.rule_id, operation.operation_id)),
+                    )
                     record["changed"] = any(getattr(runtime, key) != before_operation[key] for key in (
-                        "actor_states", "actor_resources", "computed_by_actor", "cooldown_ready_at", "schedules", "effects"
+                        "actor_states", "actor_resources", "computed_by_actor", "cooldown_ready_at",
+                        "schedules", "effects", "spend_receipts", "spend_outcomes"
                     ))
                     operation_records.append(record)
             except _OperationFailure as error:
                 _restore_runtime(runtime, snapshot)
+                if error.spend_attempt_key is not None:
+                    operation = next(
+                        (item for item in rule.operations if item.operation_id == error.operation_id),
+                        None,
+                    )
+                    runtime.spend_outcomes.setdefault(error.spend_attempt_key, {
+                        "spend_action_id": error.operation_id,
+                        "resource_id": operation.resource_id if operation is not None else None,
+                        "status": "REJECTED",
+                        "receipt_id": None,
+                        "reason_code": error.reason_code,
+                    })
                 pending[:] = pending_snapshot
                 heapq.heapify(pending)
                 matching_rules.append({
@@ -257,6 +317,18 @@ def interpret_mechanic_program(
                 })
                 continue
 
+            if operation_records and all(
+                record["status"] == "NOT_SELECTED"
+                or (record["status"] == "IDEMPOTENT_REPLAY" and "damage_intent_id" in record)
+                for record in operation_records
+            ):
+                # Nonselected or replayed damage must not use a rule's trigger budget.
+                matching_rules.append({
+                    "rule_id": rule.rule_id,
+                    "status": operation_records[0]["status"],
+                    "operations": operation_records,
+                })
+                continue
             _annotate_states(runtime, event)
             runtime.rule_triggers[rule.rule_id] = runtime.rule_triggers.get(rule.rule_id, 0) + 1
             _record_dedupe(runtime, rule, event)
@@ -299,6 +371,30 @@ def interpret_mechanic_program(
         "states_by_actor": deepcopy(runtime.actor_states),
         "computed_values_by_actor": deepcopy(runtime.computed_by_actor),
         "effects": deepcopy(runtime.effects),
+        "damage_intents": [intent.model_dump(mode="json") for intent in runtime.damage_intents.values()],
+        "spend_receipts": [
+            receipt.model_dump(mode="json")
+            for receipt in sorted(
+                runtime.spend_receipts.values(),
+                key=lambda item: (item.committed_at_ms, item.receipt_id),
+            )
+        ],
+        "spend_attempts": [
+            {
+                "actor_id": key[0],
+                "skill_execution_id": key[1],
+                "skill_slot": key[2],
+                "skill_mode_id": key[3],
+                "receipt_ref": key[4],
+                **deepcopy(outcome),
+            }
+            for key, outcome in sorted(
+                runtime.spend_outcomes.items(),
+                key=lambda item: (
+                    item[0][0], item[0][1], item[0][2], item[0][3] or "", item[0][4]
+                ),
+            )
+        ],
         "scheduled_effects": [
             {"schedule_id": key, **{name: value for name, value in schedule.items() if name != "definition"}}
             for key, schedule in sorted(runtime.schedules.items())
@@ -328,6 +424,8 @@ def _apply_constellation_modifiers(
         "parameter_level_scaling": {},
         "parameter_skill_slots": {},
         "resources": [],
+        "numeric_target_bindings": [],
+        "constellation_numeric_modifiers": [],
         "rules": [],
         "constellation_modifiers": [],
         "capability_gaps": [],
@@ -408,7 +506,57 @@ def _apply_constellation_modifiers(
             "before": before,
             "after": after,
         })
+        if operation in {"set_parameter", "add_parameter", "multiply_parameter"}:
+            applied[-1]["parameter_id"] = modifier["parameter_id"]
+
+    target_bindings = {
+        item.target_id: item
+        for item in program.numeric_target_bindings
+    }
+    for modifier in sorted(
+        (
+            item for item in program.constellation_numeric_modifiers
+            if int(item.constellation_id[1:]) <= active_level
+        ),
+        key=lambda item: (int(item.constellation_id[1:]), item.modifier_id),
+    ):
+        binding = target_bindings.get(modifier.target_id)
+        if binding is None:
+            raise MechanicProgramExecutionError("MECHANIC_NUMERIC_TARGET_BINDING_UNKNOWN")
+        operand = Decimal(str(data["parameters"][modifier.operand_parameter_id]))
+        if binding.binding_kind == "resource_cap":
+            resource = next(
+                (item for item in data["resources"] if item["resource_id"] == binding.resource_id),
+                None,
+            )
+            if resource is None or resource.get("cap") is None:
+                raise MechanicProgramExecutionError("MECHANIC_RESOURCE_CAP_TARGET_UNAVAILABLE")
+            before = Decimal(str(resource["cap"]))
+            after = before + operand
+            if after < 0:
+                raise MechanicProgramExecutionError("MECHANIC_RESOURCE_CAP_OUT_OF_RANGE")
+            resource["cap"] = float(after)
+        else:
+            parameter_id = binding.parameter_id or ""
+            before = Decimal(str(data["parameters"][parameter_id]))
+            after = before + operand
+            data["parameters"][parameter_id] = after
+            levels = data["parameter_level_scaling"].get(parameter_id)
+            if levels:
+                data["parameter_level_scaling"][parameter_id] = [
+                    Decimal(str(value)) + operand for value in levels
+                ]
+        applied.append({
+            "modifier_id": modifier.modifier_id,
+            "constellation_id": modifier.constellation_id,
+            "target_id": modifier.target_id,
+            "operand_parameter_id": modifier.operand_parameter_id,
+            "operation": modifier.operation,
+            "before": str(before),
+            "after": str(after),
+        })
     data["constellation_modifiers"] = []
+    data["constellation_numeric_modifiers"] = []
     return MechanicProgramV1.model_validate(data), applied
 
 
@@ -536,6 +684,100 @@ def _evaluate_condition(
     return False
 
 
+def _damage_action_scopes(rules: list[MechanicRuleV1]):
+    scopes = {}
+    fixed = {}
+    for rule in rules:
+        for operation in rule.operations:
+            if (damage := operation.dynamic_damage) is not None:
+                scopes[damage.damage_action_id] = (rule.event_type, damage.skill_slot, damage.skill_mode_id)
+                continue
+            effect = operation.effect
+            if not (
+                operation.operation == "emit_effect" and effect is not None
+                and effect.effect_type == "damage" and effect.unit in {"percent_atk", "flat"}
+                and rule.actor_scope == "owner"
+                and rule.event_type in {"skill_used", "direct_hit", "support_switch"}
+            ):
+                continue
+            expressions = [condition.expression for condition in rule.conditions]
+            slots = [condition for condition in expressions if condition.operator == "skill_slot"]
+            modes = [condition for condition in expressions if condition.operator == "skill_mode"]
+            if len(slots) != 1 or len(modes) > 1 or any(
+                condition.actor_scope != "owner" for condition in slots + modes
+            ):
+                continue
+            scope = (rule.event_type, slots[0].expected_skill_slot, modes[0].expected_mode_id if modes else None)
+            fixed.setdefault(effect.effect_id, []).append((scope, (rule.rule_id, operation.operation_id)))
+    # Historical record-only effects can have shared IDs. They are only
+    # selectable when one authored operation owns the ID for this program.
+    fixed_actions = {}
+    for action_id, definitions in fixed.items():
+        if len(definitions) == 1 and action_id not in scopes:
+            scope, origin = definitions[0]
+            scopes[action_id] = scope
+            fixed_actions[origin] = action_id
+    return scopes, fixed_actions
+
+
+def _select_damage_action(event, owner_actor_id, damage_actions, fixed_damage_ids) -> str | None:
+    """Admit an exact action, or the sole bound action for a historical event."""
+    if event.source.actor_id != owner_actor_id:
+        return None
+    scope = (event.event_type, event.source.skill_slot, event.source.skill_mode_id)
+    candidates = [action_id for action_id, bound_scope in damage_actions.items() if bound_scope == scope]
+    requested = event.damage_application.damage_action_id if event.damage_application else None
+    if requested is not None:
+        if requested not in damage_actions:
+            raise _OperationFailure("MECHANIC_DAMAGE_ACTION_UNKNOWN", requested)
+        if requested not in candidates:
+            raise _OperationFailure("MECHANIC_DAMAGE_ACTION_SCOPE_MISMATCH", requested)
+        return requested
+    if len(candidates) > 1:
+        if all(action_id in fixed_damage_ids for action_id in candidates):
+            # Legacy fixed effects may still preview; they cannot yield an
+            # intent from an application that selected no individual action.
+            return None
+        raise _OperationFailure("MECHANIC_DAMAGE_ACTION_AMBIGUOUS", event.event_id)
+    return candidates[0] if candidates else None
+
+
+def _damage_numeric_source(
+    runtime: _Runtime, parameter_id: str, event: MechanicEventV1, *, target_id: str | None = None,
+) -> DamageNumericSourceV1:
+    if target_id is None:
+        bindings = [
+            binding.target_id for binding in runtime.program.numeric_target_bindings
+            if binding.parameter_id == parameter_id
+        ]
+        target_id = bindings[0] if len(bindings) == 1 else None
+    value = _parameter_value(runtime.program, parameter_id, event)
+    if value < 0:
+        raise _OperationFailure("MECHANIC_DYNAMIC_DAMAGE_AMOUNT_INVALID", parameter_id)
+    return DamageNumericSourceV1(
+        target_id=target_id,
+        source_path=f"mechanic_program.parameters.{parameter_id}",
+        unit=runtime.program.parameter_units[parameter_id],
+        original_value=runtime.original_program.parameters[parameter_id],
+        effective_value=value,
+        modifier_ids=tuple(
+            item["modifier_id"] for item in runtime.constellation_modifications
+            if item.get("parameter_id") == parameter_id
+            or (target_id is not None and item.get("target_id") == target_id)
+        ),
+    )
+
+
+def _record_damage_intent(runtime: _Runtime, intent: DamageIntentV1, operation_id: str) -> bool:
+    prior = runtime.damage_intents.get(intent.application_key)
+    if prior is None:
+        runtime.damage_intents[intent.application_key] = intent
+        return True
+    if not intent.matches_replay(prior):
+        raise _OperationFailure("MECHANIC_DAMAGE_APPLICATION_CONFLICT", operation_id)
+    return False
+
+
 def _execute_operation(
     operation: MechanicOperationV1,
     runtime: _Runtime,
@@ -543,6 +785,9 @@ def _execute_operation(
     state_specs: Mapping[str, MechanicStateSpecV1],
     resources_by_id: Mapping[str, Any],
     pending: list[tuple[int, int, str, MechanicEventV1]],
+    *,
+    damage_action_id: str | None,
+    fixed_damage_action_id: str | None,
 ) -> dict[str, Any]:
     operation_id = operation.operation_id
     state_id = operation.state_id or ""
@@ -550,8 +795,228 @@ def _execute_operation(
     state_store = _state_store(runtime, event, state_spec)
     if operation.operation in {"state_create", "state_replace", "state_refresh", "state_increment", "state_decrement", "sequence_append", "sequence_read", "sequence_consume", "records_append", "records_read", "records_consume", "state_clear", "target_bind", "target_transfer", "qualification_consume", "window_adjust"} and state_spec is None:
         raise _OperationFailure("MECHANIC_UNKNOWN_STATE", operation_id)
-    if operation.operation in {"resource_delta"} and operation.resource_id not in resources_by_id:
+    if operation.operation in {"resource_delta", "resource_spend_receipt"} and operation.resource_id not in resources_by_id:
         raise _OperationFailure("MECHANIC_UNKNOWN_RESOURCE", operation_id)
+
+    if operation.operation == "resource_spend_receipt":
+        resource_id = operation.resource_id or ""
+        resource_spec = resources_by_id.get(resource_id)
+        if resource_spec is None or resource_spec.quantity_kind != "discrete_stack":
+            raise _OperationFailure("MECHANIC_STACK_RESOURCE_REQUIRED", operation_id)
+        source_action_id = event.source.source_action_id
+        skill_execution_id = event.source.skill_execution_id
+        actor_id = event.source.actor_id or runtime.program.owner_actor_id
+        skill_slot = event.source.skill_slot
+        if not source_action_id or not skill_execution_id or skill_slot is None:
+            raise _OperationFailure("MECHANIC_SPEND_EXECUTION_IDENTITY_REQUIRED", operation_id)
+        if any(
+            prior_actor == actor_id
+            and prior_execution == skill_execution_id
+            and (prior_slot != skill_slot or prior_mode != event.source.skill_mode_id)
+            for prior_actor, prior_execution, prior_slot, prior_mode, _prior_receipt in runtime.spend_outcomes
+        ):
+            raise _OperationFailure("MECHANIC_SKILL_EXECUTION_IDENTITY_CONFLICT", operation_id)
+        receipt_key = (
+            actor_id,
+            skill_execution_id,
+            skill_slot,
+            event.source.skill_mode_id,
+            operation.receipt_ref or "",
+        )
+        existing_receipt = runtime.spend_receipts.get(receipt_key)
+        existing_outcome = runtime.spend_outcomes.get(receipt_key)
+        if existing_outcome is not None and (
+            existing_outcome.get("spend_action_id") != operation.operation_id
+            or existing_outcome.get("resource_id") != resource_id
+        ):
+            raise _OperationFailure("MECHANIC_SPEND_RECEIPT_IDEMPOTENCY_CONFLICT", operation_id)
+        if existing_receipt is not None:
+            if (
+                existing_receipt.spend_action_id != operation.operation_id
+                or existing_receipt.resource_id != resource_id
+                or existing_receipt.source_action_id != source_action_id
+            ):
+                raise _OperationFailure("MECHANIC_SPEND_RECEIPT_IDEMPOTENCY_CONFLICT", operation_id)
+            return {
+                "operation_id": operation_id,
+                "status": "IDEMPOTENT_REPLAY",
+                "receipt_id": existing_receipt.receipt_id,
+                "actual_spent": str(existing_receipt.actual_spent),
+            }
+        if existing_outcome is not None:
+            raise _OperationFailure(
+                existing_outcome.get("reason_code") or "MECHANIC_SPEND_ATTEMPT_ALREADY_REJECTED",
+                operation_id,
+                spend_attempt_key=receipt_key,
+            )
+
+        available_before = runtime.resources.get(resource_id, Decimal("0"))
+        minimum_spent = (
+            _parameter_value(runtime.program, operation.minimum_spent_parameter_id, event)
+            if operation.minimum_spent_parameter_id else Decimal("0")
+        )
+        requested_amount = (
+            _parameter_value(runtime.program, operation.amount_parameter_id, event)
+            if operation.spend_policy == "FIXED" else available_before
+        )
+        if any(value < 0 or value != value.to_integral_value() for value in (
+            available_before, minimum_spent, requested_amount
+        )):
+            raise _OperationFailure("MECHANIC_STACK_RESOURCE_AMOUNT_INVALID", operation_id, spend_attempt_key=receipt_key)
+        if available_before < minimum_spent or requested_amount < minimum_spent:
+            raise _OperationFailure("MECHANIC_RESOURCE_MINIMUM_NOT_MET", operation_id, spend_attempt_key=receipt_key)
+        if requested_amount > available_before:
+            raise _OperationFailure("MECHANIC_RESOURCE_INSUFFICIENT", operation_id, spend_attempt_key=receipt_key)
+
+        # WHY: the receipt records the directly selected spend quantity inside
+        # the same rule transaction as the ledger update; consumers never infer
+        # it later from a possibly changed Resource balance.
+        actual_spent = requested_amount
+        try:
+            _change_resource(runtime, resource_id, -actual_spent, resources_by_id, operation_id)
+        except _OperationFailure as error:
+            raise _OperationFailure(
+                error.reason_code,
+                operation_id,
+                spend_attempt_key=receipt_key,
+            ) from error
+        balance_after = runtime.resources.get(resource_id, Decimal("0"))
+        receipt_digest = hashlib.sha256(json.dumps(
+            [
+                actor_id,
+                skill_execution_id,
+                skill_slot,
+                event.source.skill_mode_id,
+                operation.operation_id,
+                operation.receipt_ref,
+            ],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")).hexdigest()
+        receipt = MechanicSpendReceiptV1(
+            receipt_id=f"spend_receipt_v1:{receipt_digest}",
+            skill_execution_id=skill_execution_id,
+            source_action_id=source_action_id,
+            actor_id=actor_id,
+            skill_slot=skill_slot,
+            skill_mode_id=event.source.skill_mode_id,
+            spend_action_id=operation.operation_id,
+            receipt_ref=operation.receipt_ref or "",
+            resource_id=resource_id,
+            available_before=available_before,
+            actual_spent=actual_spent,
+            balance_after=balance_after,
+            event_id=event.event_id,
+            committed_at_ms=event.at_ms,
+        )
+        runtime.spend_receipts[receipt_key] = receipt
+        runtime.spend_outcomes[receipt_key] = {
+            "spend_action_id": operation.operation_id,
+            "resource_id": resource_id,
+            "status": "COMMITTED",
+            "receipt_id": receipt.receipt_id,
+            "reason_code": None,
+        }
+        return {
+            "operation_id": operation_id,
+            "status": "APPLIED",
+            "receipt": receipt.model_dump(mode="json"),
+        }
+
+    if operation.operation == "emit_dynamic_damage":
+        binding = operation.dynamic_damage
+        if binding is None:
+            raise _OperationFailure("MECHANIC_DYNAMIC_DAMAGE_BINDING_MISSING", operation_id)
+        if binding.damage_action_id != damage_action_id:
+            return {"operation_id": operation_id, "status": "NOT_SELECTED"}
+        skill_execution_id = event.source.skill_execution_id
+        actor_id = event.source.actor_id or runtime.program.owner_actor_id
+        receipt_key = (
+            actor_id,
+            skill_execution_id or "",
+            event.source.skill_slot or "",
+            event.source.skill_mode_id,
+            binding.receipt_ref,
+        )
+        receipt = runtime.spend_receipts.get(receipt_key)
+        if receipt is None:
+            raise _OperationFailure("MECHANIC_SPEND_RECEIPT_UNAVAILABLE", operation_id)
+        if (
+            receipt.commit_status != "COMMITTED"
+            or receipt.resource_id != binding.resource_id
+            or receipt.actor_id != actor_id
+            or receipt.skill_slot != binding.skill_slot
+            or receipt.skill_mode_id != binding.skill_mode_id
+            or receipt.skill_execution_id != skill_execution_id
+            or receipt.source_action_id != event.source.source_action_id
+        ):
+            raise _OperationFailure("MECHANIC_SPEND_RECEIPT_SCOPE_MISMATCH", operation_id)
+        application = event.damage_application
+        if application and application.expected_receipt_id not in (None, receipt.receipt_id):
+            raise _OperationFailure("MECHANIC_SPEND_RECEIPT_ID_MISMATCH", operation_id)
+        coefficient = _damage_numeric_source(runtime, binding.coefficient_parameter_id, event)
+        base = (
+            _damage_numeric_source(runtime, binding.base_parameter_id, event, target_id=binding.base_target_id)
+            if binding.base_parameter_id else None
+        )
+        target_id = _effect_target(binding.target, runtime.program.owner_actor_id, event)
+        scaling = DamageSpendScalingV1(
+            resource_id=receipt.resource_id,
+            receipt_id=receipt.receipt_id,
+            spend_event_id=receipt.event_id,
+            actual_spent=int(receipt.actual_spent),
+            coefficient=coefficient,
+        )
+        if isinstance(target_id, str) and target_id and binding.target not in {"team", "all_enemies"}:
+            intent = make_damage_intent(
+                event,
+                owner_actor_id=runtime.program.owner_actor_id,
+                damage_action_id=binding.damage_action_id, target_id=target_id,
+                base=base, scaling=scaling, unit="percent_atk",
+            )
+            provenance = {"damage_intent_id": intent.intent_id}
+            if not _record_damage_intent(runtime, intent, operation_id):
+                return {"operation_id": operation_id, "status": "IDEMPOTENT_REPLAY", **provenance}
+            amount = intent.multiplier
+        else:
+            # Preserve A–C previews for symbolic recipients. D1 requires an
+            # actual recipient ID and must not invent one or expand a group.
+            provenance = {"damage_intent_rejection": "MECHANIC_DAMAGE_TARGET_UNBOUND"}
+            amount = compute_intent_multiplier(base, scaling)
+        if len(runtime.effects) >= MAX_TRACE_RECORDS:
+            raise _OperationFailure("MECHANIC_EFFECT_TRACE_LIMIT", operation_id)
+        dedupe_key = (binding.effect_id, event.event_id)
+        if dedupe_key in runtime.used_effects:
+            raise _OperationFailure("MECHANIC_DYNAMIC_DAMAGE_DUPLICATE", operation_id)
+        runtime.used_effects.add(dedupe_key)
+        effect = {
+            "effect_id": binding.effect_id,
+            "effect_type": "damage",
+            "target": target_id,
+            "amount": str(amount),
+            "unit": "percent_atk",
+            "settlement_status": "COMPUTED_NOT_SETTLED",
+            **provenance,
+            "source": _source_record(event),
+            "dynamic_resource_scaling": {
+                "operator": "PER_RESOURCE_SPENT",
+                "damage_action_id": binding.damage_action_id,
+                "receipt_id": receipt.receipt_id,
+                "actual_spent": str(receipt.actual_spent),
+                "base": str(base.effective_value) if base is not None else "0",
+                "coefficient": str(coefficient.effective_value),
+                "settlement_status": "COMPUTED_NOT_SETTLED",
+            },
+        }
+        runtime.effects.append(effect)
+        return {
+            "operation_id": operation_id,
+            "status": "COMPUTED_NOT_SETTLED",
+            "receipt_id": receipt.receipt_id,
+            **provenance,
+            "amount": str(amount),
+            "unit": "percent_atk",
+        }
 
     if operation.operation in {"resource_read", "state_read"}:
         value = runtime.resources.get(operation.resource_id) if operation.operation == "resource_read" else deepcopy(state_store.get(state_id))
@@ -739,7 +1204,35 @@ def _execute_operation(
         current["consumed_by_event_id"] = event.event_id
         return {"operation_id": operation_id, "status": "APPLIED", "state_id": state_id, "consumed": True}
     if operation.operation == "emit_effect":
+        effect = operation.effect
+        provenance = {}
+        if fixed_damage_action_id is not None and effect is not None:
+            if damage_action_id not in (None, fixed_damage_action_id):
+                return {"operation_id": operation_id, "status": "NOT_SELECTED"}
+            target = _effect_target(effect.target, runtime.program.owner_actor_id, event)
+            if (
+                damage_action_id == fixed_damage_action_id and event.source.skill_execution_id
+                and isinstance(target, str) and target and effect.target not in {"team", "all_enemies"}
+            ):
+                if event.damage_application and event.damage_application.expected_receipt_id is not None:
+                    raise _OperationFailure("MECHANIC_SPEND_RECEIPT_ID_MISMATCH", operation_id)
+                intent = make_damage_intent(
+                    event,
+                    owner_actor_id=runtime.program.owner_actor_id,
+                    damage_action_id=fixed_damage_action_id,
+                    target_id=target,
+                    base=_damage_numeric_source(runtime, effect.amount_parameter_id, event),
+                    scaling=None,
+                    unit=effect.unit,
+                )
+                provenance = {"damage_intent_id": intent.intent_id}
+                if not _record_damage_intent(runtime, intent, operation_id):
+                    return {"operation_id": operation_id, "status": "IDEMPOTENT_REPLAY", **provenance}
+            else:
+                provenance = {"damage_intent_rejection": "MECHANIC_DAMAGE_ACTION_UNBOUND"}
+            provenance["settlement_status"] = "COMPUTED_NOT_SETTLED"
         record = _apply_effect(operation.effect, runtime, event, resources_by_id, state_specs, pending)
+        record.update(provenance)
         return {"operation_id": operation_id, "status": "APPLIED", "effect": record}
     if operation.operation == "schedule_effect":
         _create_schedule(operation.schedule, runtime, event, pending)
@@ -1084,6 +1577,15 @@ def _change_resource(runtime, resource_id, delta, resource_specs, operation_id):
         raise _OperationFailure("MECHANIC_RESOURCE_AMOUNT_INVALID", operation_id)
     updated = runtime.resources.get(resource_id, Decimal("0")) + delta
     spec = resource_specs[resource_id]
+    if (
+        runtime.program.dynamic_resource_scaling_version is not None
+        and spec.quantity_kind == "discrete_stack"
+        and (
+            delta != delta.to_integral_value()
+            or updated != updated.to_integral_value()
+        )
+    ):
+        raise _OperationFailure("MECHANIC_STACK_RESOURCE_AMOUNT_INVALID", operation_id)
     if updated < 0 or (spec.cap is not None and updated > Decimal(str(spec.cap))):
         raise _OperationFailure("MECHANIC_RESOURCE_OUT_OF_RANGE", operation_id)
     runtime.resources[resource_id] = updated
@@ -1167,6 +1669,9 @@ def _snapshot_runtime(runtime):
         "effects": deepcopy(runtime.effects),
         "used_rule_sources": set(runtime.used_rule_sources),
         "used_effects": set(runtime.used_effects),
+        "spend_receipts": runtime.spend_receipts,
+        "spend_outcomes": runtime.spend_outcomes,
+        "damage_intents": runtime.damage_intents,
         "schedule_order": runtime.schedule_order,
     })
 
@@ -1223,6 +1728,7 @@ def _event_trace(event, status, **details):
         "sequence": event.sequence,
         "derived_depth": event.derived_depth,
         "source": event.source.model_dump(mode="json"),
+        **({"damage_application": event.damage_application.model_dump(mode="json")} if event.damage_application else {}),
         "provenance_status": event.provenance_status,
         "evidence_status": event.evidence_status,
         "resource_deltas": {key: float(value) for key, value in event.resource_deltas.items()},
@@ -1232,10 +1738,17 @@ def _event_trace(event, status, **details):
 
 
 class _OperationFailure(Exception):
-    def __init__(self, reason_code: str, operation_id: str):
+    def __init__(
+        self,
+        reason_code: str,
+        operation_id: str,
+        *,
+        spend_attempt_key: tuple[str, str, str, str | None, str] | None = None,
+    ):
         super().__init__(reason_code)
         self.reason_code = reason_code
         self.operation_id = operation_id
+        self.spend_attempt_key = spend_attempt_key
 
 
 __all__ = ["MechanicProgramExecutionError", "interpret_mechanic_program"]

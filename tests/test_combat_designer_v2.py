@@ -41,6 +41,7 @@ from character_intelligence.combat_skillkit_creative_ir import (
     CombatAuthoringDraftV1,
     CombatAuthoringNumericIRV1,
     COMBAT_SKILLKIT_CONCEPT_IR_V2,
+    COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2,
     COMBAT_SKILLKIT_NUMERIC_IR_V2,
     COMBAT_SKILLKIT_SKILL_IR_V2,
     COMBAT_SKILLKIT_AUTHORING_IR_V1,
@@ -50,6 +51,7 @@ from character_intelligence.combat_skillkit_creative_ir import (
     bind_authoring_mechanic_program,
     bind_authoring_typed_states,
     compile_creative_ir_to_skillkit_v2,
+    extract_authoring_draft,
 )
 from combat_semantics.mechanic_ir import MechanicProgramProposalV1
 from character_intelligence.combat_numeric_references import build_authoring_numeric_catalog
@@ -214,7 +216,10 @@ def _authoring_finalization_app(tmp_path: Path, *, executable_program: bool = Fa
             "purpose": "验证 E 输入后可创建状态。",
             "lifecycle": "persistent",
         })
-        draft.states = ["ready · 准备 · E 输入后建立。"]
+        draft.states = extract_authoring_draft(
+            {"states": [typed_state.model_dump(mode="json")]},
+            run_id,
+        ).states
         draft = bind_authoring_typed_states(draft, [typed_state])
         program = MechanicProgramProposalV1.model_validate({
             "states": [{"state_id": "ready", "state_type": "qualification"}],
@@ -371,9 +376,10 @@ def test_default_world_adapter_is_read_only_and_production_factory_uses_explicit
     default_app = create_app(database_path=tmp_path / "read-only-studio.sqlite3")
     assert default_app.state.combat_designer.world._write_enabled is False
 
-    production_app = create_production_app(
-        database_path=tmp_path / "production-studio.sqlite3"
-    )
+    production_database_path = tmp_path / "production-studio.sqlite3"
+    with PersistenceUnitOfWork(production_database_path):
+        pass
+    production_app = create_production_app(database_path=production_database_path)
     production_adapter = production_app.state.combat_designer.world
     assert production_adapter._write_enabled is True
     assert production_adapter._root == isolated_canon_root.resolve()
@@ -626,13 +632,13 @@ def test_compiled_candidate_uses_existing_skillkit_review_and_becomes_stale_afte
         json={"expected_revision": finalized["revision"], "base_draft": finalized["draft"], "draft": authoring_payload},
     )
     assert updated.status_code == 200
-    evaluated_draft = evaluated["draft"]
+    evaluated_revision = runtime_draft["revision"]
     stale_evaluation = client.post(
         "/api/combat-designer/evaluate",
         json={
             "kit": evaluated["kit"],
             "draft_id": runtime_draft["draft_id"],
-            "expected_revision": evaluated_draft["revision"],
+            "expected_revision": evaluated_revision,
         },
     )
     assert stale_evaluation.status_code == 409
@@ -641,7 +647,7 @@ def test_compiled_candidate_uses_existing_skillkit_review_and_becomes_stale_afte
         stale_write = client.post(
             f"/api/combat-designer/drafts/{runtime_draft['draft_id']}/{operation}",
             json={
-                "expected_revision": evaluated_draft["revision"],
+                "expected_revision": evaluated_revision,
                 "confirmation": "CONFIRM_COMBAT_SKILLKIT_V2_CANON_WRITEBACK",
             },
         )
@@ -700,13 +706,17 @@ def test_runtime_candidate_only_reports_verified_after_real_scenario_replay(tmp_
     kit_with_evidence = copy.deepcopy(runtime_draft["kit"])
     kit_with_evidence["validation_metadata"]["mechanism_scenarios"] = [evidence]
 
-    evaluation = client.post(
-        "/api/combat-designer/evaluate",
+    saved_evidence = client.put(
+        f"/api/combat-designer/drafts/{runtime_draft['draft_id']}",
         json={
-            "kit": kit_with_evidence,
-            "draft_id": runtime_draft["draft_id"],
             "expected_revision": runtime_draft["revision"],
+            "kit": kit_with_evidence,
         },
+    )
+    assert saved_evidence.status_code == 200, saved_evidence.text
+    evaluation = client.post(
+        f"/api/combat-designer/drafts/{runtime_draft['draft_id']}/review",
+        json={"expected_revision": saved_evidence.json()["revision"]},
     )
     assert evaluation.status_code == 200, evaluation.text
     verified = evaluation.json()
@@ -1210,14 +1220,14 @@ def test_stage_b_c_compiler_output_executes_axis_and_c6_events(tmp_path):
     assert c5_result["states"]["axis"]["first_beat_deadline_ms"] == 2500
 
 
-def test_mahiru_ir_tracks_resource_and_state_but_marks_unsupported_timing_features(tmp_path):
+def test_generic_mechanic_trace_tracks_supported_resource_and_state_effects(tmp_path):
     concept = _creative_concept_v2()
     mechanics = _creative_mechanics_v2()
     numeric = _creative_numeric(concept, mechanics)
     kit = compile_creative_ir_to_skillkit_v2(
         concept, mechanics, numeric, base_kit=_creative_base_kit()
     )
-    kit = kit.model_copy(update={"execution_backend": "legacy"})
+    kit = kit.model_copy(update={"execution_backend": "generic"})
     service = CombatSkillKitDesignerApplication(tmp_path / "studio.db")
     events = [
         {"at_ms": 0, "kind": "use_skill", "actor_id": kit.character_id, "skill_id": "basic_attack", "source_action_id": "normal_1", "target_id": "enemy_1"},
@@ -1241,18 +1251,31 @@ def test_mahiru_ir_tracks_resource_and_state_but_marks_unsupported_timing_featur
     })
 
     json.dumps(result, ensure_ascii=False)
-    assert result["status"] == "COMPLETED"
-    assert result["resources"][kit.character_id]["frost_momentum"] == 0
-    assert result["events"][1]["resource_changes"][0]["after"] == 30
-    assert result["events"][3]["state_changes"][0]["operation"] == "create_after_direct_hit"
-    assert any(
-        item["state_id"] == "frost_line" and item["operation"] == "consume_on_direct_hit"
-        for item in result["events"][5]["state_changes"]
-    )
+    assert result["status"] == "COMPLETED_WITH_REJECTIONS"
+    assert all(event.get("outcome") == "ACCEPTED" for event in result["events"])
+    generic = result["generic_mechanic"]
+    assert generic["status"] == "COMPLETED_WITH_GAPS"
+    trace = generic["traces_by_actor"][kit.character_id]
+    assert trace["resources"]["frost_momentum"] == 0
+    assert trace["execution_evidence"]["resource_changes"] == 2
+    assert trace["execution_evidence"]["state_changes"] == 2
+    assert trace["execution_evidence"]["rejected_operations"] == 1
+    resource_deltas = [
+        operation["delta"]
+        for event in trace["events"]
+        for rule in event["rules"]
+        for operation in rule.get("operations", [])
+        if operation.get("resource") == "frost_momentum"
+    ]
+    assert resource_deltas == [30.0, -30.0]
+    assert [effect["effect_type"] for effect in trace["effects"]] == [
+        "state_apply",
+        "state_consume",
+    ]
     execution = kit.validation_metadata["mechanism_execution"]
     assert execution["status"] == "STRUCTURED_NOT_EXECUTABLE"
     assert execution["unsupported_features"] == [
-        "delayed_settlement", "offbeat_timing", "ordered_sampling", "resource_tracking", "state_lifecycle"
+        "delayed_settlement", "offbeat_timing", "ordered_sampling"
     ]
     evaluation = service.evaluate(kit.model_dump(mode="json"))
     mechanism_finding = next(
@@ -1744,7 +1767,11 @@ def test_full_ai_generation_applies_requested_identity_and_complete_skills(tmp_p
     }
     concept = CombatSkillKitConceptIRV2.model_validate(concept_payload)
     mechanics = _creative_mechanics_v2()
-    numeric = _creative_numeric(concept, mechanics)
+    from test_combat_designer_staged_generation import _integrated_numeric_proposal
+
+    from test_combat_designer_staged_generation import _integrated_numeric_proposal
+
+    numeric_proposal = _integrated_numeric_proposal(concept, mechanics)
 
     class CompleteModel:
         calls = 0
@@ -1759,12 +1786,10 @@ def test_full_ai_generation_applies_requested_identity_and_complete_skills(tmp_p
                 assert prompt.response_format == COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1
                 assert "brief" not in prompt.authoring_payload
                 return ModelTurn(structured_output=_legacy_mechanics_as_intent(mechanics.model_dump(mode="python")))
-            assert prompt.response_format == COMBAT_SKILLKIT_NUMERIC_IR_V2
+            assert prompt.response_format == COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2
             assert prompt.authoring_payload["brief"] == "合成突击手：凝霜强袭开服主 C，围绕晶裂设计完整技能组。"
             return ModelTurn(
-                structured_output=json.loads(
-                    json.dumps(numeric.model_dump(mode="python"), default=float)
-                )
+                structured_output=numeric_proposal.model_dump(mode="json")
             )
 
     model = CompleteModel()

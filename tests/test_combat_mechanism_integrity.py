@@ -846,10 +846,12 @@ def test_unverified_drafts_save_reopen_and_writeback_is_denied(tmp_path):
         tmp_path / "isolated.sqlite3", world_adapter=world
     )
     assert restarted.get_draft(saved["draft_id"])["review_state"] == "REVIEW_REQUIRED"
-    review = restarted.evaluate(
-        k.model_dump(mode="json"), draft_id=saved["draft_id"], expected_revision=saved["revision"]
-    )
+    preview = restarted.evaluate(k.model_dump(mode="json"))
+    assert "draft" not in preview
+    assert restarted.get_draft(saved["draft_id"])["revision"] == saved["revision"]
+    review = restarted.persist_review(saved["draft_id"], saved["revision"])
     assert review["review_state"] == "REVIEW_REQUIRED"
+    assert review["draft"]["revision"] == saved["revision"] + 1
     with pytest.raises(WebApplicationError):
         restarted.preview_writeback(
             saved["draft_id"], {"expected_revision": review["draft"]["revision"]}
@@ -1068,9 +1070,10 @@ def test_verified_scenario_persists_across_service_restart(tmp_path):
         tmp_path / "isolated.sqlite3", world_adapter=world
     )
     loaded = restarted.get_draft(saved["draft_id"])
-    result = restarted.evaluate(
-        loaded["kit"], draft_id=saved["draft_id"], expected_revision=loaded["revision"]
-    )
+    preview = restarted.evaluate(loaded["kit"])
+    assert preview["mechanism_verification"]["verified"]
+    assert restarted.get_draft(saved["draft_id"])["revision"] == loaded["revision"]
+    result = restarted.persist_review(saved["draft_id"], loaded["revision"])
     assert result["mechanism_verification"]["verified"]
     assert result["review_state"] == "VALIDATED"
 
@@ -1111,6 +1114,7 @@ def test_historical_validated_record_without_evidence_cannot_writeback(tmp_path)
         unit.combat_skillkit_drafts.save_review(
             saved["draft_id"],
             saved["revision"],
+            payload=saved["kit"],
             review={"status": "PASS"},
             review_state="VALIDATED",
         )

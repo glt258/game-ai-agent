@@ -5,11 +5,12 @@ from __future__ import annotations
 import ipaddress
 from typing import Any
 
-from fastapi import Depends, APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 
 from ..errors import WebApplicationError
 from ..local_access import require_loopback_request
+from ..services.combat_design_guide import read_combat_design_guide
 from ..services.combat_designer import CombatSkillKitDesignerApplication
 
 # INVARIANT: 访问控制挂在 router 级，而不是逐端点手写。
@@ -31,6 +32,16 @@ def list_characters(request: Request) -> dict[str, Any]:
     return _service(request).list_characters()
 
 
+@router.get("/design-guide")
+def get_combat_design_guide() -> dict[str, Any]:
+    return read_combat_design_guide()
+
+
+@router.get("/provider-budget")
+def provider_budget_status(request: Request) -> dict[str, Any]:
+    return _service(request).provider_budget_status()
+
+
 @router.get("/drafts")
 def list_drafts(request: Request) -> dict[str, Any]:
     return _service(request).list_drafts()
@@ -48,6 +59,31 @@ def list_authoring_drafts(character_id: str, request: Request) -> dict[str, Any]
         "character_id": character_id,
         "drafts": _service(request).list_authoring_drafts_for_character(character_id),
     }
+
+
+@router.post("/authoring-drafts")
+def create_authoring_draft(payload: dict[str, Any], request: Request) -> Any:
+    service = _service(request)
+    return service.create_authoring_draft(payload)
+
+
+@router.post("/authoring-drafts/{draft_id}/copy", status_code=201)
+def copy_authoring_draft(draft_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    return _service(request).copy_authoring_draft(draft_id, payload)
+
+
+@router.patch("/authoring-drafts/{draft_id}/name")
+def rename_authoring_draft(draft_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    return _service(request).rename_authoring_draft(draft_id, payload)
+
+
+@router.delete("/authoring-drafts/{draft_id}")
+def delete_authoring_draft(
+    draft_id: str,
+    payload: dict[str, Any],
+    request: Request,
+) -> dict[str, Any]:
+    return _service(request).delete_authoring_draft(draft_id, payload)
 
 
 @router.get("/authoring-drafts/{draft_id}")
@@ -92,13 +128,14 @@ def update_draft(draft_id: str, payload: dict[str, Any], request: Request) -> di
     return _service(request).update_draft(draft_id, payload)
 
 
+@router.post("/drafts/{draft_id}/review")
+def save_draft_review(draft_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    return _service(request).persist_review(draft_id, payload.get("expected_revision"))
+
+
 @router.post("/evaluate")
 def evaluate_kit(payload: dict[str, Any], request: Request) -> dict[str, Any]:
-    return _service(request).evaluate(
-        payload.get("kit"),
-        draft_id=payload.get("draft_id"),
-        expected_revision=payload.get("expected_revision"),
-    )
+    return _service(request).evaluate(payload.get("kit"))
 
 
 @router.post("/simulate")
@@ -117,13 +154,62 @@ def start_ai_generation(payload: dict[str, Any], request: Request) -> dict[str, 
 
 
 @router.get("/ai/generation-runs/latest")
-def latest_ai_generation_run(character_id: str, request: Request) -> dict[str, Any] | None:
-    return _service(request).latest_ai_generation_run(character_id)
+def latest_ai_generation_run(
+    character_id: str, request: Request,
+    generation_contract: str | None = None,
+    authoring_draft_id: str | None = None,
+    source_fingerprint: str | None = None,
+) -> dict[str, Any] | None:
+    return _service(request).latest_ai_generation_run(
+        character_id, generation_contract=generation_contract,
+        authoring_draft_id=authoring_draft_id, source_fingerprint=source_fingerprint,
+    )
+
+
+@router.get("/ai/generation-runs/history")
+def design_first_generation_history(character_id: str, request: Request) -> dict[str, Any]:
+    return {
+        "schema_version": "combat-design-first-history/1.0",
+        "character_id": character_id,
+        "runs": _service(request).list_design_first_generation_history(character_id),
+    }
 
 
 @router.get("/ai/generation-runs/{run_id}")
 def get_ai_generation_run(run_id: str, request: Request) -> dict[str, Any]:
     return _service(request).get_ai_generation_run(run_id)
+
+
+@router.post("/ai/generation-runs/{run_id}/design-first-review")
+def review_design_first_generation_run(
+    run_id: str,
+    payload: dict[str, Any],
+    request: Request,
+) -> dict[str, Any]:
+    return _service(request).review_design_first_generation_run(run_id, payload)
+
+
+@router.post("/ai/generation-runs/{run_id}/recover-authoring-name-attempts")
+def recover_authoring_name_attempts(run_id: str, request: Request) -> dict[str, Any]:
+    return _service(request).recover_authoring_name_attempts(run_id)
+
+
+@router.post("/ai/generation-runs/{run_id}/authoring-draft/candidate-impact")
+def review_v6_candidate_impact(
+    run_id: str,
+    payload: dict[str, Any],
+    request: Request,
+) -> dict[str, Any]:
+    return _service(request).review_v6_candidate_impact(run_id, payload)
+
+
+@router.post("/ai/generation-runs/{run_id}/authoring-draft/apply-candidate")
+def apply_v6_candidate(
+    run_id: str,
+    payload: dict[str, Any],
+    request: Request,
+) -> dict[str, Any]:
+    return _service(request).apply_v6_candidate(run_id, payload)
 
 
 @router.get("/ai/generation-runs/{run_id}/authoring-draft")
@@ -155,6 +241,27 @@ def recover_authoring_draft(run_id: str, payload: dict[str, Any], request: Reque
 @router.post("/ai/generation-runs/{run_id}/authoring-draft/propose-skill")
 def propose_authoring_skill(run_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
     return _service(request).propose_authoring_skill(run_id, payload)
+
+
+@router.post(
+    "/ai/generation-runs/{run_id}/authoring-draft/proposals/{attempt_id}/typed-review"
+)
+def review_v6_skill_revision(
+    run_id: str,
+    attempt_id: str,
+    payload: dict[str, Any],
+    request: Request,
+) -> dict[str, Any]:
+    return _service(request).review_v6_skill_revision(run_id, attempt_id, payload)
+
+
+@router.post("/ai/generation-runs/{run_id}/authoring-draft/propose-mechanic-recovery")
+def propose_authoring_mechanic_recovery(
+    run_id: str,
+    payload: dict[str, Any],
+    request: Request,
+) -> dict[str, Any]:
+    return _service(request).propose_authoring_mechanic_recovery(run_id, payload)
 
 
 @router.post("/ai/generation-runs/{run_id}/authoring-draft/propose-numeric")

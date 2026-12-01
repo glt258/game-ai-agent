@@ -3,28 +3,34 @@
 from __future__ import annotations
 
 import copy
+import difflib
 import hashlib
 import json
+import logging
 import math
 import os
 import re
 import sqlite3
+import traceback
 import unicodedata
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from threading import BoundedSemaphore
+from time import sleep
 from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
 from pydantic import TypeAdapter, ValidationError
+from reference_corpus.repository import CharacterReferenceRepository
 
 from agents.errors import (
     ModelAuthenticationError,
+    ModelCallBudgetExhaustedError,
     ModelConfigurationError,
     ModelContextLimitError,
     ModelError,
@@ -37,6 +43,16 @@ from agents.errors import (
     ModelUnavailableError,
 )
 from agents.model_factory import character_model_from_environment
+from agents.official_character_authoring import (
+    DEFAULT_CORPUS_ROOT,
+    load_reference_grounding,
+)
+from agents.provider_profiles import (
+    DEEPSEEK_OFFICIAL_MODEL_ID,
+    DEEPSEEK_OFFICIAL_PROVIDER_ID,
+    DEEPSEEK_STAGE_B_EXPERIMENT_OPERATION,
+    DEEPSEEK_V4_PRO_MODEL_ID,
+)
 from agents.models import (
     AgentPrompt,
     ConversationMessage,
@@ -44,12 +60,24 @@ from agents.models import (
     NpcCharacterView,
     NpcRuntimeView,
 )
-from agents.reliability import default_invocation_context
+from agents.reliability import (
+    InvocationCancelledError,
+    ProviderAttemptAuditError,
+    TransportAttemptBudgetExceeded,
+    default_invocation_context,
+)
+from agents.response_contracts import (
+    COMBAT_SKILLKIT_DESIGN_FIRST_MARKDOWN_V1,
+    response_contract_for,
+)
 from character_intelligence.combat_mechanic_decisions import (
     active_decision_rules,
     apply_decision,
     bind_accepted_sources,
     build_decision_candidates,
+    decision_target_resolution,
+    decision_resolution_status,
+    reconcile_applied_decisions,
     revise_decision,
 )
 from character_intelligence.combat_numeric_explanations import build_authoring_numeric_explanations
@@ -57,6 +85,18 @@ from character_intelligence.combat_numeric_references import (
     NumericReferenceCatalog,
     build_authoring_numeric_catalog,
     merge_reference_repair,
+)
+from character_intelligence.combat_decision_implementation import assess_decision_implementation
+from character_intelligence.combat_decision_transfer import assess_decision_transfer
+from character_intelligence.combat_mechanic_exploration import (
+    MechanicDirectionSet,
+    MechanicExplorationError,
+    MechanicExplorationPolicy,
+    build_direction_constraint,
+    build_exploration_prompt,
+    exploration_audit,
+    find_duplicate_directions,
+    select_direction,
 )
 from character_intelligence.combat_skillkit_creative_ir import (
     COMBAT_AUTHORING_NAME_IR_V1,
@@ -72,16 +112,22 @@ from character_intelligence.combat_skillkit_creative_ir import (
     COMBAT_SKILLKIT_PROFESSIONS,
     COMBAT_SKILLKIT_ROLE_LABELS,
     COMBAT_SKILLKIT_SKILL_IR_V2,
+    COMBAT_SKILLKIT_SLOT_LABELS,
     COMPACT_OUTPUT_CHARACTER_BUDGETS,
     COMPACT_OUTPUT_TOKEN_BUDGETS,
     MACHINE_EVENT_TO_SKILL_TIMING_INTENT,
     MAX_SKILL_LEVEL,
     OPTIONAL_R_EVENT_LOWERING,
+    Q_AXIS_TIMING_GUIDANCE,
+    AuthoringConstellation,
+    AuthoringDraftSkill,
+    CombatAuthoringSavedDesignPlanV1,
     CombatAuthoringDraftV1,
     CombatAuthoringFinalizationV1,
     CombatAuthoringNameCandidateV1,
     CombatAuthoringNameIRV1,
     CombatAuthoringNameItemV1,
+    AuthoringNumericEntry,
     CombatAuthoringNumericIRV1,
     CombatAuthoringNumericProposalIRV2,
     CombatAuthoringSkillIntentIRV1,
@@ -93,14 +139,19 @@ from character_intelligence.combat_skillkit_creative_ir import (
     CombatSkillKitMechanicIntentIRV1,
     CombatSkillKitMechanicIRV1,
     CombatSkillKitMechanicIRV2,
+    SkillActionIntentIRV1,
+    SkillMechanicIntentIRV1,
     CombatSkillKitNumericIRV1,
     CombatSkillKitNumericIRV2,
+    NumericTargetIR,
     CreativeIRValidationError,
     ResourceSpendActionIRV2,
     SkillActionIRV2,
     SkillMechanicIRV2,
     StateMechanicIRV2,
+    StateIntentIRV1,
     _optional_r_runtime_state_creator,
+    _compile_state_intent,
     authoring_mechanic_program_status,
     authoring_skill_mechanic_status,
     authoring_states_binding_fingerprint,
@@ -109,9 +160,12 @@ from character_intelligence.combat_skillkit_creative_ir import (
     bind_authoring_skill_mechanic,
     bind_authoring_typed_states,
     build_numeric_targets,
+    numeric_action_target_id,
+    stable_mechanic_group_id,
     compile_authoring_skill_intent,
     compile_creative_ir_to_skillkit_v2,
     compile_reactive_damage_mechanic_program,
+    compile_skill_mechanic_intent,
     compile_skillkit_mechanic_intent,
     concept_ir_from_payload,
     conditioned_damage_runtime_contract,
@@ -125,9 +179,12 @@ from character_intelligence.combat_skillkit_creative_ir import (
     numeric_ir_from_payload,
     stage_b_mechanic_contract,
     stage_b_mechanic_intent_contract,
+    stage_b_q_axis_binding_issues,
     validate_mechanics_against_concept,
+    validate_authoring_mechanic_sources,
     validate_numeric_ir_v2,
     validate_stage_b_skill_slots,
+    _raise_intent_paths_for_compiled_errors,
 )
 from character_intelligence.combat_skillkit_v2 import (
     ALL_SKILL_SLOTS,
@@ -147,11 +204,15 @@ from character_intelligence.naming_design import (
     naming_candidate_diagnostics,
     naming_generation_guidance,
 )
+from combat_semantics.damage_intent import (
+    DamageApplicationKey, DamageIntentV1, DamageNumericSourceV1, make_damage_intent,
+)
 from combat_semantics.mechanic_interpreter import (
     MechanicProgramExecutionError,
     interpret_mechanic_program,
 )
 from combat_semantics.mechanic_ir import (
+    DamageApplicationV1,
     MechanicEventV1,
     MechanicFeatureBindingV1,
     MechanicProgramProposalV1,
@@ -164,6 +225,8 @@ from combat_semantics.mechanic_ir import (
 from combat_semantics.mechanic_verification import (
     MechanicExpectationV1,
     content_digest as mechanic_content_digest,
+    record_only_effect_gap,
+    record_only_operation_gap,
     scenario_evidence,
     verify_mechanism,
 )
@@ -172,6 +235,7 @@ from persistence.errors import (
     PersistenceRecordNotFoundError,
     PersistenceWriteConflictError,
 )
+from runtime_paths import resolve_app_data_directory
 
 from ..errors import WebApplicationError, model_invocations_from_error
 from .character_profile_documents import LocalCharacterProfileGuide, profile_text_relevance
@@ -200,21 +264,299 @@ _MAX_COMPACT_CONTEXT_SECTION_BYTES = 3_000
 _CONTEXT_BUDGET_METADATA_KEY = "_combat_designer_context_budget"
 _PROFILE_CONTEXT_METADATA_KEY = "_combat_designer_profile_version"
 _PRIVATE_PROFILE_DOCUMENT_KEY = "_combat_designer_private_profile_document"
+_CURRENT_AUTHORING_DRAFT_SNAPSHOT_KEY = "_combat_designer_current_authoring_draft"
+_AUTHORING_BRIDGE_SCOPE_KEY = "_combat_designer_legacy_v6_bridge"
+_AUTHORING_BRIDGE_SCHEMA_VERSION = "legacy_to_v6_authoring_bridge/1.0"
 _SCENARIO_MECHANIC_EVENT_TYPES = frozenset({
     "resource_changed",
     "state_changed",
     "object_invalidated",
 })
 _ACTIVE_GENERATION_WORKERS = 2
-_STAGED_PIPELINE_VERSION = 4
+_STAGED_PIPELINE_VERSION = 5
+_V6_PIPELINE_VERSION = 6
+_V6_UNIFIED_GENERATION_CONTRACT = "combat_designer_v6_unified"
+_V6_STAGE_B_ONLY_SCOPE = "v6_stage_b_only"
+_V6_STAGE_B_PRO_EXPERIMENT_SCOPE = "v6_stage_b_deepseek_v4_pro_experiment"
+_V6_DESIGN_FIRST_SCOPE = "v6_design_first_markdown_v1"
+_DESIGN_FIRST_REQUEST_TIMEOUT_SECONDS = 120.0
 _AUTO_REPAIR_PIPELINE_VERSION = 4
 _STAGED_PROVIDER_PHASES = frozenset({
     "core_concept",
     "skill_mechanics",
+    "initial_numeric_design",
     "numeric_constellations",
+})
+_AUXILIARY_RUN_PROVIDER_PHASES = frozenset({
+    "authoring_name",
+    "authoring_mechanic_recovery",
+    "authoring_skill",
+    "authoring_numeric",
+    "authoring_constellation",
 })
 _MAX_PROVIDER_CALLS_PER_RUN = 6
 _MAX_PROVIDER_CALLS_PER_STAGE = 2
+_MAX_PROVIDER_TRANSPORT_ATTEMPTS_PER_RUN = 6
+_V6_STAGE_B_PRO_EXPERIMENT_MAX_TRANSPORT_ATTEMPTS = 1
+_PROVIDER_TRANSPORT_BUDGET_SCHEMA = "combat-provider-transport-budget/1.0"
+_AUTO_REPAIR_RESERVATION_MAX_ATTEMPTS = 2
+_AUTO_REPAIR_RESERVATION_RETRY_DELAY_SECONDS = 0.02
+_AUTO_REPAIR_RESERVATION_BUSY_TIMEOUT_MS = 250
+_TERMINAL_GENERATION_STATUSES = frozenset({"SUCCEEDED", "FAILED", "CANCELLED", "INTERRUPTED_UNKNOWN"})
+_TERMINAL_STATUS_DIAGNOSTIC_SCHEMA = "combat-generation-terminal-status/1"
+_MAX_TERMINAL_STATUS_DIAGNOSTIC_BYTES = 16 * 1024
+LOGGER = logging.getLogger(__name__)
+
+
+def _is_sqlite_lock_conflict(error: BaseException) -> bool:
+    """Identify retryable SQLite lock failures without conflating CAS conflicts."""
+
+    if not isinstance(error, sqlite3.OperationalError):
+        return False
+    error_code = getattr(error, "sqlite_errorcode", None)
+    if isinstance(error_code, int):
+        primary_code = error_code & 0xFF
+        return primary_code in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+    return str(error).strip().lower() in {
+        "database is locked",
+        "database table is locked",
+    }
+
+
+def _generation_worker_diagnostic_path() -> Path:
+    """Return the private local record path for worker errors not saved in SQLite."""
+
+    return resolve_app_data_directory() / "diagnostics" / "combat-generation-worker-errors.jsonl"
+
+
+def _generation_terminal_status_diagnostic_path(run_id: str) -> Path:
+    """Return the bounded, per-Run status evidence file path."""
+
+    run_key = hashlib.sha256(run_id.encode("utf-8")).hexdigest()
+    return (
+        resolve_app_data_directory()
+        / "diagnostics"
+        / "combat-generation-terminal-status"
+        / f"{run_key}.json"
+    )
+
+
+def _write_generation_terminal_status_diagnostic(record: Mapping[str, Any]) -> bool:
+    """Atomically persist a content-free status record for one exact Run."""
+
+    run_id = record.get("run_id")
+    diagnostic_reference = record.get("diagnostic_reference")
+    if not isinstance(run_id, str) or not run_id or not isinstance(diagnostic_reference, str):
+        return False
+
+    temporary_path: Path | None = None
+    try:
+        encoded = json.dumps(dict(record), ensure_ascii=True, separators=(",", ":"))
+        encoded_bytes = encoded.encode("utf-8")
+        if len(encoded_bytes) > _MAX_TERMINAL_STATUS_DIAGNOSTIC_BYTES:
+            LOGGER.error(
+                "combat_generation_terminal_status_record_too_large reference=%s run_id=%s",
+                diagnostic_reference,
+                run_id,
+            )
+            return False
+
+        path = _generation_terminal_status_diagnostic_path(run_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Keep the temporary basename short so isolated AppData roots near the
+        # Windows legacy path limit can still use the same-directory rename.
+        temporary_path = path.parent / f".{uuid4().hex}.tmp"
+        with temporary_path.open("xb") as stream:
+            stream.write(encoded_bytes)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary_path, path)
+        return True
+    except (OSError, TypeError, ValueError) as error:
+        LOGGER.error(
+            "combat_generation_terminal_status_record_persist_failed reference=%s run_id=%s exception_type=%s",
+            diagnostic_reference,
+            run_id,
+            type(error).__name__,
+        )
+        return False
+    finally:
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError as error:
+                LOGGER.error(
+                    "combat_generation_terminal_status_temp_cleanup_failed reference=%s run_id=%s exception_type=%s",
+                    diagnostic_reference,
+                    run_id,
+                    type(error).__name__,
+                )
+
+
+def _read_generation_terminal_status_diagnostic(run: Any) -> tuple[dict[str, Any] | None, str]:
+    """Read one bounded status record and bind it to the exact stored Run revision."""
+
+    path = _generation_terminal_status_diagnostic_path(run.run_id)
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError:
+        return None, "MISSING"
+    except OSError:
+        return None, "UNREADABLE"
+    if size > _MAX_TERMINAL_STATUS_DIAGNOSTIC_BYTES:
+        return None, "INVALID"
+
+    try:
+        raw_record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None, "INVALID"
+    if not isinstance(raw_record, Mapping):
+        return None, "INVALID"
+
+    run_id = raw_record.get("run_id")
+    diagnostic_reference = raw_record.get("diagnostic_reference")
+    persisted_status = raw_record.get("persisted_status")
+    persisted_revision = raw_record.get("persisted_revision")
+    stage = raw_record.get("stage")
+    if (
+        raw_record.get("schema_version") != _TERMINAL_STATUS_DIAGNOSTIC_SCHEMA
+        or run_id != run.run_id
+        or not isinstance(diagnostic_reference, str)
+        or not re.fullmatch(r"[0-9a-f]{32}", diagnostic_reference)
+        or raw_record.get("terminalization_outcome") != "TERMINAL_WRITE_FAILED"
+        or raw_record.get("terminal_status") != "UNKNOWN"
+        or raw_record.get("effective_status") != "INTERRUPTED_UNKNOWN"
+        or raw_record.get("terminal_state_persisted") is not False
+        or not isinstance(persisted_status, str)
+        or persisted_status not in {"QUEUED", "RUNNING"}
+        or isinstance(persisted_revision, bool)
+        or not isinstance(persisted_revision, int)
+        or persisted_revision < 0
+        or not isinstance(stage, str)
+        or not stage
+    ):
+        return None, "INVALID"
+
+    provider_attempt_id = raw_record.get("provider_attempt_id")
+    if provider_attempt_id is not None:
+        persisted_attempt_ids = {
+            audit.get("attempt_id")
+            for audit in run.audits
+            if isinstance(audit, Mapping) and audit.get("stage") == stage
+        }
+        if not isinstance(provider_attempt_id, str) or provider_attempt_id not in persisted_attempt_ids:
+            return None, "STALE"
+
+    safe_record = {
+        "diagnostic_reference": diagnostic_reference,
+        "terminal_write_attempt_id": diagnostic_reference,
+        "provider_attempt_id": provider_attempt_id,
+        "stage": stage,
+        "reason_code": "UNHANDLED_GENERATION_WORKER_EXCEPTION",
+        "persisted_status": persisted_status,
+        "persisted_revision": persisted_revision,
+        "terminal_write_exception_type": (
+            raw_record.get("terminal_write_exception_type")
+            if isinstance(raw_record.get("terminal_write_exception_type"), str)
+            and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", raw_record["terminal_write_exception_type"])
+            else None
+        ),
+        "terminal_state_persisted": False,
+        "terminalization_outcome": "TERMINAL_WRITE_FAILED",
+    }
+
+    if run.status in _TERMINAL_GENERATION_STATUSES:
+        return safe_record, "SUPERSEDED_BY_DATABASE_TERMINAL"
+    if (
+        persisted_status != run.status
+        or persisted_revision != run.revision
+        or stage != run.current_stage
+        or raw_record.get("persisted_updated_at") != run.updated_at
+    ):
+        return safe_record, "STALE"
+    return safe_record, "MATCHED"
+
+
+def _generation_run_status_projection(run: Any) -> dict[str, Any]:
+    """Expose persisted and effective status without allowing old evidence to win."""
+
+    persisted_status = run.status
+    effective_status = persisted_status
+    persisted_stage_status = dict(run.stage_status)
+    effective_stage_status = dict(run.stage_status)
+    diagnostic, diagnostic_status = _read_generation_terminal_status_diagnostic(run)
+    evidence: dict[str, Any] = {
+        "schema_version": "combat-generation-status-evidence/1",
+        "run_id": run.run_id,
+        "source": "DATABASE",
+        "confidence": "AUTHORITATIVE" if persisted_status in _TERMINAL_GENERATION_STATUSES else "PERSISTED_ONLY",
+        "diagnostic_status": diagnostic_status,
+        "persisted_status": persisted_status,
+        "effective_status": persisted_status,
+        "persisted_revision": run.revision,
+        "database_updated_at": run.updated_at,
+        "database_terminal_state_exists": persisted_status in _TERMINAL_GENERATION_STATUSES,
+        "terminal_state_persisted": persisted_status in _TERMINAL_GENERATION_STATUSES,
+    }
+    if diagnostic is not None:
+        evidence["terminal_failure_diagnostic"] = diagnostic
+
+    if diagnostic_status == "MATCHED" and diagnostic is not None:
+        effective_status = "INTERRUPTED_UNKNOWN"
+        if run.current_stage:
+            effective_stage_status[run.current_stage] = "INTERRUPTED_UNKNOWN"
+        evidence.update({
+            "source": "TERMINAL_WRITE_DIAGNOSTIC",
+            "confidence": "VERIFIED",
+            "effective_status": effective_status,
+            "database_terminal_state_exists": False,
+            "terminal_state_persisted": False,
+        })
+    elif diagnostic_status in {"INVALID", "UNREADABLE"} and persisted_status not in _TERMINAL_GENERATION_STATUSES:
+        evidence["confidence"] = "UNCONFIRMED"
+
+    return {
+        "status": effective_status,
+        "persisted_status": persisted_status,
+        "effective_status": effective_status,
+        "persisted_stage_status": persisted_stage_status,
+        "stage_status": effective_stage_status,
+        "status_evidence": evidence,
+    }
+
+
+def _write_generation_worker_diagnostic(record: Mapping[str, Any]) -> None:
+    """Persist only the fixed, content-free worker failure record."""
+
+    encoded = json.dumps(dict(record), ensure_ascii=True, separators=(",", ":"))
+    try:
+        path = _generation_worker_diagnostic_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8", newline="\n") as stream:
+            stream.write(encoded + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+    except OSError as error:
+        LOGGER.error(
+            "combat_generation_worker_diagnostic_persist_failed reference=%s run_id=%s exception_type=%s",
+            record.get("diagnostic_reference"),
+            record.get("run_id"),
+            type(error).__name__,
+        )
+        return
+    LOGGER.error("combat_generation_worker_failure %s", encoded)
+
+
+def _latest_generation_stage_attempt_id(run: Any, stage: str) -> str | None:
+    for audit in reversed(run.audits):
+        if not isinstance(audit, Mapping) or audit.get("stage") != stage:
+            continue
+        attempt_id = audit.get("attempt_id")
+        if isinstance(attempt_id, str) and attempt_id:
+            return attempt_id
+    return None
+
+
 _SKILL_NAME_POLICY_VERSION = "skill-name-no-segments/1"
 _SKILL_NAME_HARD_RULE = "SKILL_NAME_SEGMENTED_STRUCTURE"
 _CONSTELLATION_NAME_POLICY_VERSION = "constellation-name-no-segments/1"
@@ -230,6 +572,705 @@ _SKILL_NAME_HARD_INSTRUCTION = (
     "允许自然长度、口语、意象、幽默和合适的外文，不要求四字，不要求逐字解释机制。"
 )
 _PRODUCT_WORKBENCH_SCOPE = "product_workbench_vnext"
+
+
+def _authoring_current_profile_for_stage_a(
+    run: Any,
+    *,
+    full_redesign: bool = False,
+) -> dict[str, Any]:
+    """Describe current skill labels unless the Brief authorizes full redesign."""
+
+    base = run.base_kit
+    if full_redesign:
+        preserved_references = _explicitly_preserved_skill_references(run)
+        preserved_labels = {
+            slot: {
+                "status": "EXPLICITLY_PRESERVED_BY_CURRENT_BRIEF",
+                "name": item["content"].get("name"),
+            }
+            for slot, item in preserved_references.items()
+        }
+        return {
+            "combat_identity": _confirmed_identity(base),
+            "existing_skill_labels": preserved_labels,
+            "explicitly_preserved_skill_references": preserved_references,
+            "explicitly_preserved_growth_references": _explicitly_preserved_growth_references(run),
+            "authority": "ONLY_EXPLICITLY_PRESERVED_DESIGN_REFERENCES",
+        }
+
+    source_context = run.character_context if isinstance(run.character_context, Mapping) else {}
+    snapshot = source_context.get(_CURRENT_AUTHORING_DRAFT_SNAPSHOT_KEY)
+    content = snapshot.get("content") if isinstance(snapshot, Mapping) else None
+    if not isinstance(content, Mapping):
+        return _compact_kit_for_stage_a(base)
+    skills = content.get("skills")
+    projected = copy.deepcopy(base)
+    projected["skills"] = skills if isinstance(skills, Mapping) else {}
+    return _compact_kit_for_stage_a(projected)
+
+
+def _explicitly_preserved_skill_references(run: Any) -> dict[str, dict[str, Any]]:
+    """Resolve only skill slots the current Brief explicitly asks to preserve."""
+
+    brief = getattr(run, "brief", "")
+    if not isinstance(brief, str) or not brief.strip():
+        return {}
+
+    snapshot = (
+        run.character_context.get(_CURRENT_AUTHORING_DRAFT_SNAPSHOT_KEY)
+        if isinstance(run.character_context, Mapping)
+        else None
+    )
+    draft_content = snapshot.get("content") if isinstance(snapshot, Mapping) else None
+    draft_skills = draft_content.get("skills") if isinstance(draft_content, Mapping) else None
+    draft_skills = draft_skills if isinstance(draft_skills, Mapping) else {}
+    canon_skills = run.base_kit.get("skills")
+    canon_skills = canon_skills if isinstance(canon_skills, Mapping) else {}
+
+    preservation_before = (
+        "保留", "保持", "维持", "沿用", "继续使用", "不改", "不改动", "不变", "不要改", "不要改变",
+    )
+    negated_preservation = re.compile(
+        r"(?:不|未|无|无需|避免|禁止)(?:再|要|想|必|能|可|需|需要|要求|允许|希望)?\s*$"
+    )
+    slot_aliases = {
+        "basic_attack": ("普通攻击", "普攻"),
+        "passive": ("被动技能", "被动"),
+        "e": ("E 技能", "E技能", "E"),
+        "q": ("Q 技能", "Q技能", "Q"),
+        "support": ("Support 技能", "Support技能", "支援技能", "援护技能"),
+        "r": ("R 技能", "R技能", "R"),
+    }
+
+    explicitly_preserved: set[str] = set()
+    for slot in COMBAT_SKILLKIT_SLOT_LABELS:
+        source_skill = draft_skills.get(slot)
+        if not isinstance(source_skill, Mapping):
+            source_skill = canon_skills.get(slot)
+        terms = list(slot_aliases.get(slot, (COMBAT_SKILLKIT_SLOT_LABELS[slot],)))
+        name = source_skill.get("name") if isinstance(source_skill, Mapping) else None
+        if isinstance(name, str) and name.strip():
+            terms.append(name.strip())
+
+        for term in dict.fromkeys(terms):
+            if term in {"E", "Q", "R"}:
+                term_pattern = rf"(?<![A-Za-z]){term}(?:\s*技能)?(?![A-Za-z])"
+            else:
+                term_pattern = re.escape(term)
+            patterns = (
+                re.compile(
+                    rf"(?:保留|保持|维持|沿用|继续使用|不改(?:动)?|不变|不要改(?:动)?|不要改变)"
+                    rf"\s*(?:(?:现有|当前|原有|原来的|目前|该|这个)(?:的)?\s*)?{term_pattern}"
+                ),
+                re.compile(
+                    rf"{term_pattern}\s*(?:的)?\s*(?:机制|设计|内容)?"
+                    rf"\s*(?:保留|保持|维持|沿用|不改(?:动)?|不变|原样)"
+                ),
+            )
+            if any(
+                (match := pattern.search(brief)) is not None
+                and negated_preservation.search(brief[max(0, match.start() - 12):match.start()]) is None
+                for pattern in patterns
+            ):
+                explicitly_preserved.add(slot)
+                break
+
+    references: dict[str, dict[str, Any]] = {}
+    for slot in COMBAT_SKILLKIT_SLOT_LABELS:
+        if slot not in explicitly_preserved:
+            continue
+        draft_skill = draft_skills.get(slot)
+        if isinstance(draft_skill, Mapping):
+            skill = draft_skill
+            source = "USER_SAVED_AUTHORING_DRAFT"
+        else:
+            skill = canon_skills.get(slot)
+            source = "PROJECT_CANON_SKILLKIT"
+        if not isinstance(skill, Mapping):
+            continue
+        projection = _design_first_draft_reference(
+            {"skills": {slot: skill}},
+            current_brief="",
+        )
+        projected_skill = projection["skills"].get(slot)
+        if isinstance(projected_skill, Mapping):
+            references[slot] = {
+                "source": source,
+                "content": copy.deepcopy(dict(projected_skill)),
+            }
+    return references
+
+
+def _explicitly_preserved_growth_references(run: Any) -> dict[str, dict[str, Any]]:
+    """Project only C1-C6 entries explicitly kept by the current Brief."""
+
+    brief = getattr(run, "brief", "")
+    if not isinstance(brief, str) or not brief.strip():
+        return {}
+    context = run.character_context if isinstance(run.character_context, Mapping) else {}
+    snapshot = context.get(_CURRENT_AUTHORING_DRAFT_SNAPSHOT_KEY)
+    draft_content = snapshot.get("content") if isinstance(snapshot, Mapping) else None
+    draft_growth = draft_content.get("constellations") if isinstance(draft_content, Mapping) else None
+    draft_growth = draft_growth if isinstance(draft_growth, list) else []
+    canon_growth = run.base_kit.get("constellations")
+    canon_growth = canon_growth if isinstance(canon_growth, list) else []
+    negated_preservation = re.compile(
+        r"(?:不|未|无|无需|避免|禁止)(?:再|要|想|必|能|可|需|需要|要求|允许|希望)?\s*$"
+    )
+    preserve_before = re.compile(
+        r"(?:保留|保持|维持|沿用|继续使用|不改(?:动)?|不变|不要改(?:动)?|不要改变)"
+        r"\s*(?:(?:现有|当前|原有|原来的|目前|该|这个)(?:的)?\s*)?$"
+    )
+    preserve_after = re.compile(
+        r"\s*(?:的)?\s*(?:机制|效果|设计|内容)?"
+        r"\s*(?:保留|保持|维持|沿用|不改(?:动)?|不变|原样)"
+    )
+
+    references: dict[str, dict[str, Any]] = {}
+    for constellation_id in (f"C{index}" for index in range(1, 7)):
+        identifier_pattern = re.compile(
+            rf"(?<![A-Za-z0-9]){constellation_id}(?!\d)",
+            flags=re.IGNORECASE,
+        )
+        explicitly_preserved = False
+        for match in identifier_pattern.finditer(brief):
+            prefix = brief[max(0, match.start() - 12):match.start()]
+            suffix = brief[match.end():match.end() + 20]
+            before_match = preserve_before.search(prefix)
+            after_match = preserve_after.match(suffix)
+            if before_match is not None:
+                cue_start = match.start() - len(prefix) + before_match.start()
+                negation_prefix = brief[max(0, cue_start - 12):cue_start]
+                if negated_preservation.search(negation_prefix):
+                    continue
+                explicitly_preserved = True
+                break
+            if after_match is not None:
+                negation_prefix = brief[max(0, match.start() - 12):match.start()]
+                if negated_preservation.search(negation_prefix):
+                    continue
+                explicitly_preserved = True
+                break
+        if not explicitly_preserved:
+            continue
+
+        draft_item = next(
+            (item for item in draft_growth if isinstance(item, Mapping) and item.get("id") == constellation_id),
+            None,
+        )
+        canon_item = next(
+            (item for item in canon_growth if isinstance(item, Mapping) and item.get("id") == constellation_id),
+            None,
+        )
+        source_item = draft_item or canon_item
+        if not isinstance(source_item, Mapping):
+            continue
+        content = {
+            key: value.strip()[:800]
+            for key in ("id", "name", "effect")
+            if isinstance((value := source_item.get(key)), str) and value.strip()
+        }
+        if content:
+            references[constellation_id] = {
+                "source": (
+                    "USER_SAVED_AUTHORING_DRAFT"
+                    if draft_item is not None
+                    else "PROJECT_CANON_SKILLKIT"
+                ),
+                "content": content,
+            }
+    return references
+
+
+def _authoring_bridge_scope(run: Any) -> dict[str, Any] | None:
+    context = run.character_context if isinstance(run.character_context, Mapping) else {}
+    value = context.get(_AUTHORING_BRIDGE_SCOPE_KEY)
+    if value is None:
+        return None
+    if (
+        not isinstance(value, Mapping)
+        or value.get("schema_version") != _AUTHORING_BRIDGE_SCHEMA_VERSION
+        or not isinstance(value.get("draft_id"), str)
+        or isinstance(value.get("revision"), bool)
+        or not isinstance(value.get("revision"), int)
+        or not isinstance(value.get("source_content_fingerprint"), str)
+        or not isinstance(value.get("allowed_skill_slots"), list)
+        or not value["allowed_skill_slots"]
+        or any(not isinstance(slot, str) or slot not in ALL_SKILL_SLOTS for slot in value["allowed_skill_slots"])
+        or len(value["allowed_skill_slots"]) != len(set(value["allowed_skill_slots"]))
+    ):
+        raise WebApplicationError(
+            "COMBAT_V6_AUTHORING_BRIDGE_INVALID",
+            "历史草稿桥接范围记录无法验证；生成任务保持隔离，没有写入 Draft。",
+            status_code=409,
+            stage="v6_candidate_review",
+            retryable=False,
+        )
+    draft_snapshot = context.get(_CURRENT_AUTHORING_DRAFT_SNAPSHOT_KEY)
+    snapshot_content = draft_snapshot.get("content") if isinstance(draft_snapshot, Mapping) else None
+    snapshot_numeric = draft_snapshot.get("numeric_values") if isinstance(draft_snapshot, Mapping) else None
+    snapshot_coverage = draft_snapshot.get("numeric_target_coverage") if isinstance(draft_snapshot, Mapping) else None
+    catalog_digest = snapshot_coverage.get("catalog_digest") if isinstance(snapshot_coverage, Mapping) else None
+    fingerprint_payload = {"content": snapshot_content, "numeric_values": snapshot_numeric}
+    if value.get("numeric_target_catalog_digest") is not None:
+        fingerprint_payload["numeric_target_catalog_digest"] = catalog_digest
+    if (
+        not isinstance(draft_snapshot, Mapping)
+        or draft_snapshot.get("draft_id") != value["draft_id"]
+        or draft_snapshot.get("revision") != value["revision"]
+        or not isinstance(snapshot_content, Mapping)
+        or not isinstance(snapshot_numeric, list)
+        or (
+            value.get("numeric_target_catalog_digest") is not None
+            and value.get("numeric_target_catalog_digest") != catalog_digest
+        )
+        or _content_sha256(fingerprint_payload)
+        != value["source_content_fingerprint"]
+    ):
+        raise WebApplicationError(
+            "COMBAT_V6_AUTHORING_BRIDGE_SOURCE_MISMATCH",
+            "历史草稿桥接来源快照与 V6 Run 绑定不一致；候选不能进入采纳。",
+            status_code=409,
+            stage="v6_candidate_review",
+            retryable=False,
+        )
+    return dict(value)
+
+
+def _authoring_bridge_current_skill_payloads(run: Any) -> Mapping[str, Any] | None:
+    """Return the revision-bound saved skills used to resolve shared target owners."""
+
+    bridge_scope = _authoring_bridge_scope(run)
+    if bridge_scope is None:
+        return None
+    context = run.character_context if isinstance(run.character_context, Mapping) else {}
+    snapshot = context.get(_CURRENT_AUTHORING_DRAFT_SNAPSHOT_KEY)
+    content = snapshot.get("content") if isinstance(snapshot, Mapping) else None
+    skills = content.get("skills") if isinstance(content, Mapping) else None
+    if not isinstance(skills, Mapping):
+        raise WebApplicationError(
+            "COMBAT_V6_AUTHORING_BRIDGE_INVALID",
+            "历史 Draft 技能快照无法用于核对 Numeric Target 依赖；候选保持隔离。",
+            status_code=409,
+            stage="v6_candidate_review",
+            retryable=False,
+        )
+    return skills
+
+
+def _authoring_draft_numeric_target_owners(
+    draft: CombatAuthoringDraftV1,
+    target: Mapping[str, Any],
+    catalog: NumericReferenceCatalog,
+    concept: CombatSkillKitConceptIRV1 | CombatSkillKitConceptIRV2 | None,
+) -> set[str]:
+    """Resolve a saved target's owning slots from its typed source relations."""
+
+    owners: set[str] = set()
+    direct_slot = target.get("skill_slot") or target.get("growth_skill_slot")
+    if isinstance(direct_slot, str) and direct_slot in ALL_SKILL_SLOTS:
+        owners.add(direct_slot)
+
+    field_path = target.get("field_path")
+    path_parts = field_path.split(".") if isinstance(field_path, str) else []
+    if len(path_parts) > 1 and path_parts[0] == "skills" and path_parts[1] in ALL_SKILL_SLOTS:
+        owners.add(path_parts[1])
+
+    if len(path_parts) > 1 and path_parts[0] == "resources":
+        resource_id = path_parts[1]
+        if concept is not None:
+            resource = next((item for item in concept.resources if item.resource_id == resource_id), None)
+            if resource is not None:
+                owners.update(slot for slot in (*resource.gained_by_slots, *resource.spent_by_slots) if slot in ALL_SKILL_SLOTS)
+        for slot, skill in draft.skills.items():
+            if slot not in ALL_SKILL_SLOTS or authoring_skill_mechanic_status(skill) != "CURRENT":
+                continue
+            if ("resource", resource_id) in _v6_typed_skill_references(skill):
+                owners.add(slot)
+
+    if len(path_parts) > 1 and path_parts[0] == "states":
+        state_id = path_parts[1]
+        for relation in catalog.objects:
+            if relation.get("type") != "state_relations" or relation.get("id") != state_id:
+                continue
+            for item in relation.get("relations", []):
+                slot = item.get("skill_slot") if isinstance(item, Mapping) else None
+                if isinstance(slot, str) and slot in ALL_SKILL_SLOTS:
+                    owners.add(slot)
+        for slot, skill in draft.skills.items():
+            if slot not in ALL_SKILL_SLOTS or authoring_skill_mechanic_status(skill) != "CURRENT":
+                continue
+            if ("state", state_id) in _v6_typed_skill_references(skill):
+                owners.add(slot)
+
+    return owners
+
+
+def _authoring_draft_numeric_target_coverage(
+    draft: CombatAuthoringDraftV1,
+    audits: list[Any],
+) -> dict[str, Any]:
+    """Freeze the exact missing targets and source evidence for a V6 bridge Run."""
+
+    catalog = build_authoring_numeric_catalog(draft, audits)
+    coverage_contract = _authoring_numeric_coverage_contract(draft, catalog)
+    required_ids = list(coverage_contract["required_target_ids"])
+    numeric = draft.numeric or CombatAuthoringNumericIRV1()
+    resolved, errors = catalog.resolve(numeric)
+    invalid_authoring_ids = {
+        item.get("authoring_id")
+        for item in errors
+        if isinstance(item.get("authoring_id"), str)
+    }
+    resolved_by_target = {
+        item.target_id: item
+        for item in resolved.values
+        if item.authoring_id not in invalid_authoring_ids and isinstance(item.target_id, str)
+    }
+    invalid_target_issues: dict[str, dict[str, Any]] = {}
+    for issue in errors:
+        target_id = issue.get("target_id")
+        candidates = issue.get("candidate_target_ids")
+        if not isinstance(target_id, str) and isinstance(candidates, list) and len(candidates) == 1:
+            target_id = candidates[0]
+        if isinstance(target_id, str) and target_id in required_ids:
+            invalid_target_issues[target_id] = copy.deepcopy(dict(issue))
+
+    missing_ids = [
+        target_id for target_id in required_ids
+        if target_id not in resolved_by_target and target_id not in invalid_target_issues
+    ]
+    try:
+        concept = concept_ir_from_payload(draft.core_concept or {}) if draft.core_concept else None
+    except (CreativeIRValidationError, ValidationError, TypeError, ValueError):
+        concept = None
+
+    targets: list[dict[str, Any]] = []
+    for target_id in required_ids:
+        target = catalog.targets[target_id]
+        saved = resolved_by_target.get(target_id)
+        owners = _authoring_draft_numeric_target_owners(draft, target, catalog, concept)
+        target_status = (
+            "BOUND"
+            if saved is not None
+            else "INVALID_SAVED_VALUE"
+            if target_id in invalid_target_issues
+            else "MISSING"
+        )
+        calibration_role = (
+            "BALANCE"
+            if target.get("kind") in {"damage", "damage_bonus", "heal", "shield"}
+            and target.get("approved_formula") in {None, "independent_damage"}
+            else "MECHANISM"
+        )
+        targets.append({
+            **copy.deepcopy(dict(target)),
+            "target_id": target_id,
+            "owner_skill_slots": sorted(owners),
+            "calibration_role": calibration_role,
+            "draft_target_status": target_status,
+            "draft_value": str(saved.value) if saved is not None else None,
+            "draft_authoring_id": saved.authoring_id if saved is not None else None,
+            "binding_issue": copy.deepcopy(invalid_target_issues.get(target_id)),
+        })
+
+    return {
+        "schema_version": "authoring_numeric_target_coverage/1",
+        "catalog_digest": catalog.digest,
+        "required_target_ids": required_ids,
+        "resolved_target_ids": sorted(resolved_by_target),
+        "missing_target_ids": missing_ids,
+        "blocked_target_ids": sorted(invalid_target_issues),
+        "targets": targets,
+        "blocking_catalog_gaps": [
+            copy.deepcopy(dict(gap))
+            for gap in catalog.gaps
+            if gap.get("blocking_numeric") is True
+        ],
+    }
+
+
+def _authoring_draft_target_ir(target: Mapping[str, Any]) -> NumericTargetIR:
+    return NumericTargetIR(
+        key=str(target["target_id"]),
+        field_path=str(target["field_path"]),
+        unit=str(target["unit"]),
+        purpose=str(target.get("purpose") or target["target_id"]),
+        growth_scaled=target.get("growth_policy") == "REQUIRED",
+        skill_slot=(target.get("skill_slot") or target.get("growth_skill_slot"))
+        if isinstance(target.get("skill_slot") or target.get("growth_skill_slot"), str)
+        else None,
+        calibration_role=target.get("calibration_role", "MECHANISM"),
+    )
+
+
+def _integrated_numeric_target_inventory(
+    run: Any,
+    concept: CombatSkillKitConceptIRV1 | CombatSkillKitConceptIRV2,
+    mechanics: CombatSkillKitMechanicIRV1 | CombatSkillKitMechanicIRV2,
+) -> tuple[list[NumericTargetIR], set[str], dict[str, str], dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Combine candidate targets with safe, revision-bound gaps from a bridged Draft."""
+
+    candidate_targets = build_numeric_targets(concept, mechanics)
+    targets_by_id = {target.key: target for target in candidate_targets}
+    candidate_target_ids = set(targets_by_id)
+    target_origins = {target_id: "CANDIDATE" for target_id in candidate_target_ids}
+    draft_targets_by_id: dict[str, dict[str, Any]] = {}
+    out_of_scope: list[dict[str, Any]] = []
+
+    bridge_scope = _authoring_bridge_scope(run)
+    if bridge_scope is None:
+        return candidate_targets, candidate_target_ids, target_origins, draft_targets_by_id, out_of_scope
+
+    context = run.character_context if isinstance(run.character_context, Mapping) else {}
+    snapshot = context.get(_CURRENT_AUTHORING_DRAFT_SNAPSHOT_KEY)
+    coverage = snapshot.get("numeric_target_coverage") if isinstance(snapshot, Mapping) else None
+    if not isinstance(coverage, Mapping):
+        raise WebApplicationError(
+            "COMBAT_V6_AUTHORING_BRIDGE_INVALID",
+            "所选 Draft 缺少可验证的数值目标快照；候选保持隔离。",
+            status_code=409,
+            stage="v6_candidate_review",
+            retryable=False,
+        )
+
+    allowed_slots = set(bridge_scope["allowed_skill_slots"])
+    current_skills = _authoring_bridge_current_skill_payloads(run)
+    scoped_candidate_ids = _authoring_bridge_numeric_target_ids(
+        bridge_scope["allowed_skill_slots"],
+        concept if isinstance(concept, CombatSkillKitConceptIRV2) else concept,
+        mechanics if isinstance(mechanics, CombatSkillKitMechanicIRV2) else mechanics,
+        current_skills=current_skills,
+    ) if isinstance(concept, CombatSkillKitConceptIRV2) and isinstance(mechanics, CombatSkillKitMechanicIRV2) else set()
+    preserved_candidate_ids = _authoring_bridge_preserved_numeric_ids(run, scoped_candidate_ids)
+    allowed_candidate_ids = scoped_candidate_ids - preserved_candidate_ids
+
+    raw_targets = coverage.get("targets")
+    if not isinstance(raw_targets, list):
+        raise WebApplicationError(
+            "COMBAT_V6_AUTHORING_BRIDGE_INVALID",
+            "所选 Draft 的数值目标清单无法验证；候选保持隔离。",
+            status_code=409,
+            stage="v6_candidate_review",
+            retryable=False,
+        )
+    for raw_target in raw_targets:
+        if not isinstance(raw_target, Mapping) or raw_target.get("draft_target_status") != "MISSING":
+            continue
+        target_id = raw_target.get("target_id")
+        owners_value = raw_target.get("owner_skill_slots")
+        owners = set(owners_value) if isinstance(owners_value, list) else set()
+        if not isinstance(target_id, str):
+            continue
+        if not owners:
+            out_of_scope.append({
+                "target_id": target_id,
+                "reason_code": "TARGET_OWNER_UNRESOLVED",
+                "required_skill_slots": [],
+                "missing_skill_slots": [],
+                "source_path": raw_target.get("field_path"),
+            })
+            continue
+        if not owners.issubset(allowed_slots):
+            out_of_scope.append({
+                "target_id": target_id,
+                "reason_code": "SKILL_DEPENDENCY_OUTSIDE_SCOPE",
+                "required_skill_slots": sorted(owners),
+                "missing_skill_slots": sorted(owners - allowed_slots),
+                "source_path": raw_target.get("field_path"),
+            })
+            continue
+
+        try:
+            target_ir = _authoring_draft_target_ir(raw_target)
+        except (KeyError, TypeError, ValueError):
+            out_of_scope.append({
+                "target_id": target_id,
+                "reason_code": "DRAFT_TARGET_CONTRACT_INVALID",
+                "required_skill_slots": sorted(owners),
+                "missing_skill_slots": [],
+                "source_path": raw_target.get("field_path"),
+            })
+            continue
+
+        existing = targets_by_id.get(target_id)
+        if existing is not None and (existing.field_path != target_ir.field_path or existing.unit != target_ir.unit):
+            out_of_scope.append({
+                "target_id": target_id,
+                "reason_code": "TARGET_ID_SOURCE_CONFLICT",
+                "required_skill_slots": sorted(owners),
+                "missing_skill_slots": [],
+                "source_path": target_ir.field_path,
+                "candidate_source_path": existing.field_path,
+            })
+            continue
+
+        targets_by_id[target_id] = target_ir
+        target_origins[target_id] = "CURRENT_DRAFT"
+        draft_targets_by_id[target_id] = copy.deepcopy(dict(raw_target))
+
+    targets = list(targets_by_id.values())
+    if len(targets_by_id) > 74:
+        raise CreativeIRValidationError("NUMERIC_TARGET_LIMIT_EXCEEDED", ["numeric_targets"])
+    return targets, candidate_target_ids, target_origins, draft_targets_by_id, out_of_scope
+
+
+def _integrated_numeric_target_prompt_values(
+    targets: list[NumericTargetIR],
+    *,
+    growth_curve_id: str | None,
+    target_origins: Mapping[str, str],
+    draft_targets_by_id: Mapping[str, Mapping[str, Any]],
+    required_target_ids: set[str],
+    in_scope_target_ids: set[str] | None,
+    preserved_target_ids: set[str],
+) -> list[dict[str, Any]]:
+    values: list[dict[str, Any]] = []
+    for target in targets:
+        origin = target_origins[target.key]
+        value = {
+            **target.as_prompt_value(
+                default_growth_curve_id=growth_curve_id,
+                include_calibration_role=True,
+            ),
+            "growth_scaled": target.growth_scaled,
+            "target_origin": origin,
+            "target_requirement": (
+                "OPTIONAL_CURRENT_DRAFT"
+                if origin == "CURRENT_DRAFT" and target.key not in required_target_ids
+                else "REQUIRED"
+            ),
+        }
+        current_target = draft_targets_by_id.get(target.key)
+        if current_target is not None:
+            value["current_draft_source"] = {
+                "target_id": target.key,
+                "field_path": current_target["field_path"],
+                "source_fingerprint": current_target["source_fingerprint"],
+                "purpose": current_target.get("purpose"),
+                "kind": current_target.get("kind"),
+                "skill_slot": current_target.get("skill_slot"),
+                "constellation_id": current_target.get("constellation_id"),
+                "owner_skill_slots": current_target["owner_skill_slots"],
+                "approved_formula": current_target.get("approved_formula"),
+                "semantic_role": current_target.get("semantic_role"),
+                "numeric_semantics": current_target.get("numeric_semantics"),
+                "approved_sources": current_target.get("approved_sources"),
+                "state_relations": current_target.get("state_relations"),
+                "action_kind": current_target.get("action_kind"),
+                "machine_event": current_target.get("machine_event"),
+                "trigger_text": current_target.get("trigger_text"),
+                "reference_id": current_target.get("reference_id"),
+                "resource_id": current_target.get("resource_id"),
+                "state_id": current_target.get("state_id"),
+            }
+        if in_scope_target_ids is not None:
+            value["bridge_acceptance_scope"] = (
+                "PRESERVE_CURRENT"
+                if target.key in preserved_target_ids
+                else "IN_SCOPE"
+                if target.key in in_scope_target_ids
+                else "CONTEXT_ONLY"
+            )
+        values.append(value)
+    return values
+
+
+def _authoring_bridge_preserved_numeric_ids(
+    run: Any,
+    candidate_target_ids: set[str],
+) -> set[str]:
+    context = run.character_context if isinstance(run.character_context, Mapping) else {}
+    snapshot = context.get(_CURRENT_AUTHORING_DRAFT_SNAPSHOT_KEY)
+    values = snapshot.get("numeric_values") if isinstance(snapshot, Mapping) else None
+    existing_ids = {
+        identifier
+        for item in values or []
+        if isinstance(item, Mapping)
+        for identifier in (item.get("target_id"), item.get("authoring_id"))
+        if isinstance(identifier, str)
+    }
+    return existing_ids & candidate_target_ids
+
+
+def _is_v6_unified_run(run: Any) -> bool:
+    return (
+        run.pipeline_version == _V6_PIPELINE_VERSION
+        and _PRODUCT_WORKBENCH_SCOPE in run.scope
+    )
+
+
+def _is_v6_stage_b_only_run(run: Any) -> bool:
+    return _is_v6_unified_run(run) and _V6_STAGE_B_ONLY_SCOPE in run.scope
+
+
+def _is_design_first_run(run: Any) -> bool:
+    return _is_v6_unified_run(run) and _V6_DESIGN_FIRST_SCOPE in run.scope
+
+
+_FULL_REDESIGN_CUES = (
+    "完全重新设计",
+    "整体重新设计",
+    "全套重新设计",
+    "整套重新设计",
+    "完整重新设计",
+    "重新设计整套",
+    "重新设计全套",
+    "全新设计",
+    "从头设计",
+    "全套重做",
+    "整套重做",
+    "整体重做",
+    "推翻重做",
+)
+_NEGATED_FULL_REDESIGN_PREFIX = re.compile(
+    r"(?:不|未|无|避免|禁止)(?:要|想|再|必|能|可|需|需要|要求|允许|希望|得)?\s*$"
+)
+
+
+def _has_explicit_full_redesign_intent(brief: Any) -> bool:
+    """Recognize only a clear full-redesign request in the current user Brief."""
+
+    if not isinstance(brief, str) or not brief.strip():
+        return False
+    for cue in _FULL_REDESIGN_CUES:
+        start = 0
+        while True:
+            match_at = brief.find(cue, start)
+            if match_at < 0:
+                break
+            prefix = brief[max(0, match_at - 8):match_at]
+            if _NEGATED_FULL_REDESIGN_PREFIX.search(prefix) is None:
+                return True
+            start = match_at + len(cue)
+    return False
+
+
+def _is_explicit_full_redesign_run(run: Any) -> bool:
+    """Scope the override to Design-first runs with an explicit current Brief."""
+
+    return _is_design_first_run(run) and _has_explicit_full_redesign_intent(
+        getattr(run, "brief", None)
+    )
+
+
+def _is_v6_stage_b_pro_experiment_run(run: Any) -> bool:
+    return (
+        _is_v6_stage_b_only_run(run)
+        and _V6_STAGE_B_PRO_EXPERIMENT_SCOPE in run.scope
+        and run.provider == DEEPSEEK_OFFICIAL_PROVIDER_ID
+        and run.model == DEEPSEEK_V4_PRO_MODEL_ID
+    )
+
+
+def _uses_integrated_numeric_design(run: Any) -> bool:
+    return (
+        run.pipeline_version == _STAGED_PIPELINE_VERSION
+        and _PRODUCT_WORKBENCH_SCOPE not in run.scope
+    ) or _is_v6_unified_run(run)
+
+
 _CANON_CONTEXT_KEYS = (
     "summary",
     "identity",
@@ -634,6 +1675,8 @@ def _authoring_numeric_coverage_issues(
     proposed_numeric: CombatAuthoringNumericIRV1 | None = None,
     reference_catalog: NumericReferenceCatalog | None = None,
     include_definition_gaps: bool = True,
+    audits: list[Any] | None = None,
+    include_issue_identity: bool = False,
 ) -> list[dict[str, str]]:
     """Check exact targets, fixed facts and source identities with the shared catalog."""
     catalog = reference_catalog or build_authoring_numeric_catalog(draft)
@@ -641,8 +1684,43 @@ def _authoring_numeric_coverage_issues(
     if proposed_numeric is not None:
         values.update({entry.authoring_id: entry for entry in proposed_numeric.values})
     resolved, errors = catalog.resolve(CombatAuthoringNumericIRV1(values=list(values.values())))
-    issues = [{"field_path": f"numeric.{error['field_path']}", "rule_code": error["rule_code"],
-               "message": f"参数 {error['authoring_id']} 的目标、来源或单位不再合法。"} for error in errors]
+    issues = []
+    for error in errors:
+        authoring_id = error.get("authoring_id", "")
+        target_id = error.get("target_id")
+        label = values.get(authoring_id).label if authoring_id in values else authoring_id
+        message = f"参数 {authoring_id} 的目标、来源或单位不再合法。"
+        decision_context = _decision_numeric_issue_context(
+            draft,
+            audits,
+            error,
+            parameter_label=label,
+        ) if include_issue_identity else None
+        if decision_context:
+            message = decision_context["message"]
+        issue = {
+            "field_path": f"numeric.{error['field_path']}",
+            "rule_code": error["rule_code"],
+            "message": message,
+        }
+        if include_issue_identity:
+            issue.update({"authoring_id": authoring_id, "parameter_label": label})
+            for key in ("target_id", "source_path", "unit"):
+                value = error.get(key)
+                if isinstance(value, str):
+                    issue[key] = value
+            if decision_context:
+                issue["decision_status"] = decision_context.get("decision_status")
+                decision_id = decision_context.get("decision_id")
+                if isinstance(decision_id, str):
+                    issue["decision_id"] = decision_id
+                skill_slot = decision_context.get("decision_skill_slot")
+                if isinstance(skill_slot, str):
+                    issue["decision_skill_slot"] = skill_slot
+                constellation_id = decision_context.get("decision_constellation_id")
+                if isinstance(constellation_id, str):
+                    issue["decision_constellation_id"] = constellation_id
+        issues.append(issue)
     valid = {entry.target_id: entry for entry in resolved.values if entry.target_id and entry.authoring_id not in {error["authoring_id"] for error in errors}}
     missing_actions: dict[tuple[str, str], int] = {}
     for key, target in catalog.targets.items():
@@ -667,6 +1745,92 @@ def _authoring_numeric_coverage_issues(
             if gap.get("blocking_numeric"):
                 issues.append({"field_path": gap["field_path"], "rule_code": "NUMERIC_TARGET_DEFINITION_REQUIRED", "message": gap["message"]})
     return issues
+
+
+def _decision_numeric_issue_context(
+    draft: CombatAuthoringDraftV1,
+    audits: list[Any] | None,
+    issue: Mapping[str, Any],
+    *,
+    parameter_label: str | None = None,
+) -> dict[str, Any] | None:
+    """Build source-bound decision metadata for a numeric diagnostic when known."""
+    target_id = issue.get("target_id")
+    if not isinstance(target_id, str):
+        return None
+    source_path = issue.get("source_path")
+    source_path = source_path if isinstance(source_path, str) else None
+    resolution = decision_target_resolution(draft, audits, target_id)
+    constellation_source = re.match(r"^numeric\.constellations\.(C[1-6])(?:\.|$)", source_path or "")
+    if resolution.get("decision_id") is None and not constellation_source:
+        return None
+    rule = resolution.get("rule")
+    rule = rule if isinstance(rule, Mapping) else {}
+    constellation_id = rule.get("constellation_id")
+    if not isinstance(constellation_id, str) and constellation_source:
+        constellation_id = constellation_source.group(1)
+    skill_slot = rule.get("skill_slot")
+    return {
+        "decision_id": resolution.get("decision_id"),
+        "decision_status": resolution.get("status"),
+        "decision_skill_slot": skill_slot if isinstance(skill_slot, str) else None,
+        "decision_constellation_id": constellation_id if isinstance(constellation_id, str) else None,
+        "message": _decision_target_resolution_message(
+            draft,
+            audits,
+            target_id,
+            parameter_label=parameter_label,
+            source_path=source_path,
+            decision_context=resolution,
+        ),
+    }
+
+
+def _decision_target_resolution_message(
+    draft: CombatAuthoringDraftV1,
+    audits: list[Any] | None,
+    target_id: str,
+    *,
+    parameter_label: str | None = None,
+    source_path: str | None = None,
+    decision_context: Mapping[str, Any] | None = None,
+) -> str:
+    """Explain decision-backed target loss using the saved rule's own context."""
+    context = dict(decision_context or decision_target_resolution(draft, audits, target_id))
+    reason = str(context.get("status") or decision_resolution_status(draft, audits, target_id))
+    rule = context.get("rule")
+    rule = rule if isinstance(rule, Mapping) else {}
+    constellation_id = rule.get("constellation_id")
+    if not isinstance(constellation_id, str) and source_path:
+        match = re.match(r"^numeric\.constellations\.(C[1-6])(?:\.|$)", source_path)
+        constellation_id = match.group(1) if match else None
+    skill_slot = rule.get("skill_slot")
+    scope = (
+        f"{constellation_id} 命座"
+        if isinstance(constellation_id, str)
+        else f"{skill_slot} 技能"
+        if isinstance(skill_slot, str)
+        else "关联机制"
+    )
+    value_label = parameter_label or "已保存数值"
+    decision_id = context.get("decision_id")
+    decision_label = f"机制决定 {decision_id}" if isinstance(decision_id, str) else "已批准机制决定证据"
+    reason_text = {
+        "MISSING_DECISION": "没有找到可验证的已批准机制决定。",
+        "REJECTED": f"{decision_label}已被拒绝。",
+        "SUPERSEDED": f"{decision_label}已因来源机制被替代而失效。",
+        "NOT_APPROVED": f"{decision_label}尚未批准。",
+        "TARGET_RULE_MISSING": f"{decision_label}没有关联到这个数值目标。",
+        "SOURCE_MISSING": f"{decision_label}引用的来源字段不存在或无法读取。",
+        "SOURCE_MISMATCH": f"{decision_label}的来源指纹与当前机制文本不一致。",
+        "SOURCE_MATCHES_TARGET_UNAVAILABLE": f"{decision_label}的来源仍匹配，但 Numeric Target 目录没有生成对应目标。",
+        "INVALID_DECISION": f"{decision_label}的审核记录格式无效。",
+    }.get(reason, f"{decision_label}当前无法证明仍适用于此目标。")
+    action = (
+        f"请查看{scope}效果和对应历史审核记录；原数值保持不变，不会自动删除或重绑。"
+        "来源无法验证时，需要人工重新审核机制决定。"
+    )
+    return f"{scope}的「{value_label}」无法关联到可用机制决定：{reason_text}{action}"
 
 
 def _authoring_numeric_coverage_contract(draft: CombatAuthoringDraftV1, catalog: NumericReferenceCatalog | None = None) -> dict[str, Any]:
@@ -863,9 +2027,33 @@ def _with_combat_generation_quality_contract(system_contract: str) -> str:
     return f"{system_contract} {_COMBAT_GENERATION_QUALITY_CONTRACT}"
 
 
+_DESIGN_FIRST_SKILL_PLAN_SYSTEM_CONTRACT = """你是动作游戏角色策划。请把人物理解转化为玩家能实际执行的战斗行为，并写出完整、可供策划审核的中文 Markdown 技能方案。不要把本阶段变成字段填写任务。
+
+【设计权限】先阅读当前用户 Brief，判断它要求全新设计、保留核心的改良，还是局部修改。Canon 是事实边界；用户本次明确要求优先；用户明确确认的设计只在本次没有授权推翻时保留。历史技能方案和当前 Authoring Draft 都不是 Canon，也不会自动冻结玩法；应根据当前任务的范围决定保留、改良或舍弃。全套重设计可以替换旧方案；局部修改必须保留明确确认且不在修改范围内的内容。Stage A 和其他 AI 提案默认只是创作材料；复用 Stage A 代表用户选它作为输入，不代表逐项冻结。不得因存在 Stage A 就强制沿用其玩法。若范围确实含糊，说明采用的范围理解，并保留所有能够识别的用户确认内容。
+
+【人物与表现】区分人物性格、行为习惯、价值取舍、兴趣、武器和已确认能力。不要把性格词当成技能主题，也不要将兴趣自动升级为超能力。人物特点应体现在动作方式、对敌人的判断、操作时机、对队友的回应或战斗演出中；不能只在介绍和形容词里宣称契合。幽默、灵动或敏锐都不是人物的全部人格。新能力或新经历必须明确作为设计提案，不得伪装成 Canon。
+
+【参考材料】如果请求提供了 Reference Corpus 摘要，先核对其中的来源和证据边界，再判断是否真的有帮助。Reference 不是《沿街》Canon，也不是可复制的答案；只提取结构方法，不拼接角色机制。Corpus 缺少动作、对白、中文命名或人物表达证据时，要承认缺口，不得补造。
+
+【针对性用户反馈】如果请求提供 task_scoped_user_feedback，只在该角色、该反馈标注的范围内使用明确的拒绝理由、名称偏好或人工修订。它是创作参考，不是 Canon 或全局禁令；当前 Brief 优先。没有理由的拒绝不能推断成具体偏好。名称反馈只指导命名，OOC 反馈要落实为动作和判断方式的调整，机制反馈只约束对应玩法内容；不要把不同反馈类别混成一种风格要求。
+
+【创意探索】如果 Brief 明确授权重新设计核心玩法，在本次完整技能请求中先提出 2–3 个操作逻辑不同的短方向，比较人物动作、玩家输入、战术收益、风险和技能组可扩展性，再选一个展开完整方案。方向必须在玩家实际做的事或决策上不同，不能只换名字、属性、设定或数值。只展开一套完整技能组；整个过程使用当前这一次请求，不要求额外调用。若是局部修订或明确要求保留玩法，不重新探索整套核心。
+
+【命名】命名要自然、有记忆点和审美，并与人物气质或该技能的真实意象有关。可以从文学、戏剧、神话、艺术、外语词源、城市生活或其他适当来源取材，但不强制类别、字数、语言或典故。不要直接复述机制，不要机械套四字结构，不要让每个技能都搞怪、卖萌或使用同一个词根。文化解释和词源必须可靠；没有可靠来源时只说明联想，不编造出处。这些是创作指导，不是硬性命名校验。
+
+【玩法因果】完整说明被动、普攻及各攻击段、E、Q、可选 R、Support 的独立职责，以及它们怎样互相作用。对每项机制交代玩家输入、目标、触发时点、行为顺序、即时/延迟结果和限制。若使用资源或状态，写明创建者、获得方式、读取者、消费者、覆盖与失效时点；不要为了显得完整凭空添加资源。Support 必须有明确协同对象、队友实际要采取的行动和相应收益，不能以泛化增伤代替协作。若所谓选择只有伤害数字不同、实际操作相同，应重新设计。
+
+至少给出一个个人战斗和一个团队协作的逐步操作例子，让人看得出玩家按什么、敌我位置如何变化、何时改变计划、选择的收益和代价。成长效果只有在改变操作、战术、技能用途或协作可能性时才保留；重复基础功能或单纯加倍率的设计应重做。
+
+交稿前在内部核对技能描述与实际操作是否一致、事件顺序是否完整、资源是否存在矛盾、Support 是否有真实对象、成长是否重复。先修正文稿中的冲突，再交稿；不要输出质量分数或宣称通过 Runtime。
+
+只输出完整 Markdown 方案，不输出 JSON、Runtime Event ID、Typed Action、Mechanic IR、编译器字段或机器 Schema。不要声称方案可执行、已编译或通过 Runtime。核心玩法必须设计完整；数值可以待平衡，但不要用 TODO、GAP 或含糊备注回避机制。"""
+
+
 _CORE_STAGE_SYSTEM_CONTRACT = _with_combat_generation_quality_contract(
     "只输出 combat_skillkit_concept_ir_v2 JSON。仅创作定位、一个有因果关系和限制的核心机制、"
     "个人资源的主要收入/支出、核心循环与常规/进阶循环、晶裂队协同和设计取舍。"
+    "Resource.quantity_kind 必须忠实标识已明确设计的数量性质：明确逐层/逐次计数时使用 discrete_stack，否则使用 continuous；不得仅凭名称推断层数。"
     "core_mechanic.mechanic_features 必须列出机制实际依赖的机器语义：resource_tracking、state_lifecycle、support_axis、two_beat_axis、cooldown_charge、explicit_reaction、ordered_sampling、offbeat_timing、delayed_settlement、sequence_stack。"
     "可用自定义的小写 feature ID 补充清单外的新时序、资源、状态或协同语义；不要为了迁就现有解释器把新创意改成已有模板。"
     "只要涉及采样顺序、错拍窗口、延迟兑现或层数序列，就必须明确列出相应 feature；编译后若当前模拟器不支持，会标记 STRUCTURED_NOT_EXECUTABLE，不得简化成普通伤害。"
@@ -896,7 +2084,7 @@ _SKILL_STAGE_SYSTEM_CONTRACT = _with_combat_generation_quality_contract(
     "这两种操作只需 operation_id、operation、state_id、amount_parameter_id；direction 不属于它们的字段。"
     "Q 模式 actions 每项 1–4 个，整个 Stage B 最多 18 个动作和 6 个模式；DEFINED 的 Support 至少有一个结构化动作或模式。"
     "机制可表达部分放入 rules，无法表达部分保留 capability_gaps；不得把缺口伪装为普通伤害或声称已验证。"
-    "feature_bindings 必须逐项把阶段 A 的 feature_id 映射到真实 rule_id 和非空 operation_ids。单个操作可服务多个 Feature，但所有共享绑定必须填写互不重复的 acceptance_expectation_ids；之后每个 ID 都必须由对应 feature_id 的不同预期行为和不同事件轨迹支持，操作存在本身不是验证证据。represented_feature_ids 仅作历史描述。未知原语只能记录为能力缺口，不可写入可执行规则。"
+    "feature_bindings 必须把阶段 A 的 feature_id 映射到真实 rule_id 和非空 operation_ids；一项 Feature 由多条规则实现时，每条规则分别绑定，不能漏掉其中一条。Stage B 只绑定本次明确提出的 Generic Program 规则，不要猜编译器随后生成的 Typed 规则 ID；编译器会为已声明且当前支持的 Typed 资源/状态动作建立确定性绑定。单个操作可服务多个不同 Feature，但所有共享绑定必须填写互不重复的 acceptance_expectation_ids；之后每个 ID 都必须由对应 feature_id 的不同预期行为和不同事件轨迹支持，操作存在本身不是验证证据。represented_feature_ids 仅作历史描述。未知原语只能记录为能力缺口，不可写入可执行规则。"
     "E/Q 必须显式声明 activation_cost_mode：COOLDOWN、CHARGES、RESOURCE 或 FREE；选择 FREE 即代表设计明确无冷却、无充能、无资源消耗。"
     "Q 的双拍伤害若需进入实验排轴结算，使用 machine_event axis_first_beat_bonus / axis_second_beat_bonus。"
     "不要输出身份、重复背景、数值、冷却、充能、倍率、命座或成长曲线。"
@@ -908,13 +2096,29 @@ _AUTHORING_STAGE_SYSTEM_CONTRACT = _with_combat_generation_quality_contract(
     "skills 对象必须且只能使用 basic_attack（普攻）、passive（被动）、e、q、support、r 六个规范键；"
     "不得用 normal_attack 替代 basic_attack。R 不配置时也必须保留 r 键并填写 {\"status\":\"NO_SKILL\"}；配置 R 时填写完整技能对象并将 status 设为 DEFINED。"
     "每个必需技能须有名称、说明、触发条件及实际动作或模式；保留完整机制、资源消费和队伍交互。"
-    "动作只表达 kind、timing_intent、带 namespace 标签的资源/状态引用、目标和效果；严禁输出 machine_event 或通用 reference_id。"
+    "技能 description 不得超过 120 个字符，它只是简短玩家可见规则摘要；不得通过截断 description 满足长度限制。"
+    "完整设计必须保留在对应触发条件、动作顺序、目标、Resource/State 变化、模式和生命周期字段中；"
+    "跨技能设计说明放在 mechanism_notes。无法执行的具体动作或依赖按 mechanic_contract.runtime_gap_rule 结构化保留。"
+    "动作是由 kind 判别的扁平对象，只填写 mechanic_contract.action_fields.common 和对应 by_kind 中的字段；"
+    "伤害写 {\"kind\":\"damage\",\"trigger_text\":\"实际命中时\",\"target\":\"enemy\",\"unit\":\"percent_atk\",\"timing_intent\":\"direct_hit\",\"detail\":\"折返纸牌\"}。"
+    "状态应用写 {\"kind\":\"state_apply\",\"trigger_text\":\"实际命中时\",\"target\":\"enemy\",\"state\":{\"namespace\":\"state\",\"id\":\"declared_state\"},\"state_operation\":\"create_after_direct_hit\",\"timing_intent\":\"direct_hit\"}，将示意 ID 换成实际已声明的 State。"
+    "动作表现和短说明用 detail；省略未使用的可选字段。"
+    "不得输出 Schema 未声明的字段。动作只表达 kind、timing_intent、带 namespace 标签的资源/状态引用、目标和效果；严禁输出 machine_event 或通用 reference_id。"
     "resource 引用必须使用 namespace=resource 的 resource 对象；state 与 condition_state 必须使用 namespace=state 的 state 对象。两种引用不可互换。"
+    "State ID 还必须与所有 Stage A Resource ID 在字符串标识上互不重复；namespace 标签不会允许同名 Resource/State 并存。"
     "每个 timing_intent 按 mechanic_contract.combinations 的 kind、技能槽、模式及状态操作约束选择；事件由编译器映射。"
+    f"{Q_AXIS_TIMING_GUIDANCE}"
     "资源获得/消费遵守 mechanic_contract.resource_bindings 的 Stage A 绑定，不得扩大槽位职责；R 可以完全不使用核心资源。"
+    "若 Stage A 与当前 Draft 的资源来源冲突，不得由任一来源静默覆盖另一方；"
+    "不得丢掉冲突设计或将 Resource 改成 State，须在 mechanism_notes 中指出冲突来源并保持待人工确认。"
     "普通 Skill Action 的 state_consumed 只表示同一技能实际执行 state_consume 后的结果；跨技能后续命中条件伤害必须另用 reactive_damage。"
+    "activation_cost_mode 遵循 mechanic_contract.invariants：FREE 与 cooldown_seconds、charges、激活时资源消耗互斥；不得删除明确的成本目标来迎合 FREE。"
+    "resource_spend 只消费 Resource，不会创建或消费 State，也不能满足 condition_state；按消耗资源数量缩放伤害时，不得伪造 State 来通过 state_consumed 校验。"
     "状态条件伤害若由未来普攻/E/Q/R命中触发，必须使用 skill.reactive_damage，并写明 State 与 source_skill_slots；不能放进当前技能的 modes。"
-    "reactive_damage 只映射到现有 Generic Runtime 的 direct_hit、state_exists、skill_slot/skill_mode 条件和可选 state_clear；不存在真实创建路径或状态会在 direct_hit 求值前过期时必须失败。"
+    "reactive_damage 只读取先于真实 direct_hit 创建的 State、技能槽和模式；State 必须由 mechanic_contract 允许的 state_apply 组合或真实 Generic Mechanic Program 操作创建，创建 State 的同类命中不能同时作为读取它的触发。"
+    "trigger_text 中的‘敌方行动’等文字不会新增 Runtime 事件；若当前 timing_intents 和 Generic Mechanic Program 都没有能创建该 State 的事件，保留完整效果到 mechanic_program.capability_gaps，不得虚构创建动作、改成无条件伤害或删除被动机制。"
+    "trigger_text 不能筛选弹道或区分同一技能的第几击。查 conditioned_damage_runtime_contract 的 creation_order 和 expiry_rule。"
+    "若 State 的创建与读取只能发生于同一命中，使用 mechanic_program.capability_gaps 记录原触发、State、目标、顺序和效果；该提案不填写为可执行的 reactive_damage。"
     "persistent 状态没有自动过期，适用于保持至明确消费/清除；timed 状态持续时间由 Stage C 提供；event_bound direct_hit 会在 direct_hit 条件求值前被 Runtime 清除，不能用作等待下一次命中的状态。"
     "复杂机制使用已有 generic_mechanic_proposal_v1 的有限类型规则；action timing_intent 为空时必须附 runtime_gap，并在 mechanism_notes/capability_gaps 中标明缺口，不得伪装成普通伤害。"
     "当前已确认武器及人物设定以 character_creative_context 为准；旧技能攻击表现不是必须保留的约束。"
@@ -939,6 +2143,37 @@ _NUMERIC_STAGE_SYSTEM_CONTRACT = _with_combat_generation_quality_contract(
     "禁止输出逐级倍率表、技能或机制对象。"
     "不得新增目标路径、改变阶段 A/B、改写技能机制或身份。"
     "编译器确定性展开所有等级倍率并写入 C3 的结构修饰。数值与非标准曲线均为待审核提案，不是 Canon。"
+)
+_INITIAL_NUMERIC_STAGE_SYSTEM_CONTRACT = _with_combat_generation_quality_contract(
+    "只输出 combat_authoring_numeric_proposal_ir_v2 JSON。此阶段属于 Stage B 的技能联合设计："
+    "为已确认的 Stage B 机制给出所有 target_requirement=REQUIRED 的具体初始值，并设计 C1–C6 的机制和效果。"
+    "target_requirement=OPTIONAL_CURRENT_DRAFT 的目标是已保存 Draft 中确定的具体作用点；有依据时按原 key 和单位提案，不能重写目标。"
+    "无法可靠提出当前 Draft 目标的值时可以省略，不能使用 0、占位值或改写为相似目标；覆盖报告会保留未覆盖项。"
+    "返回的每个 values 条目必须严格对应目标 key；authoring_id 和 target_id 都必须逐字等于目标 key，unit 必须一致。"
+    "target 之外不得新造参数 ID；Resource 和 State 的语义严格分开。"
+    "每个技能的冷却、充能、资源上限、获取/消耗量、状态持续时间等机制决定值必须提供初始值；"
+    "伤害、治疗、护盾等平衡值也必须提供初始值。growth curve 不在本阶段展开。"
+    "C1–C6 必须完整并关联已有技能/机制；机制字段使用现有 AuthoringConstellation 与 mechanic_modifiers 契约。"
+    "固定规则：C3 只提供名称，effect、progression_modifiers 和机制修饰必须留空；编译器自动组装普攻/E/Q（配置 R 时含 R）等级 +3，最高 15 级，不影响被动与 Support。"
+    "C1 可表达既有 Q 模式计时修饰，C2 可表达一次目标重排，C5 只修饰已声明的 Q 模式计时，C6 可表达受限的 Q 追击；不得把这些未绑定机制写成已执行。"
+    "命座包含结构化机制修饰时，mechanic_binding_fingerprint 必须与其 effect 和规则字段一致。"
+    "每个 numeric value 必须提供 parameter_rationales。calibration_changes 在本阶段必须为空；"
+    "机制关系、循环条件或目标不明确时，将未决点写入 calculation_limits，不得编造数值目标或机制。"
+    "本提案只供人工审核，不会自动写入草稿、Canon 或 Runtime。"
+)
+_NUMERIC_CALIBRATION_SYSTEM_CONTRACT = _with_combat_generation_quality_contract(
+    "只输出 combat_authoring_numeric_proposal_ir_v2 JSON。输入包含 Stage B 已完成的完整初始数值/命座提案，"
+    "本阶段只校准伤害、治疗、护盾和其他明确标记为 BALANCE 的数值，并处理成长曲线。"
+    "必须完整保留全部 REQUIRED 候选目标和 Stage B 已实际提出的 CURRENT_DRAFT 目标；"
+    "未提供 Stage B 值的 CURRENT_DRAFT 目标不得补造校准值。校准提案必须保留 target_id、authoring_id、unit、冷却、资源上限/获取/消耗、状态持续时间、"
+    "触发阈值、动作时序、技能段数及 Stage B 的 C1–C6 机制；不得改写 constellations 或机制角色的值。"
+    "继续遵守固定命座规则：C3 仅命名并保持空 effect，等级提升由编译器组装；其它命座的结构化规则及绑定指纹必须逐项保留。"
+    "每个实际调整都必须在 design_basis.calibration_changes 中提供 target_id、原值 before、建议值 after、"
+    "调整原因、受影响技能/命座和 mechanism_impact=NONE。没有实际调整时该列表为空。"
+    "如果平衡问题只能通过改变核心玩法解决，把方案写入 mechanism_adjustment_suggestions，"
+    "不要在 values 或命座里实施该修改。"
+    "返回完整 numeric_targets 与 C1–C6，不要丢字段。level_values 只给 growth_scaled 目标提供恰好 15 级的可编译曲线；"
+    "自定义曲线应服从已有等级成长契约。不得新增 Numeric Target、编造缺失的机制参数或声称 Runtime 已验证。"
 )
 
 
@@ -985,6 +2220,199 @@ class _AutoRepairAlreadyReserved(Exception):
     """A second worker observed the persisted one-shot repair reservation."""
 
 
+class _RunProviderTransportBudget:
+    """Persist one shared Run budget slot before every Provider transport."""
+
+    def __init__(
+        self,
+        owner: "CombatSkillKitDesignerApplication",
+        run_id: str,
+        stage: str,
+    ) -> None:
+        self.owner = owner
+        self.run_id = run_id
+        self.stage = stage
+
+    def reserve_attempt(
+        self,
+        *,
+        transport_attempt_id: str,
+        logical_invocation_id: str,
+        attempt_index: int,
+        provider: str,
+        model: str,
+        response_contract: str | None,
+    ) -> None:
+        timestamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+        attempt = {
+            "transport_attempt_id": transport_attempt_id,
+            "logical_invocation_id": logical_invocation_id,
+            "logical_attempt_index": attempt_index,
+            "stage": self.stage,
+            "provider": provider,
+            "model": model,
+            "response_contract": response_contract,
+            "state": "RESERVED",
+            "reserved_at": timestamp,
+        }
+        exhausted: int | None = None
+        try:
+            with PersistenceUnitOfWork(
+                self.owner.database_path,
+                transaction_mode="IMMEDIATE",
+            ) as unit:
+                repo = unit.combat_skillkit_generation_runs
+                current = _get_generation_run(unit, self.run_id)
+                if self.stage in _STAGED_PROVIDER_PHASES:
+                    run_is_active = current.status == "RUNNING" and current.current_stage == self.stage
+                else:
+                    run_is_active = (
+                        self.stage in _AUXILIARY_RUN_PROVIDER_PHASES
+                        and current.status in _TERMINAL_GENERATION_STATUSES
+                    )
+                if not run_is_active:
+                    raise ProviderAttemptAuditError("ATTEMPT_START_NOT_PERSISTED")
+
+                audits = copy.deepcopy(current.audits)
+                budget = _get_or_create_provider_transport_budget(audits, current.error)
+                used = _provider_transport_budget_used(budget)
+                if current.cancel_requested:
+                    raise InvocationCancelledError()
+                experiment_attempt_limit = _MAX_PROVIDER_TRANSPORT_ATTEMPTS_PER_RUN
+                if _is_v6_stage_b_pro_experiment_run(current):
+                    experiment_attempt_limit = _V6_STAGE_B_PRO_EXPERIMENT_MAX_TRANSPORT_ATTEMPTS
+                    if self.stage != "skill_mechanics":
+                        raise ProviderAttemptAuditError("EXPERIMENT_STAGE_SCOPE_INVALID")
+                if _is_v6_stage_b_only_run(current):
+                    # Enforce the operator's bound next to the durable reservation,
+                    # including callers that inherit a more permissive retry policy.
+                    repair_reserved = any(
+                        item.get("stage") == "skill_mechanics"
+                        and item.get("attempt_kind") == "AI_REPAIR"
+                        and item.get("attempt_state") == "STARTING"
+                        for item in audits
+                    )
+                    if (
+                        self.stage != "skill_mechanics"
+                        or (
+                            attempt_index != 1
+                            and not _is_v6_stage_b_pro_experiment_run(current)
+                        )
+                        or (
+                            not _is_v6_stage_b_pro_experiment_run(current)
+                            and (
+                                used >= _MAX_PROVIDER_CALLS_PER_STAGE
+                                or (used == 1 and not repair_reserved)
+                            )
+                        )
+                    ):
+                        raise ProviderAttemptAuditError("ATTEMPT_START_NOT_PERSISTED")
+                if used >= experiment_attempt_limit:
+                    budget.setdefault("blocked_attempts", []).append({
+                        "transport_attempt_id": transport_attempt_id,
+                        "logical_invocation_id": logical_invocation_id,
+                        "logical_attempt_index": attempt_index,
+                        "stage": self.stage,
+                        "reason_code": (
+                            "STAGE_B_EXPERIMENT_SINGLE_REQUEST_LIMIT"
+                            if _is_v6_stage_b_pro_experiment_run(current)
+                            else "CALL_BUDGET_EXHAUSTED"
+                        ),
+                        "blocked_at": timestamp,
+                    })
+                    exhausted = used
+                else:
+                    budget.setdefault("attempts", []).append(attempt)
+
+                repo.update(
+                    self.run_id,
+                    expected_revision=current.revision,
+                    audits=audits,
+                )
+        except ProviderAttemptAuditError:
+            raise
+        except Exception:
+            LOGGER.exception("combat_generation_transport_budget_reservation_failed")
+            raise ProviderAttemptAuditError("ATTEMPT_START_NOT_PERSISTED") from None
+
+        if exhausted is not None:
+            raise TransportAttemptBudgetExceeded(
+                used=exhausted,
+                limit=experiment_attempt_limit,
+            )
+
+    def mark_dispatched(self, *, transport_attempt_id: str) -> None:
+        self._update_attempt(
+            transport_attempt_id,
+            allowed_states={"RESERVED"},
+            changes={
+                "state": "DISPATCHED",
+                "dispatched_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+            },
+            reason_code="ATTEMPT_START_NOT_PERSISTED",
+        )
+
+    def complete_attempt(
+        self,
+        *,
+        transport_attempt_id: str,
+        outcome: str,
+        http_status: int | None,
+        request_id: str | None,
+        input_tokens: int | None,
+        output_tokens: int | None,
+        total_tokens: int | None,
+    ) -> None:
+        if outcome not in {"RESPONSE_RECEIVED", "UNKNOWN"}:
+            raise ValueError("transport attempt outcome is invalid")
+        self._update_attempt(
+            transport_attempt_id,
+            allowed_states={"DISPATCHED"},
+            changes={
+                "state": outcome,
+                "completed_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                "http_status": http_status,
+                "request_id": request_id,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "total_tokens": total_tokens,
+            },
+            reason_code="ATTEMPT_COMPLETION_NOT_PERSISTED",
+        )
+
+    def _update_attempt(
+        self,
+        transport_attempt_id: str,
+        *,
+        allowed_states: set[str],
+        changes: Mapping[str, Any],
+        reason_code: str,
+    ) -> None:
+        try:
+            with PersistenceUnitOfWork(
+                self.owner.database_path,
+                transaction_mode="IMMEDIATE",
+            ) as unit:
+                repo = unit.combat_skillkit_generation_runs
+                current = _get_generation_run(unit, self.run_id)
+                audits = copy.deepcopy(current.audits)
+                budget = _find_provider_transport_budget(audits)
+                attempt = _find_provider_transport_attempt(budget, transport_attempt_id)
+                if attempt is None or attempt.get("state") not in allowed_states:
+                    raise ProviderAttemptAuditError(reason_code)
+                attempt.update(changes)
+                repo.update(
+                    self.run_id,
+                    expected_revision=current.revision,
+                    audits=audits,
+                )
+        except ProviderAttemptAuditError:
+            raise
+        except Exception:
+            LOGGER.exception("combat_generation_transport_budget_update_failed")
+            raise ProviderAttemptAuditError(reason_code) from None
+
+
 class CombatSkillKitDesignerApplication:
     """Compose the local Canon adapter, strict kit contract, SQLite drafts and AI route."""
 
@@ -994,13 +2422,16 @@ class CombatSkillKitDesignerApplication:
         *,
         world_adapter: LocalCombatWorldAdapter | None = None,
         live_provider_resolver: Callable[[], Any] | None = None,
+        stage_b_experiment_provider_resolver: Callable[[str], Any] | None = None,
         model_factory: Callable[[Any], Any] | None = None,
         response_artifact_store: StageResponseArtifactStore | None = None,
         generation_mode: str | None = None,
+        mechanic_exploration_policy: MechanicExplorationPolicy | None = None,
     ) -> None:
         self.database_path = Path(database_path)
         self.world = world_adapter or LocalCombatWorldAdapter()
         self.live_provider_resolver = live_provider_resolver
+        self.stage_b_experiment_provider_resolver = stage_b_experiment_provider_resolver
         # INVARIANT: generation_mode 是服务层自己的判定依据，不能只依赖
         # live_provider_resolver 是否为 None。Web 装配层会无条件注入
         # provider_settings.resolve_for_live（永不为 None），因此「resolver
@@ -1009,6 +2440,9 @@ class CombatSkillKitDesignerApplication:
         # （有 resolver 即视为可用），以兼容既有直接构造服务的测试与调用方。
         # Web 装配层总会显式传入 generation_mode，因此生产路径不会被放宽。
         self.generation_mode = generation_mode
+        # OPT-IN: 默认 None 表示沿用原有的单概念 Stage A。只有调用方显式注入
+        # 策略才启用多方向机制探索，正式生产默认行为不受影响。
+        self.mechanic_exploration_policy = mechanic_exploration_policy
         self.model_factory = model_factory
         self.response_artifact_store = response_artifact_store
         self._generation_executor = ThreadPoolExecutor(
@@ -1029,10 +2463,57 @@ class CombatSkillKitDesignerApplication:
             return unit.combat_skillkit_generation_runs.mark_active_interrupted()
 
     def start_ai_generation(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        """Persist and queue a bounded four-phase Creative IR generation run."""
+        """Persist and queue a versioned Creative IR generation run."""
 
+        requested_generation_mode = payload.get("generation_mode")
+        if requested_generation_mode is not None and requested_generation_mode != "design_first":
+            raise _request_error("生成模式不受支持。")
+        is_design_first = requested_generation_mode == "design_first"
+        if is_design_first and (
+            payload.get("generation_contract") != _V6_UNIFIED_GENERATION_CONTRACT
+            or payload.get("workflow_mode") != "product_workbench_vnext"
+            or payload.get("scope") != ["all"]
+            or payload.get("authoring_bridge") is not None
+            or payload.get("stop_after_stage") is not None
+            or payload.get("stage_b_model_experiment") is not None
+            or payload.get("comparison_run_id") is not None
+        ):
+            raise _request_error("Design-first 必须作为独立的 V6 完整策划任务运行。")
+
+        source_run_id = payload.get("reuse_core_from_run_id")
+        if source_run_id is not None and (
+            not isinstance(source_run_id, str)
+            or not re.fullmatch(r"[a-f0-9]{32}", source_run_id)
+            or payload.get("generation_contract") != _V6_UNIFIED_GENERATION_CONTRACT
+        ):
+            raise _request_error("复用核心玩法需要 V6 生成契约和有效的来源任务 ID。")
+        stop_after_stage = payload.get("stop_after_stage")
+        experiment_model = payload.get("stage_b_model_experiment")
+        comparison_run_id = payload.get("comparison_run_id")
+        if stop_after_stage is not None and (
+            stop_after_stage != "skill_mechanics" or source_run_id is None
+        ):
+            raise _request_error("只支持在复用 V6 核心玩法的新任务中单独验收技能机制。")
+        is_pro_experiment = experiment_model is not None
+        if is_pro_experiment and (
+            experiment_model != DEEPSEEK_V4_PRO_MODEL_ID
+            or source_run_id is None
+            or stop_after_stage != "skill_mechanics"
+            or not isinstance(comparison_run_id, str)
+            or not re.fullmatch(r"[a-f0-9]{32}", comparison_run_id)
+            or comparison_run_id == source_run_id
+        ):
+            raise _request_error(
+                "V4 Pro 实验需要显式模型、Stage A 来源、对照 Run 和 Stage B 停止点。"
+            )
+        if not is_pro_experiment and comparison_run_id is not None:
+            raise _request_error("comparison_run_id 只允许用于显式 V4 Pro Stage B 实验。")
         prepared = self._prepare_staged_generation(payload)
-        provider = self._provider_configuration()
+        provider = (
+            self._stage_b_experiment_provider_configuration(experiment_model)
+            if is_pro_experiment
+            else self._provider_configuration()
+        )
         if not self._generation_capacity.acquire(blocking=False):
             raise WebApplicationError(
                 "COMBAT_SKILLKIT_GENERATION_CAPACITY_REACHED",
@@ -1043,9 +2524,55 @@ class CombatSkillKitDesignerApplication:
             )
 
         run_id = uuid4().hex
+        skip_unneeded_design_first_stage_a = (
+            is_design_first
+            and source_run_id is None
+            and self.mechanic_exploration_policy is None
+            and _has_explicit_full_redesign_intent(prepared["brief"])
+        )
+        start_stage = (
+            "skill_mechanics"
+            if source_run_id is not None or skip_unneeded_design_first_stage_a
+            else "core_concept"
+        )
+        scope = ["all"]
+        if prepared["workflow_mode"] == "product_workbench_vnext":
+            scope.append(_PRODUCT_WORKBENCH_SCOPE)
+        if is_design_first:
+            scope.append(_V6_DESIGN_FIRST_SCOPE)
+        if stop_after_stage == "skill_mechanics":
+            scope.append(_V6_STAGE_B_ONLY_SCOPE)
+        if is_pro_experiment:
+            scope.append(_V6_STAGE_B_PRO_EXPERIMENT_SCOPE)
         try:
-            with PersistenceUnitOfWork(self.database_path) as unit:
-                record = unit.combat_skillkit_generation_runs.create(
+            with PersistenceUnitOfWork(
+                self.database_path,
+                transaction_mode="IMMEDIATE" if source_run_id is not None else "DEFERRED",
+            ) as unit:
+                source = (
+                    _get_generation_run(unit, source_run_id)
+                    if source_run_id is not None else None
+                )
+                if source is not None:
+                    self._validate_core_reuse_source(
+                        source,
+                        prepared,
+                        provider,
+                        cross_model_experiment=is_pro_experiment,
+                        allow_completed_core=is_design_first,
+                    )
+                comparison = (
+                    _get_generation_run(unit, comparison_run_id)
+                    if is_pro_experiment else None
+                )
+                if is_pro_experiment:
+                    self._validate_stage_b_model_comparison(
+                        source,
+                        comparison,
+                        provider,
+                    )
+                repo = unit.combat_skillkit_generation_runs
+                record = repo.create(
                     run_id,
                     character_id=prepared["character_id"],
                     source_fingerprint=prepared["source_fingerprint"],
@@ -1053,16 +2580,67 @@ class CombatSkillKitDesignerApplication:
                     character_context=prepared["character_context"],
                     provider=provider.route.provider_id,
                     model=provider.route.model_id,
-                    scope=(
-                        ["all", _PRODUCT_WORKBENCH_SCOPE]
-                        if prepared["workflow_mode"] == "product_workbench_vnext"
-                        else ["all"]
-                    ),
+                    scope=scope,
                     base_kit=prepared["current_kit"],
-                    # Pipeline v4 records the user's click-time consent to one
-                    # bounded AI correction per stage. Legacy runs stay v3.
-                    pipeline_version=_STAGED_PIPELINE_VERSION,
+                    # Pipeline v4 records bounded repair consent. V6 is selected
+                    # only by its explicit unified-generation request contract.
+                    pipeline_version=(
+                        _V6_PIPELINE_VERSION
+                        if prepared["generation_contract"] == _V6_UNIFIED_GENERATION_CONTRACT
+                        else _STAGED_PIPELINE_VERSION
+                    ),
                 )
+                if source is not None:
+                    # The new Run owns its own budget. Never copy the previous
+                    # attempts or call a stage while its provenance is uncommitted.
+                    record = repo.update(
+                        run_id,
+                        expected_revision=record.revision,
+                        current_stage=start_stage,
+                        stage_status={
+                            **record.stage_status,
+                            "core_concept": "SUCCEEDED",
+                            start_stage: "QUEUED",
+                        },
+                        core_proposal=source.core_proposal,
+                        audits=[{
+                            "stage": "core_concept",
+                            "attempt_kind": "REUSED_CORE_CONCEPT",
+                            "attempt_state": "COMPLETED",
+                            "outcome": "SUCCEEDED",
+                            "response_contract": COMBAT_SKILLKIT_CONCEPT_IR_V2,
+                            "provider_call_status": "NOT_CALLED",
+                            "source_run_id": source.run_id,
+                            "source_run_revision": source.revision,
+                            "source_digest": _content_sha256(source.core_proposal),
+                            "source_provider": source.provider,
+                            "source_model": source.model,
+                            "source_character_fingerprint": source.source_fingerprint,
+                            "source_context_digest": _content_sha256(source.character_context),
+                            "target_provider": provider.route.provider_id,
+                            "target_model": provider.route.model_id,
+                            **({
+                                "stage_b_model_experiment": DEEPSEEK_V4_PRO_MODEL_ID,
+                                "comparison_run_id": comparison.run_id,
+                                "comparison_run_revision": comparison.revision,
+                                "comparison_core_digest": _content_sha256(comparison.core_proposal),
+                            } if is_pro_experiment else {}),
+                        }],
+                    )
+                elif start_stage == "skill_mechanics":
+                    # An explicit full Design-first redesign does not need a
+                    # same-run Stage A concept: Stage B produces the complete
+                    # reviewable plan directly. Keep the unneeded stage visible
+                    # as NOT_STARTED and queue the actual first request.
+                    stage_status = dict(record.stage_status)
+                    stage_status["core_concept"] = "NOT_STARTED"
+                    stage_status["skill_mechanics"] = "QUEUED"
+                    record = repo.update(
+                        run_id,
+                        expected_revision=record.revision,
+                        current_stage="skill_mechanics",
+                        stage_status=stage_status,
+                    )
         except sqlite3.IntegrityError as error:
             self._generation_capacity.release()
             if "one_active_combat_skillkit_run_per_character" in str(error) or "UNIQUE constraint failed" in str(error):
@@ -1080,12 +2658,12 @@ class CombatSkillKitDesignerApplication:
             raise
 
         try:
-            self._submit_generation_worker(run_id, provider, start_stage="core_concept")
+            self._submit_generation_worker(run_id, provider, start_stage=start_stage)
         except RuntimeError:
             self._generation_capacity.release()
             self._mark_run_failed_before_provider(
                 run_id,
-                stage="core_concept",
+                stage=start_stage,
                 code="COMBAT_SKILLKIT_WORKER_UNAVAILABLE",
                 reason_code="GENERATION_WORKER_UNAVAILABLE",
             )
@@ -1093,20 +2671,724 @@ class CombatSkillKitDesignerApplication:
                 record = unit.combat_skillkit_generation_runs.get(run_id)
         return self._generation_run_payload(record)
 
+    @staticmethod
+    def _validate_core_reuse_source(
+        source: Any,
+        prepared: Mapping[str, Any],
+        provider: Any,
+        *,
+        cross_model_experiment: bool = False,
+        allow_completed_core: bool = False,
+    ) -> None:
+        """Bind explicit Stage A reuse to the source Run's exact original inputs."""
+        if (
+            not _is_v6_unified_run(source)
+            or (
+                source.status not in {"FAILED", "SUCCEEDED", "CANCELLED"}
+                if allow_completed_core
+                else source.status != "FAILED"
+            )
+            or (not allow_completed_core and source.current_stage != "skill_mechanics")
+            or source.stage_status.get("core_concept") != "SUCCEEDED"
+        ):
+            raise _conflict_error(
+                "Stage A 来源必须是已结束且核心玩法成功的 V6 任务；普通 Stage B 续跑仍要求来源在技能机制阶段失败。"
+            )
+        if (
+            source.character_id != prepared["character_id"]
+            or source.brief != prepared["brief"]
+            or source.source_fingerprint != prepared["source_fingerprint"]
+            or source.character_context != prepared["character_context"]
+            or source.base_kit != prepared["current_kit"]
+        ):
+            raise _conflict_error("复用核心玩法要求角色来源、需求、草稿修订和模型与来源任务一致。")
+        if cross_model_experiment:
+            matching_experiment_route = (
+                (source.provider, source.model)
+                == (DEEPSEEK_OFFICIAL_PROVIDER_ID, DEEPSEEK_OFFICIAL_MODEL_ID)
+                and (provider.route.provider_id, provider.route.model_id)
+                == (DEEPSEEK_OFFICIAL_PROVIDER_ID, DEEPSEEK_V4_PRO_MODEL_ID)
+                and provider.route.operation == DEEPSEEK_STAGE_B_EXPERIMENT_OPERATION
+            )
+            if not matching_experiment_route:
+                raise _conflict_error(
+                    "跨模型复用只允许从 DeepSeek Flash Stage A 进入显式 V4 Pro Stage B 实验。"
+                )
+        elif (source.provider, source.model) != (
+            provider.route.provider_id,
+            provider.route.model_id,
+        ):
+            raise _conflict_error("普通 Stage A 续跑要求来源与新 Run 使用相同 Provider 和模型。")
+        try:
+            concept = concept_ir_from_payload(source.core_proposal)
+        except (CreativeIRValidationError, ValidationError, TypeError, ValueError):
+            raise _conflict_error("来源任务的核心玩法无法通过当前契约验证。") from None
+        if not isinstance(concept, CombatSkillKitConceptIRV2):
+            raise _conflict_error("来源任务缺少 V6 可复用的核心玩法。")
+
+    @staticmethod
+    def _validate_stage_b_model_comparison(
+        source: Any,
+        comparison: Any,
+        provider: Any,
+    ) -> None:
+        """Bind the Pro experiment to the exact saved Flash baseline inputs."""
+
+        if source is None or comparison is None:
+            raise _conflict_error("V4 Pro 实验缺少 Stage A 来源或历史 Flash 对照 Run。")
+        if (
+            not _is_v6_unified_run(comparison)
+            or comparison.status != "FAILED"
+            or comparison.current_stage != "skill_mechanics"
+            or comparison.stage_status.get("core_concept") != "SUCCEEDED"
+            or (comparison.provider, comparison.model)
+            != (DEEPSEEK_OFFICIAL_PROVIDER_ID, DEEPSEEK_OFFICIAL_MODEL_ID)
+            or provider.route.model_id != DEEPSEEK_V4_PRO_MODEL_ID
+        ):
+            raise _conflict_error("对照 Run 必须是已完成 Stage A 的 DeepSeek Flash V6 Stage B 失败记录。")
+        shared_inputs = (
+            "character_id",
+            "source_fingerprint",
+            "brief",
+            "character_context",
+            "base_kit",
+            "core_proposal",
+        )
+        if any(
+            getattr(source, field) != getattr(comparison, field)
+            for field in shared_inputs
+        ):
+            raise _conflict_error(
+                "Stage A 来源与 Flash 对照 Run 的角色、Draft 或核心玩法指纹不一致。"
+            )
+        if _content_sha256(source.core_proposal) != _content_sha256(comparison.core_proposal):
+            raise _conflict_error("Stage A 来源与 Flash 对照 Run 的核心玩法内容指纹不一致。")
+
+    def _stage_b_experiment_provider_configuration(self, model_id: Any) -> Any:
+        """Resolve only the explicit, allowlisted Pro experiment route."""
+
+        if model_id != DEEPSEEK_V4_PRO_MODEL_ID:
+            raise _request_error("不支持此 Stage B 实验模型。")
+        if self.generation_mode is not None and self.generation_mode != "live":
+            raise WebApplicationError(
+                "LLM_PROVIDER_UNCONFIGURED",
+                "离线模式不提供 Live Provider 配置。",
+                status_code=503,
+                stage="ai_configuration",
+                retryable=False,
+            )
+        resolver = self.stage_b_experiment_provider_resolver
+        if resolver is None:
+            raise WebApplicationError(
+                "LLM_PROVIDER_UNCONFIGURED",
+                "当前服务未提供 DeepSeek V4 Pro Stage B 实验路由。",
+                status_code=503,
+                stage="ai_configuration",
+                retryable=False,
+            )
+        try:
+            configuration = resolver(model_id)
+        except LLMProviderSettingsError as error:
+            raise WebApplicationError(
+                error.code,
+                error.message,
+                status_code=error.status_code,
+                stage="ai_configuration",
+                retryable=False,
+            ) from None
+        if (
+            configuration.route.operation != DEEPSEEK_STAGE_B_EXPERIMENT_OPERATION
+            or configuration.route.provider_id != DEEPSEEK_OFFICIAL_PROVIDER_ID
+            or configuration.route.model_id != DEEPSEEK_V4_PRO_MODEL_ID
+        ):
+            raise WebApplicationError(
+                "LLM_PROVIDER_CONFIGURATION_INVALID",
+                "实验路由未通过 DeepSeek V4 Pro 专用操作与模型白名单校验。",
+                status_code=503,
+                stage="ai_configuration",
+                retryable=False,
+            )
+        return configuration
+
     def get_ai_generation_run(self, run_id: str) -> dict[str, Any]:
-        self._recover_authoring_name_attempts(run_id)
         with PersistenceUnitOfWork(self.database_path) as unit:
             record = _get_generation_run(unit, run_id)
         return self._generation_run_payload(record)
 
-    def latest_ai_generation_run(self, character_id: str) -> dict[str, Any] | None:
+    def review_design_first_generation_run(
+        self,
+        run_id: str,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Reject or explicitly accept prose into an existing Authoring Draft."""
+
+        action = payload.get("action")
+        if action != "accept" and action != "reject":
+            raise _request_error("策划审核操作必须是 accept 或 reject。")
+        raw_feedback = payload.get("feedback")
+        if raw_feedback is not None:
+            if action != "reject" or not isinstance(raw_feedback, str):
+                raise _request_error("策划反馈只允许随 reject 操作以文本提交。")
+            if len(raw_feedback) > 2000:
+                raise _request_error("策划反馈最多 2,000 个字符。")
+            user_feedback = raw_feedback.strip()
+        else:
+            user_feedback = ""
+
+        updated_run = None
+        updated_draft = None
+        try:
+            with PersistenceUnitOfWork(
+                self.database_path,
+                transaction_mode="IMMEDIATE",
+            ) as unit:
+                run_repo = unit.combat_skillkit_generation_runs
+                run = _get_generation_run(unit, run_id)
+                proposal = run.skill_proposal
+                if (
+                    not _is_design_first_run(run)
+                    or run.status != "SUCCEEDED"
+                    or run.current_stage != "human_review"
+                    or run.stage_status.get("human_review") != "REVIEW_REQUIRED"
+                    or run.final_kit is not None
+                    or not isinstance(proposal, Mapping)
+                    or proposal.get("format") != "text/markdown"
+                    or not isinstance(proposal.get("body"), str)
+                    or proposal.get("design_status") != "PENDING_REVIEW"
+                ):
+                    raise _conflict_error("该 Design-first 策划 Run 当前不可审核或已处理。")
+
+                reviewed_at = datetime.now(timezone.utc).isoformat()
+                updated_proposal = copy.deepcopy(dict(proposal))
+                stage_status = dict(run.stage_status)
+                audits = copy.deepcopy(run.audits)
+                review_audit: dict[str, Any] = {
+                    "stage": "design_first_review",
+                    "attempt_state": "COMPLETED",
+                    "reviewed_at": reviewed_at,
+                    "action": action.upper(),
+                    "source_stage_a_run_id": proposal.get("source_stage_a_run_id"),
+                    "source_stage_a_digest": proposal.get("source_stage_a_digest"),
+                }
+
+                if action == "reject":
+                    updated_proposal["design_status"] = "REJECTED"
+                    stage_status["human_review"] = "REJECTED"
+                    review_audit["outcome"] = "REJECTED"
+                    if user_feedback:
+                        # Keep the user's reason with this Run so later prompts can
+                        # distinguish explicit critique from an unexplained reject.
+                        review_audit["user_feedback"] = user_feedback
+                    audits.append(review_audit)
+                    updated_run = run_repo.update(
+                        run.run_id,
+                        expected_revision=run.revision,
+                        skill_proposal=updated_proposal,
+                        stage_status=stage_status,
+                        audits=audits,
+                    )
+                else:
+                    save_as_new = payload.get("save_as_new", False)
+                    if not isinstance(save_as_new, bool):
+                        raise _request_error("save_as_new 必须是布尔值。")
+                    confirm_unbound_source = payload.get("confirm_unbound_source", False)
+                    if not isinstance(confirm_unbound_source, bool):
+                        raise _request_error("confirm_unbound_source 必须是布尔值。")
+                    draft_id = payload.get("draft_id")
+                    expected_revision = payload.get("expected_revision")
+                    markdown = payload.get("markdown")
+                    if save_as_new:
+                        if draft_id is not None or expected_revision is not None:
+                            raise _request_error("另存为新草稿时不能同时指定现有 Draft。")
+                        created_draft = self._create_design_first_review_draft(unit, run)
+                        draft_id = created_draft.draft_id
+                        expected_revision = created_draft.revision
+                    elif not isinstance(draft_id, str) or not draft_id:
+                        raise _request_error("采纳策划方案必须指定现有 Authoring Draft。")
+                    if isinstance(expected_revision, bool) or not isinstance(expected_revision, int):
+                        raise _request_error("采纳策划方案必须提供当前 Draft revision。")
+                    if not isinstance(markdown, str) or not markdown.strip():
+                        raise _request_error("采纳策划方案需要非空 Markdown 正文。")
+
+                    try:
+                        current_draft = unit.combat_skillkit_drafts.get(draft_id)
+                    except PersistenceRecordNotFoundError:
+                        raise WebApplicationError(
+                            "COMBAT_AUTHORING_DRAFT_NOT_FOUND",
+                            "没有找到这份已保存的 Authoring Draft；系统不会创建新草稿。",
+                            status_code=404,
+                            stage="design_first_review",
+                            retryable=False,
+                        ) from None
+                    if (
+                        current_draft.schema_version != "combat_authoring_draft_v1"
+                        or current_draft.character_id != run.character_id
+                    ):
+                        raise _conflict_error("只能把策划方案采纳到当前角色已有的 Authoring Draft。")
+                    if current_draft.revision != expected_revision:
+                        raise _conflict_error("Authoring Draft 已变化；请重新载入后再采纳。")
+                    if current_draft.source_fingerprint != run.source_fingerprint:
+                        raise _conflict_error("策划 Run 的角色来源版本与当前 Draft 不同；该 Run 只能只读查看。")
+                    source_snapshot = run.character_context.get(
+                        _CURRENT_AUTHORING_DRAFT_SNAPSHOT_KEY
+                    )
+                    if not save_as_new:
+                        if isinstance(source_snapshot, Mapping):
+                            if source_snapshot.get("draft_id") != draft_id:
+                                raise _conflict_error("本次策划 Run 绑定了另一份 Draft；没有写入。")
+                            if source_snapshot.get("revision") != current_draft.revision:
+                                raise _conflict_error("本次策划所依据的 Draft 修订已变化；没有写入。")
+                        elif not confirm_unbound_source:
+                            raise _conflict_error(
+                                "该历史 Run 没有来源 Draft 绑定；请明确确认当前角色、目标 Draft 和 revision 后再保存。"
+                            )
+
+                    draft_payload = copy.deepcopy(current_draft.payload)
+                    next_plan = {
+                        "schema_version": "combat_design_first_saved_plan_v1",
+                        "source_run_id": run.run_id,
+                        "source_fingerprint": run.source_fingerprint,
+                        "original_markdown": proposal["body"],
+                        "reviewed_markdown": markdown,
+                        "saved_at": reviewed_at,
+                        "engineering_status": "NOT_ENGINEERED",
+                    }
+                    try:
+                        _version_design_first_plan(
+                            draft_payload,
+                            next_plan,
+                            next_revision=current_draft.revision + 1,
+                            versioned_at=reviewed_at,
+                        )
+                    except (TypeError, ValueError, ValidationError):
+                        raise _request_error("当前 Draft 的策划方案或版本历史格式无法安全更新。") from None
+                    finalization = copy.deepcopy(draft_payload.get("finalization") or {})
+                    if not isinstance(finalization, dict):
+                        finalization = {}
+                    finalization["status"] = "IN_PROGRESS"
+                    draft_payload["finalization"] = finalization
+                    try:
+                        validated_draft = CombatAuthoringDraftV1.model_validate(draft_payload)
+                        if validated_draft.stage_c_proposal is not None:
+                            numeric_ir_from_payload(validated_draft.stage_c_proposal)
+                    except (ValidationError, CreativeIRValidationError) as error:
+                        raise _request_error(
+                            f"当前 Draft 无法通过自身结构校验，未写入策划方案：{type(error).__name__}。"
+                        ) from None
+
+                    updated_draft = unit.combat_skillkit_drafts.update(
+                        current_draft.draft_id,
+                        expected_revision,
+                        payload=draft_payload,
+                        source_fingerprint=current_draft.source_fingerprint,
+                    )
+                    updated_proposal["design_status"] = "CONFIRMED"
+                    updated_proposal["engineering_status"] = "NOT_ENGINEERED"
+                    updated_proposal["runtime_validation"] = "NOT_RUN"
+                    updated_proposal["reviewed_markdown"] = markdown
+                    stage_status["human_review"] = "CONFIRMED"
+                    review_audit.update({
+                        "outcome": "CONFIRMED",
+                        "draft_id": updated_draft.draft_id,
+                        "saved_as_new": save_as_new,
+                        "from_revision": current_draft.revision,
+                        "to_revision": updated_draft.revision,
+                        "markdown_sha256": hashlib.sha256(
+                            markdown.encode("utf-8")
+                        ).hexdigest(),
+                    })
+                    audits.append(review_audit)
+                    updated_run = run_repo.update(
+                        run.run_id,
+                        expected_revision=run.revision,
+                        skill_proposal=updated_proposal,
+                        stage_status=stage_status,
+                        audits=audits,
+                    )
+        except PersistenceWriteConflictError:
+            raise _conflict_error("Run 或 Draft 已被更新；本次审核未完成，请重新载入。") from None
+
+        assert updated_run is not None
+        authoring_draft = None
+        if updated_draft is not None:
+            try:
+                current_character = self.world.get_character(updated_draft.character_id)
+            except CombatWorldError:
+                current_character = None
+            authoring_draft = self._authoring_draft_response(
+                updated_draft.character_id,
+                updated_draft,
+                formal_character=current_character,
+                run=updated_run,
+                resolve_run=False,
+            )
+            authoring_draft["source_fingerprint"] = updated_draft.source_fingerprint
+            authoring_draft["linked_generation_run"] = self._generation_run_payload(updated_run)
+        return {
+            "generation_run": self._generation_run_payload(updated_run),
+            "authoring_draft": authoring_draft,
+        }
+
+    def _create_design_first_review_draft(
+        self,
+        unit: PersistenceUnitOfWork,
+        run: Any,
+    ) -> Any:
+        """Create a blank destination bound to the exact character snapshot."""
+
+        try:
+            character = self.world.get_character(run.character_id)
+        except CombatWorldError as error:
+            raise _world_error(error) from error
+        if character.source_fingerprint != run.source_fingerprint:
+            raise _conflict_error(
+                "角色 Canon 来源在生成后已变化；请重新载入角色再另存策划方案。"
+            )
+
+        snapshot_identity = run.base_kit.get("combat_identity")
+        if not isinstance(snapshot_identity, Mapping):
+            current_identity = character.kit.get("combat_identity")
+            snapshot_identity = current_identity if isinstance(current_identity, Mapping) else {}
+        try:
+            draft = CombatAuthoringDraftV1(
+                run_id=run.run_id,
+                character_name=character.display_name,
+                creative_brief=run.brief,
+                combat_identity=copy.deepcopy(dict(snapshot_identity)),
+                core_concept=copy.deepcopy(run.core_proposal),
+                skills={},
+                r_status="UNKNOWN",
+            )
+        except ValidationError as error:
+            raise _request_error(
+                f"无法从本次角色快照创建新草稿：{type(error).__name__}。"
+            ) from None
+        if len(run.brief) > _MAX_BRIEF_CHARACTERS:
+            raise _request_error("本次设计要求超过 Authoring Draft 的 12,000 字上限。")
+        return unit.combat_skillkit_drafts.create(
+            run.character_id,
+            draft.schema_version,
+            run.source_fingerprint,
+            draft.model_dump(mode="json"),
+        )
+
+    def list_design_first_generation_history(
+        self,
+        character_id: str,
+        *,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        """Return readable same-character creative history for explicit reuse."""
+
         with PersistenceUnitOfWork(self.database_path) as unit:
-            record = unit.combat_skillkit_generation_runs.latest_for_character(character_id)
-        if record is not None:
-            self._recover_authoring_name_attempts(record.run_id)
-            with PersistenceUnitOfWork(self.database_path) as unit:
+            records = unit.combat_skillkit_generation_runs.list_for_character(character_id)
+            saved_draft_ids = {
+                record.draft_id
+                for record in unit.combat_skillkit_drafts.list_for_character(character_id)
+                if record.schema_version == "combat_authoring_draft_v1"
+            }
+        results: list[dict[str, Any]] = []
+        for run in records:
+            if not _is_design_first_run(run):
+                continue
+            proposal = run.skill_proposal if isinstance(run.skill_proposal, Mapping) else {}
+            review_audit = next((
+                item for item in reversed(run.audits)
+                if item.get("stage") == "design_first_review"
+                and item.get("outcome") == "CONFIRMED"
+            ), None)
+            saved_draft_id = (
+                review_audit.get("draft_id")
+                if isinstance(review_audit, Mapping)
+                and isinstance(review_audit.get("draft_id"), str)
+                else None
+            )
+            source_snapshot = run.character_context.get(_CURRENT_AUTHORING_DRAFT_SNAPSHOT_KEY)
+            core = run.core_proposal if isinstance(run.core_proposal, Mapping) else {}
+            thesis = core.get("thesis") or core.get("design_thesis") or core.get("summary")
+            if not isinstance(thesis, str):
+                mechanic = core.get("core_mechanic")
+                thesis = (
+                    mechanic.get("rule") or mechanic.get("description")
+                    if isinstance(mechanic, Mapping)
+                    else None
+                )
+            results.append({
+                "run_id": run.run_id,
+                "created_at": run.created_at,
+                "status": run.status,
+                "brief": run.brief,
+                "core_summary": thesis.strip()[:240] if isinstance(thesis, str) else "",
+                "design_status": proposal.get("design_status")
+                if proposal.get("design_status") in {"PENDING_REVIEW", "CONFIRMED", "REJECTED"}
+                else None,
+                "source_draft_id": source_snapshot.get("draft_id")
+                if isinstance(source_snapshot, Mapping)
+                and isinstance(source_snapshot.get("draft_id"), str)
+                else None,
+                "source_draft_revision": source_snapshot.get("revision")
+                if isinstance(source_snapshot, Mapping)
+                and isinstance(source_snapshot.get("revision"), int)
+                and not isinstance(source_snapshot.get("revision"), bool)
+                else None,
+                "saved_draft_id": saved_draft_id,
+                "saved_draft_revision": review_audit.get("to_revision")
+                if isinstance(review_audit, Mapping)
+                and isinstance(review_audit.get("to_revision"), int)
+                else None,
+                "saved_draft_exists": saved_draft_id in saved_draft_ids
+                if saved_draft_id is not None
+                else False,
+                "stage_a_ready": (
+                    run.stage_status.get("core_concept") == "SUCCEEDED"
+                    and isinstance(run.core_proposal, Mapping)
+                ),
+            })
+            if len(results) >= limit:
+                break
+        return results
+
+    def latest_ai_generation_run(
+        self, character_id: str, *, generation_contract: str | None = None,
+        authoring_draft_id: str | None = None, source_fingerprint: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Discover matching persisted candidates without changing a Run or Draft.
+
+        Legacy callers retain latest-by-time behavior. V6 discovery ranks complete
+        pending candidates before failed/accepted history, then by creation time.
+        A Draft mismatch is excluded; a revision/source change remains visible as stale.
+        """
+        with PersistenceUnitOfWork(self.database_path) as unit:
+            if generation_contract is None:
                 record = unit.combat_skillkit_generation_runs.latest_for_character(character_id)
-        return self._generation_run_payload(record) if record is not None else None
+                return self._generation_run_payload(record) if record is not None else None
+            if generation_contract != _V6_UNIFIED_GENERATION_CONTRACT:
+                raise WebApplicationError("COMBAT_GENERATION_CONTRACT_INVALID", "不支持此候选生成契约。", status_code=400)
+            candidates = []
+            for record in unit.combat_skillkit_generation_runs.list_for_character(character_id):
+                if not _is_v6_unified_run(record):
+                    continue
+                if _is_design_first_run(record):
+                    continue
+                snapshot = record.character_context.get(_CURRENT_AUTHORING_DRAFT_SNAPSHOT_KEY)
+                acceptance = next((
+                    item for item in reversed(record.audits)
+                    if item.get("stage") == "v6_candidate_acceptance" and item.get("outcome") == "SUCCEEDED"
+                ), None)
+                binding = acceptance if acceptance else snapshot
+                bound_id = binding.get("draft_id") if isinstance(binding, Mapping) else None
+                revision_key = "to_revision" if acceptance else "revision"
+                bound_revision = binding.get(revision_key) if isinstance(binding, Mapping) else None
+                if bound_id != authoring_draft_id:
+                    continue
+                state = "PENDING" if record.status == "SUCCEEDED" else record.status
+                if acceptance:
+                    state = "ACCEPTED"
+                if any(item.get("stage") == "v6_candidate_review" and item.get("outcome") == "REJECTED" for item in record.audits):
+                    state = "REJECTED"
+                stale_reasons = []
+                if source_fingerprint and source_fingerprint != record.source_fingerprint:
+                    stale_reasons.append("角色来源已变化")
+                if bound_id:
+                    try:
+                        draft = unit.combat_skillkit_drafts.get(bound_id)
+                    except PersistenceRecordNotFoundError:
+                        continue
+                    if draft.character_id != character_id or draft.schema_version != "combat_authoring_draft_v1":
+                        continue
+                    if draft.revision != bound_revision:
+                        stale_reasons.append("绑定 Draft 修订已变化")
+                if stale_reasons and state == "PENDING":
+                    state = "STALE"
+                candidates.append((record, {
+                    "status": state, "draft_id": bound_id,
+                    "draft_revision": bound_revision, "stale_reasons": stale_reasons,
+                }))
+            if not candidates:
+                return None
+            # Stable repository order is the tie breaker. A later failure must
+            # not hide a complete pending candidate that the user paid to generate.
+            selected = next((
+                item for item in candidates
+                if item[1]["status"] == "PENDING" and not _is_v6_stage_b_only_run(item[0])
+            ), None)
+            selected = selected or next((item for item in candidates if item[1]["status"] == "PENDING"), None)
+            selected = selected or next((
+                item for item in candidates
+                if item[1]["status"] in {"STALE", "ACCEPTED", "REJECTED"}
+            ), candidates[0])
+            record, recovery = selected
+        payload = self._generation_run_payload(record)
+        payload["candidate_recovery"] = {**recovery, "history_count": len(candidates)}
+        return payload
+
+    def recover_authoring_name_attempts(self, run_id: str) -> dict[str, Any]:
+        """Explicitly recover name proposals from already-saved encrypted responses."""
+
+        self._recover_authoring_name_attempts(run_id)
+        return self.get_ai_generation_run(run_id)
+
+    def review_v6_candidate_impact(
+        self,
+        run_id: str,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Read the current draft and report safe V6 candidate replacement scope."""
+
+        selection = payload.get("selection")
+        if not isinstance(selection, Mapping):
+            raise _request_error("候选审核需要明确的 selection 对象。")
+        with PersistenceUnitOfWork(self.database_path) as unit:
+            run = _get_generation_run(unit, run_id)
+            candidate, context = _v6_candidate_review_context(unit, run)
+            plan = _v6_candidate_selection_plan(
+                run,
+                candidate,
+                context,
+                selection,
+                payload.get("expected_draft_revision"),
+            )
+        return {key: value for key, value in plan.items() if not key.startswith("_")}
+
+    def apply_v6_candidate(
+        self,
+        run_id: str,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Apply an explicit V6 selection through Draft revision CAS."""
+
+        selection = payload.get("selection")
+        if not isinstance(selection, Mapping):
+            raise _request_error("候选采纳需要明确的 selection 对象。")
+        try:
+            with PersistenceUnitOfWork(self.database_path) as unit:
+                run = _get_generation_run(unit, run_id)
+                candidate, context = _v6_candidate_review_context(unit, run)
+                plan = _v6_candidate_selection_plan(
+                    run,
+                    candidate,
+                    context,
+                    selection,
+                    payload.get("expected_draft_revision"),
+                )
+                if plan["blockers"]:
+                    raise WebApplicationError(
+                        "COMBAT_V6_CANDIDATE_REVIEW_BLOCKED",
+                        "所选组合存在未解决的机制或数值依赖；草稿未修改。",
+                        status_code=409,
+                        stage="v6_candidate_review",
+                        retryable=False,
+                        details={"blockers": plan["blockers"]},
+                    )
+
+                current = context["draft_record"]
+                merged = _merge_v6_candidate_selection(
+                    current,
+                    candidate,
+                    plan,
+                    run,
+                )
+                if merged.numeric is not None:
+                    resolved_numeric = plan.get("_resolved_numeric")
+                    if not isinstance(resolved_numeric, CombatAuthoringNumericIRV1):
+                        raise WebApplicationError(
+                            "COMBAT_V6_NUMERIC_REVIEW_MISSING",
+                            "保存前没有完成与预览一致的数值校验；草稿未修改。",
+                            status_code=409,
+                            stage="v6_candidate_review",
+                            retryable=False,
+                        )
+                    merged.numeric = resolved_numeric
+                try:
+                    merged = CombatAuthoringDraftV1.model_validate(merged.model_dump(mode="json"))
+                except ValidationError as error:
+                    issue = error.errors(include_input=False, include_context=False, include_url=False)[0]
+                    path = ".".join(str(part) for part in issue.get("loc", ())) or "draft"
+                    raise _request_error(f"候选合并后字段 {path} 未通过 Authoring Draft 校验；草稿未修改。") from None
+
+                prior_finalization = merged.finalization
+                merged.finalization = CombatAuthoringFinalizationV1(
+                    status="IN_PROGRESS",
+                    finalized_at=prior_finalization.finalized_at,
+                    finalized_revision=prior_finalization.finalized_revision,
+                    source_revision=prior_finalization.source_revision,
+                    design_id=prior_finalization.design_id,
+                    content_version=prior_finalization.content_version,
+                    content_digest=prior_finalization.content_digest,
+                )
+                merged_payload = merged.model_dump(mode="json")
+                if current is None:
+                    updated_draft = unit.combat_skillkit_drafts.create(
+                        run.character_id,
+                        "combat_authoring_draft_v1",
+                        run.source_fingerprint,
+                        merged_payload,
+                    )
+                    from_revision = None
+                else:
+                    updated_draft = unit.combat_skillkit_drafts.update(
+                        current.draft_id,
+                        current.revision,
+                        payload=merged_payload,
+                        source_fingerprint=current.source_fingerprint,
+                    )
+                    from_revision = current.revision
+
+                acceptance_audit = {
+                    "stage": "v6_candidate_acceptance",
+                    "outcome": "SUCCEEDED",
+                    "draft_id": updated_draft.draft_id,
+                    "from_revision": from_revision,
+                    "to_revision": updated_draft.revision,
+                    "selection": plan["selection"],
+                    "numeric_sources": plan["numeric_sources"],
+                    "dependencies": plan["dependencies"],
+                    "known_issues": plan.get("known_issues", []),
+                    "invalidated_mechanic_decisions": plan.get(
+                        "_invalidated_mechanic_decisions", []
+                    ),
+                    "candidate_fingerprint": _content_sha256({
+                        "run_id": run.run_id,
+                        "core_proposal": run.core_proposal,
+                        "skill_proposal": run.skill_proposal,
+                        "integrated_numeric_design": _integrated_numeric_design_payload(run),
+                    }),
+                }
+                updated_run = unit.combat_skillkit_generation_runs.update(
+                    run.run_id,
+                    expected_revision=run.revision,
+                    audits=[*run.audits, acceptance_audit],
+                )
+        except PersistenceWriteConflictError:
+            raise _conflict_error("作品或生成记录在审核期间已变化；本次候选没有保存，请重新读取差异。") from None
+        except sqlite3.IntegrityError:
+            raise _conflict_error("当前角色已有其他作品记录；候选未创建草稿，也没有覆盖现有作品。") from None
+
+        draft_response = self._authoring_draft_response(
+            updated_draft.character_id,
+            updated_draft,
+        )
+        draft_response["character_id"] = updated_draft.character_id
+        draft_response["run_id"] = merged.run_id
+        generation_payload = _generation_run_payload(
+            updated_run,
+            authoring_draft=draft_response,
+        )
+        generation_payload["authoring_name_recovery_available"] = bool(
+            self.response_artifact_store is not None
+            and any(
+                isinstance(item, Mapping)
+                and item.get("stage") == "authoring_name"
+                and item.get("attempt_state") == "STARTING"
+                and isinstance(item.get("response_artifact_id"), str)
+                and self.response_artifact_store.status(item["response_artifact_id"]) == "AVAILABLE"
+                for item in updated_run.audits
+            )
+        )
+        return {
+            "draft": draft_response,
+            "generation_run": generation_payload,
+        }
 
     def _recover_authoring_name_attempts(self, run_id: str) -> None:
         """Complete a reserved name audit from its encrypted response without a new call."""
@@ -1224,11 +3506,13 @@ class CombatSkillKitDesignerApplication:
             with PersistenceUnitOfWork(self.database_path) as unit:
                 repo = unit.combat_skillkit_generation_runs
                 record = _get_generation_run(unit, run_id)
+                if _is_v6_stage_b_only_run(record):
+                    raise _conflict_error("单独验收技能机制的任务没有人工恢复额度。")
                 if record.status not in {"FAILED", "INTERRUPTED_UNKNOWN", "CANCELLED"}:
                     raise _conflict_error("只有失败、已取消或中断的任务可以恢复。")
                 if record.resume_count >= 1:
                     raise _conflict_error("此任务已使用一次人工恢复额度；请检查结果后另行发起新任务。")
-                if record.pipeline_version not in {3, _STAGED_PIPELINE_VERSION}:
+                if record.pipeline_version not in {3, 4, _STAGED_PIPELINE_VERSION, _V6_PIPELINE_VERSION}:
                     raise WebApplicationError(
                         "COMBAT_SKILLKIT_PIPELINE_VERSION_UNSUPPORTED",
                         "这是旧版生成任务；原阶段结果仍可查看，但不能用新版契约恢复。",
@@ -1240,6 +3524,16 @@ class CombatSkillKitDesignerApplication:
                 if record.pipeline_version >= _AUTO_REPAIR_PIPELINE_VERSION:
                     stage_attempts = _provider_attempt_count(record.audits, stage=start_stage)
                     total_attempts = _provider_attempt_count(record.audits)
+                    transport_budget = _provider_transport_budget_projection(record.audits)
+                    if transport_budget["remaining"] == 0:
+                        raise WebApplicationError(
+                            "CALL_BUDGET_EXHAUSTED",
+                            "该任务已用完 6 次 Provider 传输额度，不能恢复或再次发送请求。",
+                            status_code=409,
+                            stage="generation_resume",
+                            retryable=False,
+                            details={"provider_transport_budget": transport_budget},
+                        )
                     if start_stage in _STAGED_PROVIDER_PHASES and (
                         stage_attempts >= _manual_resume_stage_limit(record, start_stage)
                         or total_attempts >= _MAX_PROVIDER_CALLS_PER_RUN
@@ -1255,6 +3549,27 @@ class CombatSkillKitDesignerApplication:
                     stage_status["mechanism_validation"] = "NOT_STARTED"
                     stage_status["human_review"] = "NOT_STARTED"
                 stage_status[start_stage] = "QUEUED"
+                audits = copy.deepcopy(record.audits)
+                previous_error = record.error
+                if isinstance(previous_error, Mapping):
+                    previous_details = _safe_stage_details(previous_error.get("details"))
+                    previous_details.pop("provider_call_status", None)
+                    audits.append({
+                        "stage": (
+                            previous_error.get("stage")
+                            if previous_error.get("stage") in record.stage_status
+                            else record.current_stage
+                        ),
+                        "outcome": "FAILED",
+                        "attempt_kind": "RESUME_SOURCE_FAILURE",
+                        "attempt_state": "COMPLETED",
+                        "final_status": "FAILED",
+                        "provider_call_status": "NOT_CALLED",
+                        "code": previous_error.get("code"),
+                        "reason_code": previous_error.get("reason_code"),
+                        "message": previous_error.get("message"),
+                        **previous_details,
+                    })
                 queued = repo.update(
                     run_id,
                     expected_revision=record.revision,
@@ -1262,6 +3577,7 @@ class CombatSkillKitDesignerApplication:
                     current_stage=start_stage,
                     base_kit=base_kit,
                     stage_status=stage_status,
+                    audits=audits,
                     error=None,
                     cancel_requested=False,
                     resume_count=record.resume_count + 1,
@@ -2319,7 +4635,7 @@ class CombatSkillKitDesignerApplication:
         with PersistenceUnitOfWork(self.database_path) as unit:
             record = _get_generation_run(unit, run_id)
         if (
-            record.pipeline_version not in {3, _STAGED_PIPELINE_VERSION}
+            record.pipeline_version not in {3, 4, _STAGED_PIPELINE_VERSION}
             or record.status != "FAILED"
             or record.current_stage != "numeric_constellations"
             or record.core_proposal is None
@@ -2429,7 +4745,7 @@ class CombatSkillKitDesignerApplication:
         with PersistenceUnitOfWork(self.database_path) as unit:
             record = _get_generation_run(unit, run_id)
         if (
-            record.pipeline_version not in {3, _STAGED_PIPELINE_VERSION}
+            record.pipeline_version not in {3, 4, _STAGED_PIPELINE_VERSION}
             or record.status != "FAILED"
             or record.current_stage != "skill_mechanics"
             or record.core_proposal is None
@@ -2529,26 +4845,7 @@ class CombatSkillKitDesignerApplication:
                 "feature_binding_review": _feature_binding_repair_review_from_payload(candidate),
                 "capability_gaps": _safe_repair_capability_gaps(candidate),
             }
-        support = proposal.skills["support"]
-        support_actions = [
-            *support.actions,
-            *(action for mode in support.modes for action in mode.actions),
-        ]
-        support_field_errors: list[dict[str, str]] = []
-        if support.input_type != "support_switch":
-            support_field_errors.append({
-                "field_path": "skills.support.input_type",
-                "error_type": "support_trigger_contract",
-                "rule_code": "SUPPORT_SWITCH_INPUT_REQUIRED",
-                "message": "Support 必须由支援切入身份触发，不能与普通换人或属性反应混为一类。",
-            })
-        if not any(action.machine_event == "legal_support_switch" for action in support_actions):
-            support_field_errors.append({
-                "field_path": "skills.support.actions",
-                "error_type": "support_trigger_contract",
-                "rule_code": "SUPPORT_LEGAL_SWITCH_EVENT_REQUIRED",
-                "message": "Support 至少需要一个合法支援切换事件；普通换人和反应事件不会替代它。",
-            })
+        support_field_errors = _support_switch_contract_issues(proposal.skills["support"])
         if support_field_errors:
             return {
                 "status": "FAILED",
@@ -2620,7 +4917,12 @@ class CombatSkillKitDesignerApplication:
                 error=error,
             )
 
-    def _generation_run_payload(self, run: Any) -> dict[str, Any]:
+    def _generation_run_payload(
+        self,
+        run: Any,
+        *,
+        include_authoring_draft: bool = True,
+    ) -> dict[str, Any]:
         # COMPAT: old failed attempts kept their body only in the encrypted
         # artifact. Hydrate a response copy; a GET must never rewrite history.
         run = SimpleNamespace(**{**vars(run), 'audits': copy.deepcopy(run.audits)})
@@ -2672,13 +4974,36 @@ class CombatSkillKitDesignerApplication:
             and isinstance(item.get("proposal_payload"), Mapping)
             for item in run.audits
         )
-        if has_pending_authoring_body:
+        if include_authoring_draft and has_pending_authoring_body:
             authoring_draft = self.get_authoring_draft(run.run_id)
-        return _generation_run_payload(
+            if authoring_draft is None and _is_v6_unified_run(run):
+                with PersistenceUnitOfWork(self.database_path) as unit:
+                    record = _v6_skill_revision_record(unit, run)
+                if record is not None:
+                    authoring_draft = {"draft_id": record.draft_id, "revision": record.revision}
+        result = _generation_run_payload(
             run,
             diagnostic_artifact_status=artifact_status,
             authoring_draft=authoring_draft,
         )
+        result["failure_summary"] = _generation_failure_summary(
+            run,
+            effective_status=result["effective_status"],
+            status_evidence=result["status_evidence"],
+            resume_available=result["resume_available"],
+        )
+        result["authoring_name_recovery_available"] = bool(
+            self.response_artifact_store is not None
+            and any(
+                isinstance(item, Mapping)
+                and item.get("stage") == "authoring_name"
+                and item.get("attempt_state") == "STARTING"
+                and isinstance(item.get("response_artifact_id"), str)
+                and self.response_artifact_store.status(item["response_artifact_id"]) == "AVAILABLE"
+                for item in run.audits
+            )
+        )
+        return result
 
     def _submit_generation_worker(
         self,
@@ -2693,14 +5018,138 @@ class CombatSkillKitDesignerApplication:
             provider,
             start_stage=start_stage,
         )
-        future.add_done_callback(lambda _future: self._generation_capacity.release())
+        future.add_done_callback(
+            lambda completed: self._generation_worker_completed(run_id, completed)
+        )
         return future
+
+    def _generation_worker_completed(self, run_id: str, future: Future[None]) -> None:
+        """Release capacity and converge only genuinely unhandled worker failures."""
+
+        self._generation_capacity.release()
+        try:
+            worker_error = future.exception()
+        except Exception as error:
+            worker_error = error
+        if worker_error is None:
+            return
+
+        diagnostic_reference = uuid4().hex
+        stage = "unknown"
+        persisted_run = None
+        terminal_write_exception_type: str | None = None
+        status_read_exception_type: str | None = None
+        provider_call_status = "UNKNOWN"
+        try:
+            current = self._load_generation_run(run_id)
+            persisted_run = current
+            stage = current.current_stage
+            provider_call_status = (
+                "UNKNOWN" if stage in _STAGED_PROVIDER_PHASES else "NOT_CALLED"
+            )
+            provider_attempt_id = _latest_generation_stage_attempt_id(current, stage)
+            if current.status not in _TERMINAL_GENERATION_STATUSES:
+                try:
+                    self._persist_run_failure(
+                        run_id,
+                        stage=stage,
+                        code="COMBAT_SKILLKIT_WORKER_UNHANDLED_ERROR",
+                        message="后台生成任务意外终止；系统没有自动重试，请检查失败记录。",
+                        details={
+                            "exception_type": type(worker_error).__name__,
+                            "reason_code": "UNHANDLED_GENERATION_WORKER_EXCEPTION",
+                            "provider_call_status": provider_call_status,
+                            "diagnostic_reference": diagnostic_reference,
+                        },
+                        reason_code="UNHANDLED_GENERATION_WORKER_EXCEPTION",
+                    )
+                except Exception as error:
+                    terminal_write_exception_type = type(error).__name__
+            try:
+                persisted_run = self._load_generation_run(run_id)
+            except Exception as error:
+                persisted_run = None
+                status_read_exception_type = type(error).__name__
+        except Exception as error:
+            status_read_exception_type = type(error).__name__
+
+        terminal_status = persisted_run.status if persisted_run is not None else "UNKNOWN"
+        persisted_status = persisted_run.status if persisted_run is not None else "UNKNOWN"
+        persisted_revision = persisted_run.revision if persisted_run is not None else None
+        persisted_updated_at = persisted_run.updated_at if persisted_run is not None else None
+        provider_attempt_id = (
+            _latest_generation_stage_attempt_id(persisted_run, stage)
+            if persisted_run is not None
+            else None
+        )
+
+        frames = [
+            {
+                "file": Path(frame.filename).name[:128] or "<unknown>",
+                "function": frame.name[:128] or "<unknown>",
+                "line": frame.lineno,
+            }
+            for frame in traceback.extract_tb(worker_error.__traceback__)[-8:]
+        ]
+        outcome = (
+            "FAILED" if terminal_status == "FAILED"
+            else "PRESERVED_TERMINAL" if terminal_status in _TERMINAL_GENERATION_STATUSES
+            else "TERMINAL_WRITE_FAILED" if terminal_write_exception_type is not None
+            else "TERMINALIZATION_UNCONFIRMED"
+        )
+        terminal_state_persisted = terminal_status in _TERMINAL_GENERATION_STATUSES
+        status_evidence_persisted = False
+        if (
+            outcome == "TERMINAL_WRITE_FAILED"
+            and persisted_run is not None
+            and persisted_status in {"QUEUED", "RUNNING"}
+        ):
+            status_evidence_persisted = _write_generation_terminal_status_diagnostic({
+                "schema_version": _TERMINAL_STATUS_DIAGNOSTIC_SCHEMA,
+                "run_id": run_id,
+                "diagnostic_reference": diagnostic_reference,
+                "terminal_write_attempt_id": diagnostic_reference,
+                "provider_attempt_id": provider_attempt_id,
+                "stage": stage,
+                "reason_code": "UNHANDLED_GENERATION_WORKER_EXCEPTION",
+                "persisted_status": persisted_status,
+                "persisted_revision": persisted_revision,
+                "persisted_updated_at": persisted_updated_at,
+                "terminalization_outcome": outcome,
+                "terminal_status": "UNKNOWN",
+                "effective_status": "INTERRUPTED_UNKNOWN",
+                "terminal_state_persisted": False,
+                "worker_exception_type": type(worker_error).__name__,
+                "terminal_write_exception_type": terminal_write_exception_type,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            })
+        _write_generation_worker_diagnostic({
+            "diagnostic_reference": diagnostic_reference,
+            "occurred_at": datetime.now(timezone.utc).isoformat(),
+            "run_id": run_id,
+            "stage": stage,
+            "provider_attempt_id": provider_attempt_id,
+            "exception_type": type(worker_error).__name__,
+            "reason_code": "UNHANDLED_GENERATION_WORKER_EXCEPTION",
+            "provider_call_status": provider_call_status,
+            "terminalization_outcome": outcome,
+            "terminal_status": terminal_status,
+            "persisted_status": persisted_status,
+            "persisted_revision": persisted_revision,
+            "terminal_write_attempt_id": diagnostic_reference if terminal_write_exception_type else None,
+            "terminal_state_persisted": terminal_state_persisted,
+            "terminal_write_exception_type": terminal_write_exception_type,
+            "status_read_exception_type": status_read_exception_type,
+            "status_evidence_persisted": status_evidence_persisted,
+            "traceback_frames": frames,
+        })
 
     def _prepare_staged_generation(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         character_id = payload.get("character_id")
         brief = payload.get("brief")
         scope = payload.get("scope")
         workflow_mode = payload.get("workflow_mode", "legacy_full")
+        generation_contract = payload.get("generation_contract")
         if not isinstance(character_id, str) or not _SAFE_CHARACTER_ID.fullmatch(character_id):
             raise _request_error("AI 设计需要合法的角色 ID。")
         if not isinstance(brief, str) or not brief.strip():
@@ -2711,6 +5160,30 @@ class CombatSkillKitDesignerApplication:
             raise _request_error("分阶段生成仅接受完整技能组范围。")
         if not isinstance(workflow_mode, str) or workflow_mode not in {"legacy_full", "product_workbench_vnext"}:
             raise _request_error("创作流程类型不正确。")
+        if generation_contract is not None and generation_contract != _V6_UNIFIED_GENERATION_CONTRACT:
+            raise _request_error("生成契约版本不正确。")
+        if generation_contract == _V6_UNIFIED_GENERATION_CONTRACT and workflow_mode != "product_workbench_vnext":
+            raise _request_error("V6 统一生成契约必须运行在现有 VNext 创作工作台中。")
+        bridge_request = payload.get("authoring_bridge")
+        bridge_slots: list[str] | None = None
+        if bridge_request is not None:
+            if (
+                generation_contract != _V6_UNIFIED_GENERATION_CONTRACT
+                or workflow_mode != "product_workbench_vnext"
+            ):
+                raise _request_error("历史草稿补全必须使用 V6 统一工作流。")
+            if not isinstance(bridge_request, Mapping):
+                raise _request_error("authoring_bridge 必须是明确的技能范围对象。")
+            raw_bridge_slots = bridge_request.get("allowed_skill_slots")
+            if (
+                not isinstance(raw_bridge_slots, list)
+                or not raw_bridge_slots
+                or any(not isinstance(item, str) for item in raw_bridge_slots)
+                or len(raw_bridge_slots) != len(set(raw_bridge_slots))
+                or set(raw_bridge_slots) - set(ALL_SKILL_SLOTS)
+            ):
+                raise _request_error("历史草稿补全必须明确选择不重复且受支持的技能范围。")
+            bridge_slots = list(raw_bridge_slots)
         try:
             world_character = self.world.get_character(character_id)
             current_kit = world_character.kit
@@ -2771,6 +5244,41 @@ class CombatSkillKitDesignerApplication:
                 current_kit = copy.deepcopy(dict(current_kit))
                 current_kit["_numeric_growth_curve_snapshot"] = growth_curve
         compact_context = _compact_character_context(character_context)
+        authoring_draft_snapshot = self._load_authoring_draft_generation_snapshot(
+            payload,
+            character_id=character_id,
+            brief=brief.strip(),
+            allow_unsaved_brief=payload.get("generation_mode") == "design_first",
+        )
+        if authoring_draft_snapshot is not None:
+            compact_context[_CURRENT_AUTHORING_DRAFT_SNAPSHOT_KEY] = authoring_draft_snapshot
+        if bridge_slots is not None:
+            if authoring_draft_snapshot is None:
+                raise _request_error("历史草稿补全必须绑定当前 Authoring Draft；没有创建生成任务。")
+            saved_core = authoring_draft_snapshot["content"].get("core_concept")
+            if saved_core is not None:
+                try:
+                    parsed_core = concept_ir_from_payload(saved_core)
+                except (CreativeIRValidationError, ValidationError, TypeError, ValueError):
+                    raise _conflict_error(
+                        "历史 Draft 的 Stage A 概念无法验证；没有创建生成任务，也没有覆盖原设计。"
+                    ) from None
+                if not isinstance(parsed_core, CombatSkillKitConceptIRV2):
+                    raise _conflict_error(
+                        "历史 Draft 的 Stage A 概念不是 V6 支持的结构；没有创建生成任务。"
+                    )
+            compact_context[_AUTHORING_BRIDGE_SCOPE_KEY] = {
+                "schema_version": _AUTHORING_BRIDGE_SCHEMA_VERSION,
+                "allowed_skill_slots": bridge_slots,
+                "draft_id": authoring_draft_snapshot["draft_id"],
+                "revision": authoring_draft_snapshot["revision"],
+                "numeric_target_catalog_digest": authoring_draft_snapshot["numeric_target_coverage"]["catalog_digest"],
+                "source_content_fingerprint": _content_sha256({
+                    "content": authoring_draft_snapshot["content"],
+                    "numeric_values": authoring_draft_snapshot["numeric_values"],
+                    "numeric_target_catalog_digest": authoring_draft_snapshot["numeric_target_coverage"]["catalog_digest"],
+                }),
+            }
         return {
             "character_id": character_id,
             "display_name": display_name,
@@ -2779,6 +5287,109 @@ class CombatSkillKitDesignerApplication:
             "character_context": compact_context,
             "source_fingerprint": source_fingerprint,
             "workflow_mode": workflow_mode,
+            "generation_contract": generation_contract,
+        }
+
+    def _load_authoring_draft_generation_snapshot(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        character_id: str,
+        brief: str,
+        allow_unsaved_brief: bool = False,
+    ) -> dict[str, Any] | None:
+        """Freeze a selected Draft revision into the immutable generation Run.
+
+        Design-first treats the live Brief as a separate request input, so a
+        user can try an unsaved direction while the Draft ID/revision still
+        binds the exact source content. Typed generation retains the saved-Brief
+        equality check.
+        """
+
+        draft_id = payload.get("authoring_draft_id")
+        expected_revision = payload.get("authoring_draft_revision")
+        if draft_id is None and expected_revision is None:
+            return None
+        if not isinstance(draft_id, str) or not draft_id or len(draft_id) > 128:
+            raise _request_error("所选创作草稿 ID 不正确。")
+        if isinstance(expected_revision, bool) or not isinstance(expected_revision, int) or expected_revision < 1:
+            raise _request_error("所选创作草稿修订号不正确。")
+
+        linked_audits: list[Any] = []
+        with PersistenceUnitOfWork(self.database_path) as unit:
+            try:
+                record = unit.combat_skillkit_drafts.get(draft_id)
+            except PersistenceRecordNotFoundError:
+                raise _conflict_error("所选创作草稿已不存在；没有创建生成任务。") from None
+            linked_run_id = record.payload.get("run_id") if isinstance(record.payload, Mapping) else None
+            if isinstance(linked_run_id, str) and linked_run_id:
+                try:
+                    linked_run = unit.combat_skillkit_generation_runs.get(linked_run_id)
+                except PersistenceRecordNotFoundError:
+                    linked_run = None
+                if (
+                    linked_run is not None
+                    and linked_run.character_id == record.character_id
+                    and linked_run.source_fingerprint == record.source_fingerprint
+                ):
+                    linked_audits = list(linked_run.audits)
+
+        if record.character_id != character_id:
+            raise _conflict_error("所选创作草稿属于其他角色；没有创建生成任务。")
+        if record.schema_version != "combat_authoring_draft_v1":
+            raise _conflict_error("所选草稿不是 Combat Authoring Draft；没有创建生成任务。")
+        if record.revision != expected_revision:
+            raise _conflict_error("所选创作草稿已更新；请重新载入后再生成。")
+
+        try:
+            draft = CombatAuthoringDraftV1.model_validate(record.payload)
+        except ValidationError:
+            raise _conflict_error("所选创作草稿结构已变化或无法读取；没有创建生成任务。") from None
+        if not allow_unsaved_brief and draft.creative_brief.strip() != brief:
+            raise _conflict_error("当前设计要求尚未保存到所选草稿；没有创建生成任务。")
+        numeric_target_coverage = _authoring_draft_numeric_target_coverage(draft, linked_audits)
+
+        content = {
+            "core_concept": copy.deepcopy(draft.core_concept),
+            "skills": {
+                slot: skill.model_dump(mode="json")
+                for slot, skill in sorted(draft.skills.items())
+            },
+            # C1–C6 can change the resource and state rules of base skills.
+            # Stage B receives those saved effects, but not the numeric values
+            # from the same draft's numeric table.
+            "constellations": (
+                [item.model_dump(mode="json") for item in draft.numeric.constellations]
+                if draft.numeric is not None
+                else []
+            ),
+            "mechanism_notes": list(draft.mechanism_notes),
+            "states": list(draft.states),
+            "typed_states": [
+                state.model_dump(mode="json") for state in draft.typed_states or []
+            ],
+            "typed_mechanic_program": (
+                draft.typed_mechanic_program.model_dump(mode="json")
+                if draft.typed_mechanic_program is not None
+                else None
+            ),
+            "approved_mechanic_decisions": copy.deepcopy(draft.approved_mechanic_decisions),
+            "mechanism_gap": draft.mechanism_gap,
+            "r_status": draft.r_status,
+        }
+        return {
+            "draft_id": record.draft_id,
+            "revision": record.revision,
+            "source_fingerprint": record.source_fingerprint,
+            "content": content,
+            # Keep saved numbers available for the review UI without exposing them
+            # as Stage B design instructions. Stage B receives `content` only.
+            "numeric_values": (
+                [item.model_dump(mode="json") for item in draft.numeric.values]
+                if draft.numeric is not None
+                else []
+            ),
+            "numeric_target_coverage": numeric_target_coverage,
         }
 
     def _refresh_growth_curve_snapshot(self, run: Any) -> dict[str, Any]:
@@ -2814,10 +5425,18 @@ class CombatSkillKitDesignerApplication:
             if run.cancel_requested:
                 self._finish_generation_cancelled(run_id, provider_call_status="NOT_CALLED")
                 return
-            if run.pipeline_version not in {3, _STAGED_PIPELINE_VERSION}:
+            if run.pipeline_version not in {3, 4, _STAGED_PIPELINE_VERSION, _V6_PIPELINE_VERSION}:
                 raise WebApplicationError(
                     "COMBAT_SKILLKIT_PIPELINE_VERSION_UNSUPPORTED",
                     "这是旧版生成任务；原结果仍可查看，但不能用新版契约恢复。",
+                    status_code=409,
+                    stage="generation_resume",
+                    retryable=False,
+                )
+            if run.pipeline_version == _V6_PIPELINE_VERSION and not _is_v6_unified_run(run):
+                raise WebApplicationError(
+                    "COMBAT_SKILLKIT_PIPELINE_VERSION_UNSUPPORTED",
+                    "V6 统一生成记录缺少工作台契约标记；不会按其他流程继续。",
                     status_code=409,
                     stage="generation_resume",
                     retryable=False,
@@ -2832,10 +5451,24 @@ class CombatSkillKitDesignerApplication:
                 if run.cancel_requested:
                     self._finish_generation_cancelled(run_id, provider_call_status="NOT_CALLED")
                     return
+            elif (
+                _is_design_first_run(run)
+                and _is_explicit_full_redesign_run(run)
+                and run.core_proposal is None
+            ):
+                # The complete prose plan is the first useful artifact here;
+                # this Design-first branch does not consume a Stage A concept.
+                concept = None
             else:
                 if run.core_proposal is None:
                     raise _resume_state_error("已保存的核心玩法阶段不存在。")
                 concept = concept_ir_from_payload(run.core_proposal)
+
+            if _is_design_first_run(run):
+                proposal = self._generate_design_first_stage(run, model)
+                if proposal is None:
+                    return
+                return
 
             if start_stage in {"core_concept", "skill_mechanics"}:
                 run = self._load_generation_run(run_id)
@@ -2849,7 +5482,10 @@ class CombatSkillKitDesignerApplication:
                 if run.cancel_requested:
                     self._finish_generation_cancelled(run_id, provider_call_status="NOT_CALLED")
                     return
-                if _PRODUCT_WORKBENCH_SCOPE in run.scope:
+                if _is_v6_stage_b_only_run(run):
+                    # Stage B already persisted the read-only review candidate.
+                    return
+                if _PRODUCT_WORKBENCH_SCOPE in run.scope and not _is_v6_unified_run(run):
                     # The user-facing skills operation ends here. Constellations
                     # and numeric design are separately authorized draft actions.
                     return
@@ -2858,7 +5494,21 @@ class CombatSkillKitDesignerApplication:
                     raise _resume_state_error("已保存的技能机制阶段不存在。")
                 mechanics = mechanics_ir_from_payload(run.skill_proposal, concept=concept)
 
-            if start_stage in {"core_concept", "skill_mechanics", "numeric_constellations"}:
+            if _uses_integrated_numeric_design(run):
+                numeric = self._run_integrated_numeric_design(
+                    run_id,
+                    model,
+                    concept,
+                    mechanics,
+                    start_stage=start_stage,
+                )
+                if numeric is None:
+                    return
+                run = self._load_generation_run(run_id)
+                if run.cancel_requested:
+                    self._finish_generation_cancelled(run_id, provider_call_status="NOT_CALLED")
+                    return
+            elif start_stage in {"core_concept", "skill_mechanics", "numeric_constellations"}:
                 run = self._load_generation_run(run_id)
                 if run.cancel_requested:
                     self._finish_generation_cancelled(run_id, provider_call_status="NOT_CALLED")
@@ -2889,7 +5539,7 @@ class CombatSkillKitDesignerApplication:
                     run_id,
                     provider_call_status=(
                         "UNKNOWN"
-                        if run.current_stage in {"core_concept", "skill_mechanics", "numeric_constellations"}
+                        if run.current_stage in _STAGED_PROVIDER_PHASES
                         else "NOT_CALLED"
                     ),
                 )
@@ -2950,6 +5600,18 @@ class CombatSkillKitDesignerApplication:
             self._set_stage_status(run.run_id, stage, "VALIDATING")
             return validator(turn)
         except _StagedGenerationFailure as initial_failure:
+            if _is_design_first_run(run):
+                initial_failure.details.update({
+                    "automatic_repair_status": "NOT_ATTEMPTED",
+                    "automatic_repair_reason": "DESIGN_FIRST_SINGLE_PASS",
+                })
+                raise
+            if _is_v6_stage_b_pro_experiment_run(run):
+                initial_failure.details.update({
+                    "automatic_repair_status": "NOT_ATTEMPTED",
+                    "automatic_repair_reason": "STAGE_B_EXPERIMENT_SINGLE_REQUEST_LIMIT",
+                })
+                raise
             if not _auto_repair_eligible(initial_failure):
                 if run.pipeline_version >= _AUTO_REPAIR_PIPELINE_VERSION:
                     initial_failure.details.update({
@@ -2961,6 +5623,17 @@ class CombatSkillKitDesignerApplication:
                 initial_failure.details.update({
                     "automatic_repair_status": "NOT_ATTEMPTED",
                     "automatic_repair_reason": "LEGACY_RUN_NOT_AUTHORIZED",
+                })
+                raise
+            if (
+                prompt.response_format == COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1
+                and not isinstance(initial_failure.repair_candidate, Mapping)
+            ):
+                # An unparseable Stage B reply has no trustworthy before
+                # object. Regenerating the kit could change valid design.
+                initial_failure.details.update({
+                    "automatic_repair_status": "NOT_ATTEMPTED",
+                    "automatic_repair_reason": "REPAIR_SCOPE_UNVERIFIABLE",
                 })
                 raise
             if not self._repair_artifact_is_available(initial_failure, run.run_id):
@@ -3001,6 +5674,21 @@ class CombatSkillKitDesignerApplication:
                     initial_failure.audit = None
                 if reserve_reason == "CANCELLED_BEFORE_REPAIR":
                     initial_failure.details["provider_call_status"] = "RESPONSE_RECEIVED"
+                elif reserve_reason == "CALL_BUDGET_EXHAUSTED":
+                    current = self._load_generation_run(run.run_id)
+                    initial_failure.code = "COMBAT_SKILLKIT_AI_FAILED"
+                    initial_failure.message = (
+                        "Provider 传输预算已用完；当前候选未通过严格校验，自动修复没有发送请求。"
+                    )
+                    initial_failure.reason_code = "CALL_BUDGET_EXHAUSTED"
+                    initial_failure.details.update({
+                        "failure_category": "provider",
+                        "reason_code": "CALL_BUDGET_EXHAUSTED",
+                        "provider_call_status": "NOT_CALLED",
+                        "provider_transport_budget": _provider_transport_budget_projection(
+                            current.audits
+                        ),
+                    })
                 raise
 
             # The initial failure and a repair reservation are durable before
@@ -3039,6 +5727,8 @@ class CombatSkillKitDesignerApplication:
                         "validation_result": "FAIL",
                         "final_status": "REJECTED",
                         "repair_reason": "AUTO_REPAIR_MODIFIED_VALID_CONTENT",
+                        "repair_scope_status": "FAILED",
+                        "repair_scope_violations": scope_violations,
                     }
                     raise _StagedGenerationFailure(
                         code="COMBAT_SKILLKIT_AUTO_REPAIR_SCOPE_VIOLATION",
@@ -3052,6 +5742,8 @@ class CombatSkillKitDesignerApplication:
                             "reason_code": "AUTO_REPAIR_MODIFIED_VALID_CONTENT",
                             "provider_call_status": repair_audit.get("provider_call_status", "UNKNOWN"),
                             "field_paths": scope_violations,
+                            "repair_scope_status": "FAILED",
+                            "repair_scope_violations": scope_violations,
                             "field_errors": [
                                 {
                                     "field_path": path,
@@ -3087,6 +5779,8 @@ class CombatSkillKitDesignerApplication:
                     "automatic_repair_status": "SUCCEEDED",
                     **_artifact_audit_reference(artifact),
                 })
+                if prompt.response_format == COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1:
+                    repair_audit["repair_scope_status"] = "PASSED"
                 self._complete_auto_repair_attempt(
                     run.run_id,
                     repair_attempt_id,
@@ -3094,6 +5788,18 @@ class CombatSkillKitDesignerApplication:
                 )
                 return repaired_value, repair_audit
             except _StagedGenerationFailure as repair_failure:
+                repair_scope_violations = _repair_scope_violation_paths(
+                    stage,
+                    initial_failure.repair_candidate,
+                    repair_failure.repair_candidate,
+                    initial_failure.details,
+                )
+                if repair_scope_violations:
+                    repair_failure.details["repair_scope_status"] = "FAILED"
+                    repair_failure.details["repair_scope_violations"] = repair_scope_violations
+                    if repair_failure.audit is not None:
+                        repair_failure.audit["repair_scope_status"] = "FAILED"
+                        repair_failure.audit["repair_scope_violations"] = repair_scope_violations
                 repair_validation_failed = (
                     _auto_repair_eligible(repair_failure)
                     or repair_failure.details.get("failure_category") == "repair_scope"
@@ -3134,6 +5840,8 @@ class CombatSkillKitDesignerApplication:
                     "response_contract": repair_failure.details.get("response_contract"),
                     "field_errors": repair_failure.details.get("field_errors", []),
                     "field_paths": repair_failure.details.get("field_paths", []),
+                    "repair_scope_status": repair_failure.details.get("repair_scope_status"),
+                    "repair_scope_violations": repair_failure.details.get("repair_scope_violations", []),
                     "provider_call_status": repair_failure.details.get("provider_call_status"),
                     "usage": repair_failure.details.get("usage"),
                     "diagnostic_artifact_id": repair_failure.details.get("diagnostic_artifact_id"),
@@ -3153,6 +5861,25 @@ class CombatSkillKitDesignerApplication:
                     )
                 repair_field_errors = repair_failure.details.get("field_errors")
                 if isinstance(repair_field_errors, list) and repair_field_errors:
+                    repair_field_errors = list(repair_field_errors)
+                else:
+                    repair_field_errors = []
+                existing_repair_paths = {
+                    item.get("field_path")
+                    for item in repair_field_errors
+                    if isinstance(item, Mapping) and isinstance(item.get("field_path"), str)
+                }
+                for path in repair_scope_violations:
+                    if path not in existing_repair_paths:
+                        repair_field_errors.append({
+                            "field_path": path,
+                            "error_type": "repair_scope_violation",
+                            "rule_code": "VALID_CONTENT_CHANGED",
+                            "message": "自动纠错改动了与本次校验错误无关的设计内容；请保留原提案并仅修复已诊断字段。",
+                            "repair_guidance": "该内容已保留在原始候选中；若确需调整，应在后续人工审核中明确选择。",
+                            "automatic_repair": "ATTEMPTED_FAILED",
+                        })
+                if repair_field_errors:
                     for field_error in repair_field_errors:
                         if isinstance(field_error, dict):
                             field_error["automatic_repair"] = "ATTEMPTED_FAILED"
@@ -3171,10 +5898,16 @@ class CombatSkillKitDesignerApplication:
                         for path in repair_failure.details["field_paths"]
                         if isinstance(path, str)
                     ]
-                initial_failure.message = (
-                    "首次提案未通过严格校验；系统已自动纠错一次，但纠错结果仍未通过校验。"
-                    "已完成阶段仍保留，当前草稿和正式 Canon 均未修改。"
-                )
+                if repair_failure.details.get("failure_category") == "provider":
+                    initial_failure.message = (
+                        "首次提案未通过严格校验；自动纠错未收到可验证的 Provider 响应。"
+                        "已完成阶段仍保留，当前草稿和正式 Canon 均未修改。"
+                    )
+                else:
+                    initial_failure.message = (
+                        "首次提案未通过严格校验；系统已自动纠错一次，但纠错结果仍未通过校验。"
+                        "已完成阶段仍保留，当前草稿和正式 Canon 均未修改。"
+                    )
                 raise initial_failure from None
             except Exception as error:
                 internal_audit = {
@@ -3267,6 +6000,15 @@ class CombatSkillKitDesignerApplication:
             fixed_outputs["core_concept"] = run.core_proposal
         if stage == "numeric_constellations" and run.skill_proposal is not None:
             fixed_outputs["skill_mechanics"] = run.skill_proposal
+        integrated_baseline = None
+        if (
+            _uses_integrated_numeric_design(run)
+            and stage in {"initial_numeric_design", "numeric_constellations"}
+        ):
+            initial_audit = _integrated_initial_numeric_audit(run.audits)
+            if initial_audit is not None:
+                integrated_baseline = initial_audit.get("proposal_payload")
+                fixed_outputs["stage_b_initial_numeric_design"] = integrated_baseline
         repair_payload = {
             "schema_version": "combat-skillkit-stage-repair/1.0",
             "stage": stage,
@@ -3287,8 +6029,30 @@ class CombatSkillKitDesignerApplication:
                 "共享 Feature 操作必须各自给出不同的验收预期；不得声称已经存在尚未产生的事件轨迹。",
                 "未知机制仍应保留设计意图；不要为了通过结构校验而宣称机制已验证。",
                 "只修反馈指出的字段及机制前置条件错误；不得丢弃有效设计或扩大修改范围。",
+                "首轮校验可能在结构错误处提前停止；返回前还要按完整 response_contract 复核原始对象，对其中可直接判定的其他违约一并精确修复。只改已证实的错误及必要依赖；不得重写无关有效字段。",
             ],
         }
+        partial_diagnostics = failure.details.get("partial_semantic_diagnostics")
+        if isinstance(partial_diagnostics, Mapping):
+            # The full field-level diagnostics already travel in
+            # validation_errors; repeat only their completeness summary.
+            repair_payload["partial_semantic_diagnostics"] = dict(partial_diagnostics)
+        if _uses_integrated_numeric_design(run) and stage in {"initial_numeric_design", "numeric_constellations"}:
+            source_payload = original_prompt.authoring_payload or {}
+            repair_payload["integrated_design_context"] = {
+                "design_phase": (
+                    "stage_c_numeric_calibration"
+                    if stage == "numeric_constellations"
+                    else "stage_b_initial_numeric_design"
+                ),
+                "numeric_targets": copy.deepcopy(source_payload.get("numeric_targets", [])),
+                "initial_numeric_design": copy.deepcopy(integrated_baseline),
+                "design_fingerprint": source_payload.get("design_fingerprint"),
+                "mechanic_fingerprint": source_payload.get("mechanic_fingerprint"),
+                "numeric_target_directory_fingerprint": source_payload.get(
+                    "numeric_target_directory_fingerprint"
+                ),
+            }
         if normalized_candidate is not None and normalized_candidate != original_output:
             repair_payload["deterministically_normalized_candidate"] = normalized_candidate
         if stage == "skill_mechanics" and isinstance(normalized_candidate, Mapping):
@@ -3299,8 +6063,14 @@ class CombatSkillKitDesignerApplication:
                     normalized_candidate, validation_errors, concept
                 )
                 repair_payload["repair_instructions"].extend([
+                    "只返回一个完整 JSON 对象；各对象内的字段键只能出现一次。最后的 } 后立即结束，不加围栏或说明。",
                     "按 field_repairs 的 timing_intent、namespace 类型和依赖关系修复，不要输出 machine_event/reference_id。",
+                    "field_repairs 的路径是实际 JSON 路径。按 allowed_fields 检查对象，按 timing_guidance 和 allowed_timing_combinations 核对具体位置与前置条件。",
+                    "优先复制 deterministically_normalized_candidate（没有时复制 original_model_output），保留非空原值、动作和文本。只改已诊断字段及明确允许的依赖，无法保留原意时不要重写技能。",
+                    "遇到 MECHANIC_ID_NAMESPACE_COLLISION 时，只能把 related_state_reference_paths 中同一 State 的 id 一致改为一个未占用 State ID；不得改 namespace、Resource 引用或其他 State。",
+                    "mechanism_notes 与所有未诊断的设计文本必须逐字保留；不要为解释字段修复而新增或改写备注。",
                     "保留所有合法的原动作和 Stage A 绑定；如核心设计无可执行实现，保留创意并明确表示 Runtime GAP。",
+                    "若设计依赖当前 IR/Runtime 无法表达的资源数量缩放关系，保留该机制意图并标记能力缺口；不得用虚构 State、固定伤害或删除机制换取校验通过。",
                 ])
             else:
                 repair_payload["mechanic_contract"] = stage_b_mechanic_contract(concept)
@@ -3319,13 +6089,22 @@ class CombatSkillKitDesignerApplication:
         if len(encoded.encode("utf-8")) > 300_000:
             raise StageResponseArtifactError("AUTO_REPAIR_PROMPT_TOO_LARGE")
         authoring_payload = dict(original_prompt.authoring_payload or {})
+        if stage == "skill_mechanics" and "mechanic_contract" in repair_payload:
+            authoring_payload.pop("mechanic_contract", None)
+            authoring_payload.pop("core_concept", None)
         authoring_payload["bounded_stage_repair"] = repair_payload
+        repair_system_contract = (
+            original_prompt.system_contract
+            + " 这次调用只修复既有阶段输出，保留已正确的设计；仅按字段级校验反馈修改。"
+        )
+        if original_prompt.response_format == COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1:
+            repair_system_contract += (
+                "只返回一个完整的 JSON 对象，每个对象的字段键只写一次，禁止围栏和说明。"
+                "最后一个 } 后立即结束。"
+            )
         return replace(
             original_prompt,
-            system_contract=(
-                original_prompt.system_contract
-                + " 这次调用只修复既有阶段输出，保留已正确的设计；仅按字段级校验反馈修改。"
-            ),
+            system_contract=repair_system_contract,
             messages=(
                 *original_prompt.messages,
                 ConversationMessage(
@@ -3355,77 +6134,108 @@ class CombatSkillKitDesignerApplication:
         if initial_audit is None:
             return None, "INITIAL_ATTEMPT_AUDIT_UNAVAILABLE"
         repair_attempt_id = uuid4().hex
-        with PersistenceUnitOfWork(self.database_path) as unit:
-            repo = unit.combat_skillkit_generation_runs
-            current = _get_generation_run(unit, run_id)
-            if (
-                current.pipeline_version < _AUTO_REPAIR_PIPELINE_VERSION
-                or current.status != "RUNNING"
-                or current.current_stage != stage
-            ):
-                return None, "RUN_NOT_ELIGIBLE"
-            audits = copy.deepcopy(current.audits)
-            if any(
-                isinstance(item, Mapping)
-                and item.get("stage") == stage
-                and item.get("attempt_kind") == "AI_REPAIR"
-                for item in audits
-            ):
-                return None, "REPAIR_ALREADY_RESERVED"
-            stage_count_before = _provider_attempt_count(audits, stage=stage)
-            initial_entry = _tag_provider_attempt(
-                initial_audit,
-                attempt_id=uuid4().hex,
-                attempt_kind="INITIAL_GENERATION",
-                attempt_index=stage_count_before + 1,
-            )
-            audits.append(initial_entry)
-            if current.cancel_requested:
-                repo.update(
-                    run_id,
-                    expected_revision=current.revision,
-                    audits=audits,
-                )
-                return None, "CANCELLED_BEFORE_REPAIR"
-            if (
-                stage_count_before + 1 >= _MAX_PROVIDER_CALLS_PER_STAGE
-                or _provider_attempt_count(audits) >= _MAX_PROVIDER_CALLS_PER_RUN
-            ):
-                repo.update(
-                    run_id,
-                    expected_revision=current.revision,
-                    audits=audits,
-                )
-                return None, "CALL_BUDGET_EXHAUSTED"
-            reservation = {
-                "stage": stage,
-                "outcome": "IN_PROGRESS",
-                "attempt_id": repair_attempt_id,
-                "attempt_kind": "AI_REPAIR",
-                "attempt_index": stage_count_before + 2,
-                "attempt_state": "STARTING",
-                "automatic_repair_status": "IN_PROGRESS",
-                "repair_reason": repair_reason,
-                "provider": current.provider,
-                "model": current.model,
-                "response_contract": response_contract,
-                "provider_call_status": "UNKNOWN",
-                "usage": None,
-                "output_token_budget": COMPACT_OUTPUT_TOKEN_BUDGETS[stage],
-            }
-            audits.append(reservation)
-            stage_status = dict(current.stage_status)
-            stage_status[stage] = "AI_REPAIRING"
-            repo.update(
-                run_id,
-                expected_revision=current.revision,
-                expected_cancel_requested=False,
-                status="RUNNING",
-                stage_status=stage_status,
-                audits=audits,
-                error=None,
-            )
-        return repair_attempt_id, "RESERVED"
+        for lock_attempt in range(_AUTO_REPAIR_RESERVATION_MAX_ATTEMPTS):
+            try:
+                # INVARIANT: take SQLite's write reservation before reading the
+                # Run. A competing reservation waits, then rereads the committed
+                # audit/revision instead of upgrading a stale deferred snapshot.
+                with PersistenceUnitOfWork(
+                    self.database_path,
+                    busy_timeout_ms=_AUTO_REPAIR_RESERVATION_BUSY_TIMEOUT_MS,
+                    transaction_mode="IMMEDIATE",
+                ) as unit:
+                    repo = unit.combat_skillkit_generation_runs
+                    current = _get_generation_run(unit, run_id)
+                    if (
+                        current.pipeline_version < _AUTO_REPAIR_PIPELINE_VERSION
+                        or current.status != "RUNNING"
+                        or current.current_stage != stage
+                    ):
+                        return None, "RUN_NOT_ELIGIBLE"
+                    audits = copy.deepcopy(current.audits)
+                    if any(
+                        isinstance(item, Mapping)
+                        and item.get("stage") == stage
+                        and item.get("attempt_kind") == "AI_REPAIR"
+                        and (
+                            item.get("attempt_state") in {"STARTING", "IN_PROGRESS"}
+                            or (
+                                item.get("attempt_state") is None
+                                and item.get("automatic_repair_status") == "IN_PROGRESS"
+                            )
+                        )
+                        for item in audits
+                    ):
+                        return None, "REPAIR_ALREADY_RESERVED"
+                    stage_count_before = _provider_attempt_count(audits, stage=stage)
+                    transport_budget = _provider_transport_budget_projection(audits)
+                    initial_entry = _tag_provider_attempt(
+                        initial_audit,
+                        attempt_id=uuid4().hex,
+                        attempt_kind="USER_RESUME" if current.resume_count else "INITIAL_GENERATION",
+                        attempt_index=stage_count_before + 1,
+                    )
+                    audits.append(initial_entry)
+                    if current.cancel_requested:
+                        repo.update(
+                            run_id,
+                            expected_revision=current.revision,
+                            audits=audits,
+                        )
+                        return None, "CANCELLED_BEFORE_REPAIR"
+                    if (
+                        stage_count_before + 1 >= _MAX_PROVIDER_CALLS_PER_STAGE
+                        or _provider_attempt_count(audits) >= _MAX_PROVIDER_CALLS_PER_RUN
+                        or transport_budget["remaining"] == 0
+                    ):
+                        repo.update(
+                            run_id,
+                            expected_revision=current.revision,
+                            audits=audits,
+                        )
+                        return None, "CALL_BUDGET_EXHAUSTED"
+                    reservation = {
+                        "stage": stage,
+                        "outcome": "IN_PROGRESS",
+                        "attempt_id": repair_attempt_id,
+                        "attempt_kind": "AI_REPAIR",
+                        "attempt_index": stage_count_before + 2,
+                        "attempt_state": "STARTING",
+                        "automatic_repair_status": "IN_PROGRESS",
+                        "repair_reason": repair_reason,
+                        "provider": current.provider,
+                        "model": current.model,
+                        "response_contract": response_contract,
+                        "provider_call_status": "UNKNOWN",
+                        "usage": None,
+                        "output_token_budget": COMPACT_OUTPUT_TOKEN_BUDGETS[stage],
+                    }
+                    audits.append(reservation)
+                    stage_status = dict(current.stage_status)
+                    stage_status[stage] = "AI_REPAIRING"
+                    repo.update(
+                        run_id,
+                        expected_revision=current.revision,
+                        expected_cancel_requested=False,
+                        status="RUNNING",
+                        stage_status=stage_status,
+                        audits=audits,
+                        error=None,
+                    )
+                return repair_attempt_id, "RESERVED"
+            except PersistenceWriteConflictError:
+                # A revision/CAS race is a business conflict, not a transient
+                # SQLite lock. Do not retry it as though no state changed.
+                return None, "RUN_REVISION_CAS_CONFLICT"
+            except sqlite3.OperationalError as error:
+                if not _is_sqlite_lock_conflict(error):
+                    raise
+                if lock_attempt + 1 >= _AUTO_REPAIR_RESERVATION_MAX_ATTEMPTS:
+                    return None, "SQLITE_LOCK_RETRY_EXHAUSTED"
+                # The next attempt creates a new UoW, starts IMMEDIATE, and
+                # rereads status, revision, cancellation and provider budget.
+                sleep(_AUTO_REPAIR_RESERVATION_RETRY_DELAY_SECONDS * (lock_attempt + 1))
+        raise AssertionError("bounded Repair reservation attempts exited unexpectedly")
 
     def _complete_auto_repair_attempt(
         self,
@@ -3509,7 +6319,41 @@ class CombatSkillKitDesignerApplication:
         if self._load_generation_run(run.run_id).cancel_requested:
             self._finish_generation_cancelled(run.run_id, provider_call_status="NOT_CALLED")
             return None
-        prompt = self._build_stage_a_prompt(run)
+        bridge_scope = _authoring_bridge_scope(run)
+        if bridge_scope is not None:
+            draft_snapshot = run.character_context.get(_CURRENT_AUTHORING_DRAFT_SNAPSHOT_KEY)
+            draft_content = draft_snapshot.get("content") if isinstance(draft_snapshot, Mapping) else None
+            raw_concept = draft_content.get("core_concept") if isinstance(draft_content, Mapping) else None
+            if raw_concept is not None:
+                concept = concept_ir_from_payload(raw_concept)
+                if not isinstance(concept, CombatSkillKitConceptIRV2):
+                    raise _request_error(
+                        "历史 Draft 的 Stage A 概念不是 V6 支持的结构；没有覆盖它，也没有启动模型调用。"
+                    )
+                self._set_stage_status(run.run_id, stage, "VALIDATING")
+                self._persist_stage_success(
+                    run.run_id,
+                    stage,
+                    concept.model_dump(mode="json"),
+                    {
+                        "stage": stage,
+                        "outcome": "SUCCEEDED",
+                        "provider_call_status": "NOT_CALLED",
+                        "source": "BOUND_AUTHORING_DRAFT",
+                        "draft_id": bridge_scope["draft_id"],
+                        "draft_revision": bridge_scope["revision"],
+                        "source_content_fingerprint": bridge_scope["source_content_fingerprint"],
+                        "validation_result": "PASS",
+                        "final_status": "REUSED",
+                    },
+                )
+                return concept
+        exploration_record: dict[str, Any] | None = None
+        if self.mechanic_exploration_policy is None:
+            prompt = self._build_stage_a_prompt(run)
+        else:
+            prompt, exploration_record = self._build_exploration_stage_a_prompt(run, model)
+
         def validate_turn(turn: Any) -> tuple[CombatSkillKitConceptIRV2, dict[str, Any]]:
             audit = _stage_invocation_audit(
                 stage,
@@ -3521,6 +6365,10 @@ class CombatSkillKitDesignerApplication:
                 outcome="SUCCEEDED",
             )
             audit["creative_context_trace"] = _creative_context_trace(prompt.authoring_payload)
+            if exploration_record is not None:
+                # Kept beside the accepted concept so a reviewer can see which
+                # directions existed and why this one was chosen.
+                audit["mechanic_exploration"] = exploration_record
             self._set_stage_status(run.run_id, stage, "VALIDATING")
             try:
                 concept = CombatSkillKitConceptIRV2.model_validate(turn.structured_output)
@@ -3557,6 +6405,21 @@ class CombatSkillKitDesignerApplication:
                 ) from None
             audit["validation_result"] = "PASS"
             audit["final_status"] = "ACCEPTED"
+            selected_direction = (
+                _selected_exploration_direction(exploration_record)
+                if exploration_record is not None
+                else None
+            )
+            if selected_direction is not None:
+                concept = _apply_authoritative_direction(concept, selected_direction, audit)
+            if exploration_record is not None:
+                # Diagnostic only: records whether the explored decision survived
+                # into the concept. It never blocks the concept and never scores
+                # whether the design is fun.
+                audit["decision_transfer"] = assess_decision_transfer(
+                    concept,
+                    selected_direction,
+                )
             return concept, audit
 
         concept, audit = self._generate_stage_with_auto_repair(
@@ -3564,6 +6427,93 @@ class CombatSkillKitDesignerApplication:
         )
         self._persist_stage_success(run.run_id, stage, concept.model_dump(mode="json"), audit)
         return concept
+
+    def _generate_design_first_stage(
+        self,
+        run: Any,
+        model: Any,
+    ) -> dict[str, Any] | None:
+        """Generate complete planning prose, then stop before Typed/runtime work."""
+
+        stage = "skill_mechanics"
+        self._set_stage_running(run.run_id, stage)
+        if self._load_generation_run(run.run_id).cancel_requested:
+            self._finish_generation_cancelled(run.run_id, provider_call_status="NOT_CALLED")
+            return None
+        prompt = self._build_design_first_prompt(run)
+
+        def validate_turn(turn: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+            audit = _stage_invocation_audit(
+                stage,
+                turn.invocation,
+                provider=run.provider,
+                model=run.model,
+                response_contract=COMBAT_SKILLKIT_DESIGN_FIRST_MARKDOWN_V1,
+                output_token_budget=COMPACT_OUTPUT_TOKEN_BUDGETS[stage],
+                outcome="SUCCEEDED",
+            )
+            audit["creative_context_trace"] = _creative_context_trace(
+                prompt.authoring_payload
+            )
+            if not isinstance(turn.text, str) or not turn.text.strip():
+                raise _StagedGenerationFailure(
+                    code="COMBAT_SKILLKIT_DESIGN_FIRST_EMPTY",
+                    message="策划方案没有正文；未进入机制编译或 Draft 写入。",
+                    stage=stage,
+                    reason_code="DESIGN_FIRST_EMPTY_RESPONSE",
+                    details={
+                        "failure_category": "response_contract",
+                        "failure_stage": stage,
+                        "response_contract": COMBAT_SKILLKIT_DESIGN_FIRST_MARKDOWN_V1,
+                        "field_paths": ["response.markdown"],
+                        "provider_call_status": "RESPONSE_RECEIVED",
+                    },
+                    audit=audit,
+                )
+
+            reuse_audit = next((
+                item
+                for item in reversed(run.audits)
+                if item.get("stage") == "core_concept"
+                and item.get("attempt_kind") == "REUSED_CORE_CONCEPT"
+                and isinstance(item.get("source_run_id"), str)
+            ), None)
+            source_stage_a_run_id = (
+                reuse_audit["source_run_id"]
+                if reuse_audit is not None
+                else run.run_id if run.core_proposal is not None else None
+            )
+            proposal = {
+                "format": "text/markdown",
+                "body": turn.text,
+                "design_status": "PENDING_REVIEW",
+                "engineering_status": "NOT_ENGINEERED",
+                "runtime_validation": "NOT_RUN",
+                "source_stage_a_run_id": source_stage_a_run_id,
+                "source_stage_a_digest": (
+                    _content_sha256(run.core_proposal)
+                    if run.core_proposal is not None
+                    else None
+                ),
+            }
+            audit.update({
+                "design_status": "PENDING_REVIEW",
+                "engineering_status": "NOT_ENGINEERED",
+                "design_body_sha256": hashlib.sha256(
+                    turn.text.encode("utf-8")
+                ).hexdigest(),
+            })
+            return proposal, audit
+
+        proposal, audit = self._generate_stage_with_auto_repair(
+            run,
+            model,
+            stage,
+            prompt,
+            validate_turn,
+        )
+        self._persist_stage_success(run.run_id, stage, proposal, audit)
+        return proposal
 
     def _generate_skill_stage(
         self,
@@ -3605,10 +6555,10 @@ class CombatSkillKitDesignerApplication:
                         turn.structured_output, concept
                     )
                 audit["normalization_operations"] = normalization_operations
-                if isinstance(normalized_payload, Mapping):
+                if isinstance(normalized_payload, Mapping) and not _is_v6_unified_run(run):
                     self._capture_authoring_draft(run, normalized_payload)
                 self._set_stage_status(run.run_id, stage, "VALIDATING")
-                if normalized_payload.get("schema_version") == COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1:
+                if _is_v6_stage_b_only_run(run) or normalized_payload.get("schema_version") == COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1:
                     validate_stage_b_skill_slots(normalized_payload)
                     authoring = CombatSkillKitMechanicIntentIRV1.model_validate(normalized_payload)
                     mechanics = compile_skillkit_mechanic_intent(authoring, concept)
@@ -3622,6 +6572,34 @@ class CombatSkillKitDesignerApplication:
                     authoring = CombatSkillKitAuthoringIRV1.model_validate(normalized_payload)
                     mechanics = authoring_to_mechanics(authoring)
                 validate_mechanics_against_concept(concept, mechanics)
+                # Diagnostic only: records which parts of the player decision the
+                # generated skills actually implement. It cannot reject the IR and
+                # never triggers a retry — the point is to report the truth, not to
+                # gate on a check that has not been calibrated.
+                audit["decision_implementation"] = assess_decision_implementation(
+                    concept, mechanics
+                )
+                if any(
+                    operation.get("rule") == "RESOURCE_STATE_NAMESPACE_ID_COLLISION"
+                    for operation in normalization_operations
+                ):
+                    source_artifact = self._save_stage_response_artifact(
+                        run,
+                        stage,
+                        source_response_contract,
+                        structured_output=turn.structured_output,
+                        raw_response=turn.text,
+                        audit=audit,
+                    )
+                    if source_artifact.get("diagnostic_artifact_status") != "AVAILABLE":
+                        raise StageResponseArtifactError(
+                            "NORMALIZATION_SOURCE_ARTIFACT_PRESERVATION_FAILED"
+                        )
+                    audit["normalization_source_response_artifact"] = {
+                        "diagnostic_artifact_id": source_artifact["diagnostic_artifact_id"],
+                        "diagnostic_artifact_status": source_artifact["diagnostic_artifact_status"],
+                        "diagnostic_artifact_stage": source_artifact["diagnostic_artifact_stage"],
+                    }
             except CreativeIRValidationError as error:
                 artifact = self._save_stage_response_artifact(
                     run, stage, source_response_contract,
@@ -3640,6 +6618,11 @@ class CombatSkillKitDesignerApplication:
                     response_payload=(normalized_payload if isinstance(normalized_payload, Mapping) else None),
                     diagnostic_artifact=artifact,
                     normalization_operations=normalization_operations,
+                    partial_semantic_diagnostics=(
+                        _partial_stage_b_semantic_diagnostics(normalized_payload, concept)
+                        if source_response_contract == COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1
+                        else None
+                    ),
                 ) from None
             except ValidationError as error:
                 artifact = self._save_stage_response_artifact(
@@ -3647,6 +6630,14 @@ class CombatSkillKitDesignerApplication:
                     structured_output=turn.structured_output,
                     raw_response=turn.text,
                     audit=audit,
+                )
+                partial_diagnostics = (
+                    _partial_stage_b_semantic_diagnostics(normalized_payload, concept)
+                    if (
+                        source_response_contract == COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1
+                        and isinstance(normalized_payload, Mapping)
+                    )
+                    else None
                 )
                 raise self._stage_validation_failure(
                     stage,
@@ -3658,6 +6649,7 @@ class CombatSkillKitDesignerApplication:
                     response_payload=(normalized_payload if isinstance(normalized_payload, Mapping) else None),
                     diagnostic_artifact=artifact,
                     normalization_operations=normalization_operations,
+                    partial_semantic_diagnostics=partial_diagnostics,
                 ) from None
             except Exception as error:
                 artifact = self._save_stage_response_artifact(
@@ -3689,9 +6681,877 @@ class CombatSkillKitDesignerApplication:
         else:
             mechanics = authoring
         compiled_payload = mechanics.model_dump(mode="json")
-        self._merge_missing_authoring_skills(run, compiled_payload)
+        if _PRODUCT_WORKBENCH_SCOPE not in run.scope:
+            self._merge_missing_authoring_skills(run, compiled_payload)
         self._persist_stage_success(run.run_id, stage, compiled_payload, audit)
         return mechanics
+
+    def _run_integrated_numeric_design(
+        self,
+        run_id: str,
+        model: Any,
+        concept: CombatSkillKitConceptIRV1 | CombatSkillKitConceptIRV2,
+        mechanics: CombatSkillKitMechanicIRV1 | CombatSkillKitMechanicIRV2,
+        *,
+        start_stage: str,
+    ) -> CombatSkillKitNumericIRV2 | None:
+        """Run Stage B's initial values followed by Stage C calibration for integrated runs."""
+
+        if start_stage == "compile":
+            run = self._load_generation_run(run_id)
+            if run.numeric_proposal is None:
+                raise _resume_state_error("已保存的校准数值不存在。")
+            return numeric_ir_from_payload(run.numeric_proposal)
+
+        initial_numeric_stages = {"core_concept", "skill_mechanics", "initial_numeric_design"}
+        if start_stage in initial_numeric_stages:
+            run = self._load_generation_run(run_id)
+            if run.cancel_requested:
+                self._finish_generation_cancelled(run_id, provider_call_status="NOT_CALLED")
+                return None
+            initial = self._generate_initial_numeric_design_stage(run, model, concept, mechanics)
+            if initial is None:
+                return None
+            run = self._load_generation_run(run_id)
+            if run.cancel_requested:
+                self._finish_generation_cancelled(run_id, provider_call_status="NOT_CALLED")
+                return None
+        else:
+            run = self._load_generation_run(run_id)
+            initial = self._load_integrated_initial_numeric_design(run)
+            if initial is None:
+                raise _resume_state_error("Stage B 初始数值提案缺失；不能跳过联合设计直接校准。")
+
+        if start_stage in {*initial_numeric_stages, "numeric_constellations"}:
+            run = self._load_generation_run(run_id)
+            if run.cancel_requested:
+                self._finish_generation_cancelled(run_id, provider_call_status="NOT_CALLED")
+                return None
+            return self._generate_numeric_calibration_stage(
+                run,
+                model,
+                concept,
+                mechanics,
+                initial,
+            )
+
+        run = self._load_generation_run(run_id)
+        if run.numeric_proposal is None:
+            raise _resume_state_error("已保存的校准数值不存在。")
+        return numeric_ir_from_payload(run.numeric_proposal)
+
+    def _integrated_numeric_fingerprints(
+        self,
+        run: Any,
+        concept: CombatSkillKitConceptIRV1 | CombatSkillKitConceptIRV2,
+        mechanics: CombatSkillKitMechanicIRV1 | CombatSkillKitMechanicIRV2,
+    ) -> tuple[list[Any], dict[str, str]]:
+        targets, _, target_origins, draft_targets_by_id, _ = _integrated_numeric_target_inventory(
+            run, concept, mechanics,
+        )
+        growth_curve = run.base_kit.get("_numeric_growth_curve_snapshot")
+        growth_curve_id = (
+            growth_curve.get("curve_id")
+            if isinstance(growth_curve, Mapping)
+            and isinstance(growth_curve.get("curve_id"), str)
+            else None
+        )
+        target_payload = []
+        for target in targets:
+            target_value = {
+                **target.as_prompt_value(
+                    default_growth_curve_id=growth_curve_id,
+                    include_calibration_role=True,
+                ),
+                "growth_scaled": target.growth_scaled,
+                "target_origin": target_origins[target.key],
+            }
+            draft_target = draft_targets_by_id.get(target.key)
+            if draft_target is not None:
+                target_value["current_draft_source"] = {
+                    "draft_target_status": draft_target["draft_target_status"],
+                    "source_fingerprint": draft_target["source_fingerprint"],
+                    "owner_skill_slots": draft_target["owner_skill_slots"],
+                    "kind": draft_target.get("kind"),
+                    "approved_formula": draft_target.get("approved_formula"),
+                    "numeric_semantics": draft_target.get("numeric_semantics"),
+                    "approved_sources": draft_target.get("approved_sources"),
+                    "state_relations": draft_target.get("state_relations"),
+                }
+            target_payload.append(target_value)
+        mechanic_fingerprint = _content_sha256(_skill_mechanics_digest(mechanics))
+        fingerprint_values = {
+            "source_fingerprint": run.source_fingerprint,
+            "brief_fingerprint": _content_sha256(run.brief),
+            "concept_fingerprint": _content_sha256(_concept_digest(concept)),
+            "mechanic_fingerprint": mechanic_fingerprint,
+            "numeric_target_directory_fingerprint": _content_sha256({
+                "targets": target_payload,
+                "standard_growth_curve": growth_curve_id,
+            }),
+        }
+        bridge_scope = _authoring_bridge_scope(run)
+        snapshot = (
+            run.character_context.get(_CURRENT_AUTHORING_DRAFT_SNAPSHOT_KEY)
+            if isinstance(run.character_context, Mapping) else None
+        )
+        coverage = snapshot.get("numeric_target_coverage") if isinstance(snapshot, Mapping) else None
+        if bridge_scope is not None and isinstance(coverage, Mapping):
+            fingerprint_values["draft_numeric_target_catalog_fingerprint"] = str(coverage["catalog_digest"])
+        fingerprint_values["design_fingerprint"] = _content_sha256(fingerprint_values)
+        return targets, fingerprint_values
+
+    def _build_initial_numeric_design_prompt(
+        self,
+        run: Any,
+        concept: CombatSkillKitConceptIRV1 | CombatSkillKitConceptIRV2,
+        mechanics: CombatSkillKitMechanicIRV1 | CombatSkillKitMechanicIRV2,
+        targets: list[Any],
+        fingerprints: Mapping[str, str],
+    ) -> AgentPrompt:
+        creative_context = self._character_creative_context(
+            run,
+            task_goal="在同一份角色要求和已确认技能机制上，同时完成可审核的初始数值及 C1–C6 设计。",
+        )
+        growth_curve = run.base_kit.get("_numeric_growth_curve_snapshot")
+        growth_curve_id = (
+            growth_curve.get("curve_id")
+            if isinstance(growth_curve, Mapping)
+            and isinstance(growth_curve.get("curve_id"), str)
+            else None
+        )
+        _, candidate_target_ids, target_origins, draft_targets_by_id, coverage_out_of_scope = _integrated_numeric_target_inventory(
+            run, concept, mechanics,
+        )
+        bridge_scope = _authoring_bridge_scope(run)
+        bridge_scoped_numeric_ids = (
+            _authoring_bridge_numeric_target_ids(
+                bridge_scope["allowed_skill_slots"],
+                concept,
+                mechanics,
+                current_skills=_authoring_bridge_current_skill_payloads(run),
+            )
+            if bridge_scope is not None
+            else None
+        )
+        bridge_preserved_numeric_ids = (
+            _authoring_bridge_preserved_numeric_ids(run, bridge_scoped_numeric_ids)
+            if bridge_scope is not None and bridge_scoped_numeric_ids is not None
+            else set()
+        )
+        bridge_numeric_ids = (
+            (bridge_scoped_numeric_ids - bridge_preserved_numeric_ids)
+            | set(draft_targets_by_id)
+            if bridge_scoped_numeric_ids is not None
+            else set(draft_targets_by_id) if bridge_scope is not None else None
+        )
+        target_values = _integrated_numeric_target_prompt_values(
+            targets,
+            growth_curve_id=growth_curve_id,
+            target_origins=target_origins,
+            draft_targets_by_id=draft_targets_by_id,
+            required_target_ids=candidate_target_ids,
+            in_scope_target_ids=bridge_numeric_ids,
+            preserved_target_ids=bridge_preserved_numeric_ids,
+        )
+        if bridge_numeric_ids is not None:
+            for target_value in target_values:
+                if target_value["key"] in bridge_numeric_ids:
+                    target_value["bridge_acceptance_scope"] = "IN_SCOPE"
+                elif target_value["key"] in bridge_preserved_numeric_ids:
+                    target_value["bridge_acceptance_scope"] = "PRESERVE_CURRENT"
+                else:
+                    target_value["bridge_acceptance_scope"] = "CONTEXT_ONLY"
+        bridge_instruction = (
+            "这是绑定历史 Draft 的 V6 补全。新候选目标保持原有严格覆盖；当前 Draft 缺失目标带有 current_draft_source，"
+            "这些 ID、单位和来源已由现存 Typed Mechanic/Numeric Target Catalog 确认，不要修改或合并目标。"
+            "只为授权技能范围的当前 Draft 缺失目标提出有依据的初始值；若无法提出可靠数值，省略该项，系统会在覆盖结果中明确列为未覆盖。"
+            "范围外候选目标仅为满足 V6 结构保留为上下文，不要提出本次可采纳修改。"
+            if bridge_scope is not None
+            else ""
+        )
+        return AgentPrompt(
+            system_contract=_INITIAL_NUMERIC_STAGE_SYSTEM_CONTRACT,
+            character=_combat_designer_character_view(run.character_id, run.base_kit["display_name"]),
+            runtime=_combat_designer_runtime_view(),
+            messages=(ConversationMessage(
+                "user",
+                "完成 Stage B 联合设计：给每项既有机制目标设置初始数值，并一并设计 C1–C6；不展开成长曲线。"
+                + (f"\n\n{bridge_instruction}" if bridge_instruction else ""),
+            ),),
+            available_tools=(),
+            session_id=f"combat-designer-{run.run_id}-initial-numbers",
+            turn_number=3,
+            response_format=COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2,
+            invocation_purpose="combat_skillkit_initial_numeric_design",
+            max_output_tokens=COMPACT_OUTPUT_TOKEN_BUDGETS["initial_numeric_design"],
+            authoring_payload={
+                "design_phase": "stage_b_initial_numeric_design",
+                "design_contract_version": "integrated_skill_numeric_design/1",
+                "brief": run.brief,
+                "source_fingerprint": run.source_fingerprint,
+                "brief_fingerprint": fingerprints["brief_fingerprint"],
+                "design_fingerprint": fingerprints["design_fingerprint"],
+                "mechanic_fingerprint": fingerprints["mechanic_fingerprint"],
+                "numeric_target_directory_fingerprint": fingerprints["numeric_target_directory_fingerprint"],
+                "authoring_bridge_scope": (
+                    {
+                        "schema_version": bridge_scope["schema_version"],
+                        "allowed_skill_slots": bridge_scope["allowed_skill_slots"],
+                        "eligible_numeric_target_ids": sorted(bridge_numeric_ids or set()),
+                        "preserved_numeric_target_ids": sorted(bridge_preserved_numeric_ids),
+                        "current_draft_target_ids": sorted(draft_targets_by_id),
+                        "out_of_scope_current_draft_targets": coverage_out_of_scope,
+                        "numeric_target_catalog_digest": fingerprints.get("draft_numeric_target_catalog_fingerprint"),
+                    }
+                    if bridge_scope is not None else None
+                ),
+                "character_creative_context": creative_context,
+                "concept_digest": _concept_digest(concept),
+                "skill_digest": _skill_mechanics_digest(mechanics),
+                "numeric_targets": target_values,
+                "standard_growth_curve": growth_curve_id,
+                "binding_contract": {
+                    "value_authoring_id_equals_target_key": True,
+                    "value_target_id_equals_target_key": True,
+                    "unit_must_match_directory": True,
+                    "required_candidate_target_ids": sorted(candidate_target_ids),
+                    "optional_current_draft_target_ids": sorted(set(draft_targets_by_id) - candidate_target_ids),
+                    "all_required_candidate_targets_must_be_present": True,
+                    "current_draft_targets_may_be_omitted_only_when_no_reliable_value_can_be_proposed": bridge_scope is not None,
+                    "constellations_required": [f"C{index}" for index in range(1, 7)],
+                    "resource_and_state_namespaces_are_distinct": True,
+                    "constellation_numeric_modifiers": {
+                        "operation": "ADD",
+                        "target_id_must_be_a_declared_numeric_target": True,
+                        "operand_target_id_must_be_a_mechanic_parameter_target": True,
+                        "target_and_operand_units_must_match": True,
+                        "modifier_changes_must_not_rewrite_spend_policy_or_receipt_scope": True,
+                    },
+                },
+            },
+        )
+
+    def _generate_initial_numeric_design_stage(
+        self,
+        run: Any,
+        model: Any,
+        concept: CombatSkillKitConceptIRV1 | CombatSkillKitConceptIRV2,
+        mechanics: CombatSkillKitMechanicIRV1 | CombatSkillKitMechanicIRV2,
+    ) -> CombatAuthoringNumericProposalIRV2 | None:
+        stage = "initial_numeric_design"
+        self._set_stage_running(run.run_id, stage)
+        targets, fingerprints = self._integrated_numeric_fingerprints(run, concept, mechanics)
+        _, candidate_target_ids, _, draft_targets_by_id, _ = _integrated_numeric_target_inventory(
+            run, concept, mechanics,
+        )
+        draft_target_fingerprints = {
+            target_id: str(target["source_fingerprint"])
+            for target_id, target in draft_targets_by_id.items()
+        }
+        prompt = self._build_initial_numeric_design_prompt(
+            run,
+            concept,
+            mechanics,
+            targets,
+            fingerprints,
+        )
+
+        def validate_turn(turn: Any) -> tuple[CombatAuthoringNumericProposalIRV2, dict[str, Any]]:
+            audit = _stage_invocation_audit(
+                stage,
+                turn.invocation,
+                provider=run.provider,
+                model=run.model,
+                response_contract=COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2,
+                output_token_budget=COMPACT_OUTPUT_TOKEN_BUDGETS[stage],
+                outcome="SUCCEEDED",
+            )
+            audit.update(fingerprints)
+            audit["creative_context_trace"] = _creative_context_trace(prompt.authoring_payload)
+            normalized_payload = turn.structured_output
+            try:
+                self._set_stage_status(run.run_id, stage, "VALIDATING")
+                proposal = CombatAuthoringNumericProposalIRV2.model_validate(normalized_payload)
+                proposal = self._bind_integrated_numeric_targets(
+                    proposal,
+                    targets,
+                    fingerprints["mechanic_fingerprint"],
+                    required_target_ids=candidate_target_ids,
+                    draft_target_fingerprints=draft_target_fingerprints,
+                )
+                if proposal.design_basis.calibration_changes:
+                    raise CreativeIRValidationError(
+                        "INITIAL_NUMERIC_DESIGN_CONTAINS_CALIBRATION",
+                        ["design_basis.calibration_changes"],
+                    )
+                self._validate_integrated_constellation_set(proposal)
+            except CreativeIRValidationError as error:
+                artifact = self._save_stage_response_artifact(
+                    run,
+                    stage,
+                    COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2,
+                    structured_output=turn.structured_output,
+                    raw_response=turn.text,
+                    audit=audit,
+                )
+                raise self._stage_validation_failure(
+                    stage,
+                    "COMBAT_SKILLKIT_INITIAL_NUMERIC_DESIGN_INVALID",
+                    "Stage B 初始数值没有与当前机制目标完整绑定；原始技能机制仍然保留。",
+                    error,
+                    audit,
+                    response_contract=COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2,
+                    field_paths=list(error.field_paths),
+                    response_payload=(normalized_payload if isinstance(normalized_payload, Mapping) else None),
+                    diagnostic_artifact=artifact,
+                ) from None
+            except ValidationError as error:
+                artifact = self._save_stage_response_artifact(
+                    run,
+                    stage,
+                    COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2,
+                    structured_output=turn.structured_output,
+                    raw_response=turn.text,
+                    audit=audit,
+                )
+                raise self._stage_validation_failure(
+                    stage,
+                    "COMBAT_SKILLKIT_INITIAL_NUMERIC_DESIGN_INVALID",
+                    "Stage B 初始数值或命座结构未通过严格校验；原始技能机制仍然保留。",
+                    error,
+                    audit,
+                    response_contract=COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2,
+                    field_paths=_safe_validation_error_paths(error),
+                    response_payload=(normalized_payload if isinstance(normalized_payload, Mapping) else None),
+                    diagnostic_artifact=artifact,
+                ) from None
+            audit["validation_result"] = "PASS"
+            audit["final_status"] = "INITIAL_DESIGN_READY"
+            audit["required_candidate_target_ids"] = sorted(candidate_target_ids)
+            audit["optional_current_draft_target_ids"] = sorted(set(draft_target_fingerprints) - candidate_target_ids)
+            audit["proposal_payload"] = proposal.model_dump(mode="json")
+            return proposal, audit
+
+        proposal, audit = self._generate_stage_with_auto_repair(
+            run,
+            model,
+            stage,
+            prompt,
+            validate_turn,
+        )
+        self._persist_stage_success(
+            run.run_id,
+            stage,
+            proposal.model_dump(mode="json"),
+            audit,
+        )
+        return proposal
+
+    def _load_integrated_initial_numeric_design(
+        self,
+        run: Any,
+    ) -> CombatAuthoringNumericProposalIRV2 | None:
+        audit = _integrated_initial_numeric_audit(run.audits)
+        if audit is None:
+            return None
+        proposal_payload = audit.get("proposal_payload")
+        if not isinstance(proposal_payload, Mapping):
+            return None
+        try:
+            return CombatAuthoringNumericProposalIRV2.model_validate(proposal_payload)
+        except ValidationError:
+            return None
+
+    def _bind_integrated_numeric_targets(
+        self,
+        proposal: CombatAuthoringNumericProposalIRV2,
+        targets: list[Any],
+        mechanic_fingerprint: str,
+        *,
+        required_target_ids: set[str] | None = None,
+        draft_target_fingerprints: Mapping[str, str] | None = None,
+    ) -> CombatAuthoringNumericProposalIRV2:
+        targets_by_id = {target.key: target for target in targets}
+        seen: set[str] = set()
+        bound_values = []
+        errors: list[str] = []
+        for entry in proposal.values:
+            target_id = entry.target_id
+            if target_id is None or target_id not in targets_by_id:
+                errors.append(f"values.{entry.authoring_id}.target_id")
+                continue
+            target = targets_by_id[target_id]
+            if entry.authoring_id != target.key:
+                errors.append(f"values.{entry.authoring_id}.authoring_id")
+            if entry.unit != target.unit:
+                errors.append(f"values.{entry.authoring_id}.unit")
+            if target_id in seen:
+                errors.append(f"values.{entry.authoring_id}.target_id")
+            seen.add(target_id)
+            fingerprint = (draft_target_fingerprints or {}).get(target_id) or _content_sha256({
+                "mechanic_fingerprint": mechanic_fingerprint,
+                "target_id": target.key,
+                "field_path": target.field_path,
+                "unit": target.unit,
+                "calibration_role": target.calibration_role,
+            })
+            if entry.target_fingerprint not in (None, fingerprint):
+                errors.append(f"values.{entry.authoring_id}.target_fingerprint")
+            bound_values.append(entry.model_copy(update={"target_fingerprint": fingerprint}))
+        expected = required_target_ids if required_target_ids is not None else set(targets_by_id)
+        errors.extend(f"values.{target_id}" for target_id in sorted(expected - seen))
+        if errors:
+            raise CreativeIRValidationError(
+                "INTEGRATED_NUMERIC_TARGET_BINDING_INVALID",
+                list(dict.fromkeys(errors)),
+            )
+        return proposal.model_copy(update={"values": bound_values})
+
+    def _validate_integrated_constellation_set(
+        self,
+        proposal: CombatAuthoringNumericProposalIRV2,
+    ) -> None:
+        constellation_ids = {item.id for item in proposal.constellations}
+        expected = {f"C{index}" for index in range(1, 7)}
+        errors = [
+            f"constellations.{item.id}.effect"
+            for item in proposal.constellations
+            if item.id != "C3" and not item.effect.strip()
+        ]
+        for item in proposal.constellations:
+            if item.id == "C3" and (
+                item.effect.strip()
+                or item.progression_modifiers is not None
+                or item.q_mode_overrides
+                or item.target_reassignment_on_invalidation
+                or item.axis_followup is not None
+                or item.mechanic_modifiers
+                or item.numeric_target_modifiers
+            ):
+                errors.append(f"constellations.C3")
+            if (
+                constellation_mechanic_binding_fingerprint(item) is not None
+                and constellation_mechanic_status(item) != "CURRENT"
+            ):
+                errors.append(f"constellations.{item.id}.mechanic_binding_fingerprint")
+        if constellation_ids != expected:
+            errors.append("constellations")
+        if errors:
+            raise CreativeIRValidationError(
+                "INTEGRATED_CONSTELLATIONS_INVALID",
+                list(dict.fromkeys(errors)),
+                details={"missing": sorted(expected - constellation_ids)},
+            )
+
+    def _build_numeric_calibration_prompt(
+        self,
+        run: Any,
+        concept: CombatSkillKitConceptIRV1 | CombatSkillKitConceptIRV2,
+        mechanics: CombatSkillKitMechanicIRV1 | CombatSkillKitMechanicIRV2,
+        initial: CombatAuthoringNumericProposalIRV2,
+        targets: list[Any],
+        fingerprints: Mapping[str, str],
+    ) -> AgentPrompt:
+        creative_context = self._character_creative_context(
+            run,
+            task_goal="校准已完成的 Stage B 数值，检查收支、节奏、倍率和成长；不改变机制。",
+        )
+        growth_curve = run.base_kit.get("_numeric_growth_curve_snapshot")
+        growth_curve_id = (
+            growth_curve.get("curve_id")
+            if isinstance(growth_curve, Mapping)
+            and isinstance(growth_curve.get("curve_id"), str)
+            else None
+        )
+        _, candidate_target_ids, target_origins, draft_targets_by_id, coverage_out_of_scope = _integrated_numeric_target_inventory(
+            run, concept, mechanics,
+        )
+        stage_b_target_ids = {
+            entry.target_id or entry.authoring_id
+            for entry in initial.values
+        }
+        calibration_targets = [
+            target for target in targets
+            if target.key in candidate_target_ids
+            or (target.key in draft_targets_by_id and target.key in stage_b_target_ids)
+        ]
+        calibration_target_origins = {
+            target_id: target_origins[target_id]
+            for target_id in (item.key for item in calibration_targets)
+        }
+        calibration_draft_targets = {
+            target_id: draft_targets_by_id[target_id]
+            for target_id in calibration_target_origins
+            if target_id in draft_targets_by_id
+        }
+        bridge_scope = _authoring_bridge_scope(run)
+        bridge_scoped_numeric_ids = (
+            _authoring_bridge_numeric_target_ids(
+                bridge_scope["allowed_skill_slots"],
+                concept,
+                mechanics,
+                current_skills=_authoring_bridge_current_skill_payloads(run),
+            )
+            if bridge_scope is not None
+            else None
+        )
+        bridge_preserved_numeric_ids = (
+            _authoring_bridge_preserved_numeric_ids(run, bridge_scoped_numeric_ids)
+            if bridge_scope is not None and bridge_scoped_numeric_ids is not None
+            else set()
+        )
+        bridge_numeric_ids = (
+            (bridge_scoped_numeric_ids - bridge_preserved_numeric_ids)
+            | set(calibration_draft_targets)
+            if bridge_scoped_numeric_ids is not None
+            else set(calibration_draft_targets) if bridge_scope is not None else None
+        )
+        target_values = _integrated_numeric_target_prompt_values(
+            calibration_targets,
+            growth_curve_id=growth_curve_id,
+            target_origins=calibration_target_origins,
+            draft_targets_by_id=calibration_draft_targets,
+            required_target_ids=candidate_target_ids,
+            in_scope_target_ids=bridge_numeric_ids,
+            preserved_target_ids=bridge_preserved_numeric_ids,
+        )
+        return AgentPrompt(
+            system_contract=_NUMERIC_CALIBRATION_SYSTEM_CONTRACT,
+            character=_combat_designer_character_view(run.character_id, run.base_kit["display_name"]),
+            runtime=_combat_designer_runtime_view(),
+            messages=(ConversationMessage(
+                "user",
+                "完成 Stage C 数值校准：以初始方案为基线，只调整 BALANCE 目标并补全可验证的成长配置。"
+                + (
+                    "\n本次是历史 Draft 补全；仅允许为授权技能及其安全关联目标提出校准建议，"
+                    "其他目标只用于保持完整输出结构，不能作为本次可采纳修改。"
+                    if bridge_scope is not None else ""
+                ),
+            ),),
+            available_tools=(),
+            session_id=f"combat-designer-{run.run_id}-numeric-calibration",
+            turn_number=4,
+            response_format=COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2,
+            invocation_purpose="combat_skillkit_numeric_calibration",
+            max_output_tokens=COMPACT_OUTPUT_TOKEN_BUDGETS["numeric_constellations"],
+            authoring_payload={
+                "design_phase": "stage_c_numeric_calibration",
+                "design_contract_version": "integrated_skill_numeric_design/1",
+                "brief": run.brief,
+                "source_fingerprint": run.source_fingerprint,
+                **dict(fingerprints),
+                "authoring_bridge_scope": (
+                    {
+                        "schema_version": bridge_scope["schema_version"],
+                        "allowed_skill_slots": bridge_scope["allowed_skill_slots"],
+                        "eligible_numeric_target_ids": sorted(bridge_numeric_ids or set()),
+                        "preserved_numeric_target_ids": sorted(bridge_preserved_numeric_ids),
+                        "current_draft_target_ids": sorted(calibration_draft_targets),
+                        "out_of_scope_current_draft_targets": coverage_out_of_scope,
+                        "numeric_target_catalog_digest": fingerprints.get("draft_numeric_target_catalog_fingerprint"),
+                    }
+                    if bridge_scope is not None else None
+                ),
+                "character_creative_context": creative_context,
+                "concept_digest": _concept_digest(concept),
+                "skill_digest": _skill_mechanics_digest(mechanics),
+                "numeric_targets": target_values,
+                "initial_numeric_design": initial.model_dump(mode="json"),
+                "standard_growth_curve": growth_curve_id,
+                "custom_curve_anchor_levels": [6, 12, 15],
+                "calibration_rules": {
+                    "required_candidate_target_ids": sorted(candidate_target_ids),
+                    "optional_current_draft_target_ids": sorted(set(calibration_draft_targets) - candidate_target_ids),
+                    "mechanism_target_ids": [target.key for target in calibration_targets if target.calibration_role == "MECHANISM"],
+                    "balance_target_ids": [target.key for target in calibration_targets if target.calibration_role == "BALANCE"],
+                    "dynamic_resource_scaling_v1": (
+                        {
+                            "formula": "optional_base_percent_atk + actual_spent * percent_atk_per_resource",
+                            "base_and_per_resource_targets_are_distinct": True,
+                            "receipt_scope_and_action_bindings_are_frozen": True,
+                            "do_not_change_resource_quantity_kind_or_spend_policy": True,
+                            "do_not_merge_targets_for_distinct_damage_actions": True,
+                            "formal_damage_settlement": "NOT_IMPLEMENTED",
+                        }
+                        if mechanics.dynamic_resource_scaling_version == "dynamic_resource_scaling_v1"
+                        else None
+                    ),
+                    "constellations_are_frozen": True,
+                    "changed_balance_value_requires_calibration_record": True,
+                    "mechanism_changes_must_be_suggestions_only": True,
+                    "all_initial_target_bindings_must_be_preserved": True,
+                },
+            },
+        )
+
+    def _generate_numeric_calibration_stage(
+        self,
+        run: Any,
+        model: Any,
+        concept: CombatSkillKitConceptIRV1 | CombatSkillKitConceptIRV2,
+        mechanics: CombatSkillKitMechanicIRV1 | CombatSkillKitMechanicIRV2,
+        initial: CombatAuthoringNumericProposalIRV2,
+    ) -> CombatSkillKitNumericIRV2 | None:
+        stage = "numeric_constellations"
+        self._set_stage_running(run.run_id, stage)
+        targets, fingerprints = self._integrated_numeric_fingerprints(run, concept, mechanics)
+        _, candidate_target_ids, _, draft_targets_by_id, _ = _integrated_numeric_target_inventory(
+            run, concept, mechanics,
+        )
+        stage_b_target_ids = {
+            item.target_id or item.authoring_id
+            for item in initial.values
+        }
+        calibration_targets = [
+            target for target in targets
+            if target.key in candidate_target_ids or target.key in stage_b_target_ids
+        ]
+        draft_target_fingerprints = {
+            target_id: str(target["source_fingerprint"])
+            for target_id, target in draft_targets_by_id.items()
+            if target_id in stage_b_target_ids
+        }
+        initial_audit = _integrated_initial_numeric_audit(run.audits)
+        if initial_audit is None or any(
+            initial_audit.get(key) != fingerprints.get(key)
+            for key in fingerprints
+        ):
+            raise _StagedGenerationFailure(
+                code="COMBAT_SKILLKIT_INTEGRATED_DESIGN_SOURCE_MISMATCH",
+                message="Stage B 初始数值与当前机制或数值目标目录版本不一致；没有调用模型或编译。",
+                stage=stage,
+                reason_code="INTEGRATED_DESIGN_FINGERPRINT_MISMATCH",
+                details={
+                    "provider_call_status": "NOT_CALLED",
+                    "field_paths": ["numeric_target_directory_fingerprint"],
+                },
+            )
+        prompt = self._build_numeric_calibration_prompt(
+            run,
+            concept,
+            mechanics,
+            initial,
+            targets,
+            fingerprints,
+        )
+
+        def validate_turn(turn: Any) -> tuple[CombatAuthoringNumericProposalIRV2, dict[str, Any]]:
+            audit = _stage_invocation_audit(
+                stage,
+                turn.invocation,
+                provider=run.provider,
+                model=run.model,
+                response_contract=COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2,
+                output_token_budget=COMPACT_OUTPUT_TOKEN_BUDGETS[stage],
+                outcome="SUCCEEDED",
+            )
+            audit.update(fingerprints)
+            audit["creative_context_trace"] = _creative_context_trace(prompt.authoring_payload)
+            normalized_payload = turn.structured_output
+            try:
+                self._set_stage_status(run.run_id, stage, "VALIDATING")
+                calibrated = CombatAuthoringNumericProposalIRV2.model_validate(normalized_payload)
+                calibrated = self._bind_integrated_numeric_targets(
+                    calibrated,
+                    calibration_targets,
+                    fingerprints["mechanic_fingerprint"],
+                    required_target_ids=candidate_target_ids,
+                    draft_target_fingerprints=draft_target_fingerprints,
+                )
+                self._validate_integrated_calibration(
+                    initial,
+                    calibrated,
+                    calibration_targets,
+                    required_target_ids=candidate_target_ids,
+                )
+                candidate_calibrated = calibrated.model_copy(update={
+                    "values": [item for item in calibrated.values if item.target_id in candidate_target_ids]
+                })
+                numeric = authoring_numeric_ir_to_skillkit_numeric_ir_v2(
+                    candidate_calibrated.numeric_ir(),
+                    concept,
+                    mechanics,
+                    standard_growth_curve=(
+                        run.base_kit.get("_numeric_growth_curve_snapshot")
+                        if isinstance(run.base_kit.get("_numeric_growth_curve_snapshot"), Mapping)
+                        else None
+                    ),
+                )
+                validate_numeric_ir_v2(
+                    numeric,
+                    [target for target in targets if target.key in candidate_target_ids],
+                    standard_growth_curve=(
+                        run.base_kit.get("_numeric_growth_curve_snapshot")
+                        if isinstance(run.base_kit.get("_numeric_growth_curve_snapshot"), dict)
+                        else None
+                    ),
+                )
+            except CreativeIRValidationError as error:
+                artifact = self._save_stage_response_artifact(
+                    run,
+                    stage,
+                    COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2,
+                    structured_output=turn.structured_output,
+                    raw_response=turn.text,
+                    audit=audit,
+                )
+                code = {
+                    "CALIBRATION_CHANGED_MECHANISM_VALUE": "COMBAT_SKILLKIT_CALIBRATION_CHANGED_MECHANISM_VALUE",
+                    "CALIBRATION_CHANGE_RECORD_INVALID": "COMBAT_SKILLKIT_CALIBRATION_CHANGE_RECORD_INVALID",
+                    "CALIBRATION_CONSTELLATION_CHANGED": "COMBAT_SKILLKIT_CALIBRATION_CONSTELLATION_CHANGED",
+                    "INTEGRATED_NUMERIC_TARGET_BINDING_INVALID": "COMBAT_SKILLKIT_CALIBRATION_TARGET_INVALID",
+                }.get(error.reason_code, "COMBAT_SKILLKIT_CALIBRATION_INVALID")
+                raise self._stage_validation_failure(
+                    stage,
+                    code,
+                    "Stage C 校准必须保留 Stage B 的机制与命座；只允许有记录的平衡数值调整。Stage B 原提案已保留。",
+                    error,
+                    audit,
+                    response_contract=COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2,
+                    field_paths=list(error.field_paths),
+                    response_payload=(normalized_payload if isinstance(normalized_payload, Mapping) else None),
+                    diagnostic_artifact=artifact,
+                ) from None
+            except ValidationError as error:
+                artifact = self._save_stage_response_artifact(
+                    run,
+                    stage,
+                    COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2,
+                    structured_output=turn.structured_output,
+                    raw_response=turn.text,
+                    audit=audit,
+                )
+                raise self._stage_validation_failure(
+                    stage,
+                    "COMBAT_SKILLKIT_CALIBRATION_INVALID",
+                    "Stage C 数值或成长曲线未通过严格校验；Stage B 原提案已保留。",
+                    error,
+                    audit,
+                    response_contract=COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2,
+                    field_paths=_safe_validation_error_paths(error),
+                    response_payload=(normalized_payload if isinstance(normalized_payload, Mapping) else None),
+                    diagnostic_artifact=artifact,
+                ) from None
+            audit["validation_result"] = "PASS"
+            audit["final_status"] = "CALIBRATED"
+            audit["calibrated_proposal_payload"] = calibrated.model_dump(mode="json")
+            audit["calibration_changes"] = [
+                item.model_dump(mode="json")
+                for item in calibrated.design_basis.calibration_changes
+            ]
+            audit["mechanism_adjustment_suggestions"] = list(
+                calibrated.design_basis.mechanism_adjustment_suggestions
+            )
+            return calibrated, audit
+
+        calibrated, audit = self._generate_stage_with_auto_repair(
+            run,
+            model,
+            stage,
+            prompt,
+            validate_turn,
+        )
+        candidate_calibrated = calibrated.model_copy(update={
+            "values": [item for item in calibrated.values if item.target_id in candidate_target_ids]
+        })
+        numeric = authoring_numeric_ir_to_skillkit_numeric_ir_v2(
+            candidate_calibrated.numeric_ir(),
+            concept,
+            mechanics,
+            standard_growth_curve=(
+                run.base_kit.get("_numeric_growth_curve_snapshot")
+                if isinstance(run.base_kit.get("_numeric_growth_curve_snapshot"), Mapping)
+                else None
+            ),
+        )
+        self._persist_stage_success(
+            run.run_id,
+            stage,
+            numeric.model_dump(mode="json"),
+            audit,
+        )
+        return numeric
+
+    def _validate_integrated_calibration(
+        self,
+        initial: CombatAuthoringNumericProposalIRV2,
+        calibrated: CombatAuthoringNumericProposalIRV2,
+        targets: list[Any],
+        *,
+        required_target_ids: set[str] | None = None,
+    ) -> None:
+        if [item.model_dump(mode="json") for item in initial.constellations] != [
+            item.model_dump(mode="json") for item in calibrated.constellations
+        ]:
+            raise CreativeIRValidationError(
+                "CALIBRATION_CONSTELLATION_CHANGED",
+                ["constellations"],
+            )
+        target_by_id = {target.key: target for target in targets}
+        initial_by_target = {item.target_id: item for item in initial.values}
+        calibrated_by_target = {item.target_id: item for item in calibrated.values}
+        required_ids = required_target_ids if required_target_ids is not None else set(target_by_id)
+        changes = {
+            item.target_id: item
+            for item in calibrated.design_basis.calibration_changes
+        }
+        if len(changes) != len(calibrated.design_basis.calibration_changes):
+            raise CreativeIRValidationError(
+                "CALIBRATION_CHANGE_RECORD_INVALID",
+                ["design_basis.calibration_changes"],
+            )
+        mechanism_errors: list[str] = []
+        errors: list[str] = []
+        errors.extend(
+            f"values.{target_id}"
+            for target_id in sorted(required_ids - set(initial_by_target))
+        )
+        errors.extend(
+            f"values.{target_id}"
+            for target_id in sorted(required_ids - set(calibrated_by_target))
+        )
+        errors.extend(
+            f"values.{target_id}"
+            for target_id in sorted(set(calibrated_by_target) - set(initial_by_target))
+        )
+        for target_id, after in calibrated_by_target.items():
+            target = target_by_id.get(target_id)
+            before = initial_by_target.get(target_id)
+            if target is None or before is None:
+                continue
+            if before.value == after.value:
+                continue
+            if target.calibration_role != "BALANCE":
+                path = f"values.{target_id}.value"
+                errors.append(path)
+                mechanism_errors.append(path)
+                continue
+            change = changes.get(target_id)
+            if (
+                change is None
+                or change.before != before.value
+                or change.after != after.value
+                or change.mechanism_impact != "NONE"
+            ):
+                errors.append(f"design_basis.calibration_changes.{target_id}")
+        for target_id, change in changes.items():
+            target = target_by_id.get(target_id)
+            before = initial_by_target.get(target_id)
+            after = calibrated_by_target.get(target_id)
+            if (
+                target is None
+                or target.calibration_role != "BALANCE"
+                or before is None
+                or after is None
+                or change.before != before.value
+                or change.after != after.value
+                or before.value == after.value
+            ):
+                errors.append(f"design_basis.calibration_changes.{target_id}")
+        if errors:
+            reason_code = "CALIBRATION_CHANGED_MECHANISM_VALUE" if mechanism_errors else "CALIBRATION_CHANGE_RECORD_INVALID"
+            raise CreativeIRValidationError(reason_code, list(dict.fromkeys(errors)))
 
     def _generate_numeric_constellation_stage(
         self,
@@ -3871,7 +7731,8 @@ class CombatSkillKitDesignerApplication:
             ) from None
 
         missing_fields = _missing_ai_generation_fields(kit, ["all"])
-        self._attach_compiled_authoring_curves(run_id, kit.model_dump(mode="json"))
+        if not _is_v6_unified_run(run):
+            self._attach_compiled_authoring_curves(run_id, kit.model_dump(mode="json"))
         if missing_fields:
             run = self._load_generation_run(run_id)
             self._update_generation_run(
@@ -3949,8 +7810,50 @@ class CombatSkillKitDesignerApplication:
         run: Any,
     ) -> Any:
         try:
-            with default_invocation_context(budget_seconds=90.0):
+            long_design_first_request = (
+                stage == "skill_mechanics" and _is_design_first_run(run)
+            )
+            request_budget_seconds = (
+                _DESIGN_FIRST_REQUEST_TIMEOUT_SECONDS
+                if long_design_first_request
+                else 90.0
+            )
+            attempt_timeout_cap = (
+                _DESIGN_FIRST_REQUEST_TIMEOUT_SECONDS
+                if long_design_first_request
+                else 30.0
+            )
+            with default_invocation_context(
+                budget_seconds=request_budget_seconds,
+                attempt_timeout_cap=attempt_timeout_cap,
+                max_attempts=(
+                    1
+                    if _is_v6_stage_b_only_run(run) or _is_design_first_run(run)
+                    else 3
+                ),
+                transport_budget=_RunProviderTransportBudget(
+                    self,
+                    run.run_id,
+                    stage,
+                ),
+            ):
                 turn = model.generate(prompt)
+        except ProviderAttemptAuditError:
+            raise _StagedGenerationFailure(
+                code="COMBAT_SKILLKIT_AI_FAILED",
+                message="Provider 传输额度记录未能安全保存；系统停止本次请求。",
+                stage=stage,
+                reason_code="TRANSPORT_BUDGET_AUDIT_FAILED",
+                details={
+                    "failure_category": "internal",
+                    "failure_stage": stage,
+                    "reason_code": "TRANSPORT_BUDGET_AUDIT_FAILED",
+                    "provider_call_status": "UNKNOWN",
+                    "provider_transport_budget": _provider_transport_budget_projection(
+                        self._load_generation_run(run.run_id).audits
+                    ),
+                },
+            ) from None
         except (ModelError, ModelConfigurationError) as error:
             audits = model_invocations_from_error(error)
             audit = _stage_invocation_audit(
@@ -3971,6 +7874,22 @@ class CombatSkillKitDesignerApplication:
                 "failure_stage": stage,
                 "output_token_budget": COMPACT_OUTPUT_TOKEN_BUDGETS[stage],
             })
+            if isinstance(error, ModelCallBudgetExhaustedError):
+                last_invocation = audits[-1] if audits else None
+                last_attempt = (
+                    last_invocation.attempts[-1]
+                    if last_invocation is not None and last_invocation.attempts
+                    else None
+                )
+                details["provider_call_status"] = _provider_call_status(
+                    last_invocation,
+                    last_attempt,
+                )
+                details["provider_transport_budget"] = (
+                    _provider_transport_budget_projection(
+                        self._load_generation_run(run.run_id).audits
+                    )
+                )
             audit["repair_reason"] = details.get("reason_code")
             if details.get("failure_category") in {
                 "response_contract", "response_truncated"
@@ -4007,6 +7926,31 @@ class CombatSkillKitDesignerApplication:
                 details=details,
                 audit=audit,
             ) from None
+        if prompt.response_format == COMBAT_SKILLKIT_DESIGN_FIRST_MARKDOWN_V1:
+            if turn.tool_calls or not isinstance(turn.text, str) or not turn.text.strip():
+                audit = _stage_invocation_audit(
+                    stage,
+                    turn.invocation,
+                    provider=provider,
+                    model=model_id,
+                    response_contract=COMBAT_SKILLKIT_DESIGN_FIRST_MARKDOWN_V1,
+                    output_token_budget=COMPACT_OUTPUT_TOKEN_BUDGETS[stage],
+                    outcome="FAILED",
+                )
+                raise _StagedGenerationFailure(
+                    code="COMBAT_SKILLKIT_DESIGN_FIRST_RESPONSE_INVALID",
+                    message="策划阶段必须返回非空 Markdown 正文；没有进入机制编译或 Draft 写入。",
+                    stage=stage,
+                    reason_code="DESIGN_FIRST_MARKDOWN_REQUIRED",
+                    details={
+                        "failure_category": "response_contract",
+                        "response_contract": COMBAT_SKILLKIT_DESIGN_FIRST_MARKDOWN_V1,
+                        "provider_call_status": "RESPONSE_RECEIVED",
+                        "field_paths": ["response.markdown"],
+                    },
+                    audit=audit,
+                )
+            return turn
         if not isinstance(getattr(turn, "structured_output", None), Mapping):
             invocation = getattr(turn, "invocation", None)
             audit = _stage_invocation_audit(
@@ -4103,13 +8047,39 @@ class CombatSkillKitDesignerApplication:
         response_payload: Mapping[str, Any] | None = None,
         diagnostic_artifact: Mapping[str, Any] | None = None,
         normalization_operations: list[dict[str, str]] | None = None,
+        partial_semantic_diagnostics: Mapping[str, Any] | None = None,
     ) -> _StagedGenerationFailure:
         if isinstance(error, ValidationError):
             field_errors = _safe_validation_field_errors(error, response_payload)
+            diagnostic_source = "STRICT_PYDANTIC_SCHEMA"
         elif isinstance(error, CreativeIRValidationError):
             field_errors = _safe_creative_ir_field_errors(error, response_payload)
+            diagnostic_source = "FULL_TYPED_SEMANTIC_VALIDATION"
         else:
             field_errors = []
+            diagnostic_source = "STAGE_VALIDATION"
+        for field_error in field_errors:
+            field_error.setdefault("diagnostic_source", diagnostic_source)
+
+        partial_summary: Mapping[str, Any] | None = None
+        if isinstance(partial_semantic_diagnostics, Mapping):
+            raw_partial_errors = partial_semantic_diagnostics.get("field_errors")
+            partial_errors = raw_partial_errors if isinstance(raw_partial_errors, list) else []
+            known = {
+                (item.get("field_path"), item.get("rule_code"))
+                for item in field_errors
+                if isinstance(item, Mapping)
+            }
+            for field_error in partial_errors:
+                if not isinstance(field_error, Mapping):
+                    continue
+                identity = (field_error.get("field_path"), field_error.get("rule_code"))
+                if identity in known:
+                    continue
+                known.add(identity)
+                field_errors.append(dict(field_error))
+            raw_summary = partial_semantic_diagnostics.get("summary")
+            partial_summary = raw_summary if isinstance(raw_summary, Mapping) else None
         for field_error in field_errors:
             field_error.setdefault("expected", field_error.get("expected_type", "符合当前阶段契约"))
             field_error.setdefault("validation_message", field_error.get("message", "结构校验未通过。"))
@@ -4120,7 +8090,11 @@ class CombatSkillKitDesignerApplication:
                     field_error.get("error_type", "validation_error"),
                 ),
             )
-        paths = field_paths or [item["field_path"] for item in field_errors]
+        paths = list(field_paths) if field_paths is not None else []
+        for field_error in field_errors:
+            path = field_error.get("field_path")
+            if isinstance(path, str) and path not in paths:
+                paths.append(path)
         details = {
             "failure_category": "schema_validation",
             "failure_stage": stage,
@@ -4132,6 +8106,8 @@ class CombatSkillKitDesignerApplication:
             "field_errors": field_errors,
             "field_paths": paths,
         }
+        if partial_summary is not None:
+            details["partial_semantic_diagnostics"] = dict(partial_summary)
         if isinstance(error, CreativeIRValidationError):
             details.update(error.details)
         if normalization_operations:
@@ -4212,10 +8188,13 @@ class CombatSkillKitDesignerApplication:
         draft_revision: int | None = None,
         current_source: bool = False,
         include_personality: bool = True,
+        design_first_authority: bool = False,
+        full_redesign: bool = False,
     ) -> dict[str, Any]:
         """Assemble role-bound facts with explicit provenance for one operation."""
 
         source_context = run.character_context
+        current_draft_snapshot = source_context.get(_CURRENT_AUTHORING_DRAFT_SNAPSHOT_KEY)
         source_fingerprint = run.source_fingerprint
         profile_version = source_context.get(_PROFILE_CONTEXT_METADATA_KEY)
         private_profile_metadata = source_context.get(_PRIVATE_PROFILE_DOCUMENT_KEY)
@@ -4265,8 +8244,25 @@ class CombatSkillKitDesignerApplication:
                 _CONTEXT_BUDGET_METADATA_KEY,
                 _PROFILE_CONTEXT_METADATA_KEY,
                 _PRIVATE_PROFILE_DOCUMENT_KEY,
+                _CURRENT_AUTHORING_DRAFT_SNAPSHOT_KEY,
+                _AUTHORING_BRIDGE_SCOPE_KEY,
             }
         }
+        omitted_fields_by_design_scope: list[str] = []
+        if full_redesign:
+            # combat_context.notes also carries workflow-specific preservation
+            # instructions (for example, keep the current SkillKit during a
+            # weapon-only edit). The current full-redesign Brief supersedes
+            # those instructions, while identity and participation facts stay.
+            combat_context = profile_source.get("combat_context")
+            if isinstance(combat_context, Mapping) and "notes" in combat_context:
+                scoped_combat_context = copy.deepcopy(dict(combat_context))
+                scoped_combat_context.pop("notes", None)
+                if scoped_combat_context:
+                    profile_source["combat_context"] = scoped_combat_context
+                else:
+                    profile_source.pop("combat_context", None)
+                omitted_fields_by_design_scope.append("combat_context.notes")
         facts, budget_omitted_sections, truncated_sections = _compact_character_context_with_diagnostics(
             profile_source
         )
@@ -4307,6 +8303,69 @@ class CombatSkillKitDesignerApplication:
                 "content": private_profile_document.get("excerpt"),
             }
 
+        current_draft_source: dict[str, Any] = {
+            "kind": "CURRENT_DRAFT",
+            "revision": draft_revision,
+            "content_is_passed_separately": not full_redesign,
+        }
+        current_draft_content = (
+            current_draft_snapshot.get("content")
+            if isinstance(current_draft_snapshot, Mapping)
+            else None
+        )
+        if isinstance(current_draft_snapshot, Mapping) and isinstance(current_draft_content, Mapping):
+            if full_redesign:
+                current_draft_source = {
+                    "kind": "CURRENT_DRAFT",
+                    "source": "USER_SAVED_AUTHORING_DRAFT",
+                    "draft_id": current_draft_snapshot.get("draft_id"),
+                    "revision": current_draft_snapshot.get("revision"),
+                    "source_fingerprint": current_draft_snapshot.get("source_fingerprint"),
+                    "content_included": False,
+                    "omitted_reason": "EXPLICIT_FULL_REDESIGN; CURRENT_BRIEF_RETAINS_AUTHORITY",
+                }
+            else:
+                current_draft_source = {
+                    "kind": "CURRENT_DRAFT",
+                    "source": "USER_SAVED_AUTHORING_DRAFT",
+                    "draft_id": current_draft_snapshot.get("draft_id"),
+                    "revision": current_draft_snapshot.get("revision"),
+                    "source_fingerprint": current_draft_snapshot.get("source_fingerprint"),
+                    "content_fingerprint": _content_sha256(current_draft_content),
+                    "content": (
+                        _design_first_draft_reference(
+                            current_draft_content,
+                            current_brief=run.brief,
+                        )
+                        if design_first_authority
+                        else copy.deepcopy(dict(current_draft_content))
+                    ),
+                }
+            if full_redesign:
+                task_goal = (
+                    f"{task_goal} 当前 Brief 明确授权全套重设计；Draft 只提供 Brief 明确要求保留的技能槽和命座参考，"
+                    "其余内容不作为玩法依据。"
+                    "Brief 中以否定语气提及的旧机制表示不要求继承，不是新机制建议。"
+                )
+            elif design_first_authority:
+                task_goal = (
+                    f"{task_goal} 当前 Authoring Draft 是用户保存的参考材料，不是 Canon，也不会自动冻结玩法；"
+                    "按当前 Brief 判断它是应保留、局部改良还是整体替换。全套重设计允许重新构思；"
+                    "局部任务只保留明确确认且未授权修改的部分。不得用 Canon 旧技能覆盖当前任务明确要求。"
+                )
+            else:
+                task_goal = (
+                    f"{task_goal} 当前已保存的 Authoring Draft 是用户正在编辑的战斗设计依据；"
+                    "除当前需求明确要求改变的部分外，应保留其中的技能机制和用户决策；"
+                    "若它与 Canon 中的旧技能不同，不得用 Canon 旧内容静默替换。"
+                )
+        elif full_redesign:
+            task_goal = (
+                f"{task_goal} 当前 Brief 明确授权全套重设计；已有技能方案不作为玩法依据，"
+                "只有 Brief 点名保留的现有技能槽才提供对应参考。"
+                "Brief 中以否定语气提及的旧机制表示不要求继承，不是新机制建议。"
+            )
+
         domain_sections = {
             "人物内核": ("personality", "motivation", "history", "narrative", "life"),
             "行为与表达": ("agent_profile", "speech_style", "communication_style", "emotional_expression"),
@@ -4335,6 +8394,7 @@ class CombatSkillKitDesignerApplication:
                     "facts": facts,
                     "included_sections": sorted(facts),
                     "omitted_sections": sorted(set(omitted_sections)),
+                    "omitted_fields_by_design_scope": omitted_fields_by_design_scope,
                     "omission_reasons": omitted_reasons,
                     "truncated_sections": truncated_sections,
                     "missing_domains": missing_domains,
@@ -4343,6 +8403,7 @@ class CombatSkillKitDesignerApplication:
                 "user_requirement": {
                     "kind": "USER_REQUIREMENT",
                     "scope": "current_operation",
+                    "content_fingerprint": _content_sha256(run.brief),
                     "content": run.brief,
                 },
                 "user_supplement": {
@@ -4350,11 +8411,7 @@ class CombatSkillKitDesignerApplication:
                     "scope": "current_operation",
                     "content": user_supplement,
                 },
-                "current_draft": {
-                    "kind": "CURRENT_DRAFT",
-                    "revision": draft_revision,
-                    "content_is_passed_separately": True,
-                },
+                "current_draft": current_draft_source,
             },
             "task_goal": task_goal,
             "creative_guidance": (
@@ -4376,22 +8433,42 @@ class CombatSkillKitDesignerApplication:
             "authority_boundaries": {
                 "reference_corpus": "NOT_USED_AS_CANON",
                 "private_profile_document": "REFERENCE_ONLY_NOT_CANON",
+                "current_draft": "USER_SAVED_DESIGN_REFERENCE_NOT_CANON",
                 "ai_suggestions": "PROPOSAL_ONLY_UNTIL_USER_APPLIES",
             },
         }
 
-    def _build_stage_a_prompt(self, run: Any) -> AgentPrompt:
+    def _build_stage_a_prompt(
+        self, run: Any, *, direction_constraint: str | None = None
+    ) -> AgentPrompt:
         base = run.base_kit
+        full_redesign = _is_explicit_full_redesign_run(run)
         view = _combat_designer_character_view(run.character_id, base["display_name"])
         creative_context = self._character_creative_context(
             run,
-            task_goal="根据角色人设和当前需求建立战斗核心概念；不要把草稿提案写回正式角色设定。",
+            task_goal=(
+                "根据当前 Brief 完整重构技能组核心概念；仅提出替代设计，不修改正式 Canon。"
+                if full_redesign
+                else "根据角色人设和当前需求建立战斗核心概念；不要把草稿提案写回正式角色设定。"
+            ),
+            full_redesign=full_redesign,
         )
+        user_text = "完成阶段 A：只提交紧凑的核心玩法概念 IR。"
+        if full_redesign:
+            user_text += (
+                "\n\n当前 Brief 明确授权全套重设计。保留 Brief 和 Canon 中的角色、世界及武器事实；"
+                "只参考 Brief 明确要求保留的技能槽和命座；其他既有 SkillKit、Draft 与提案不作为核心玩法依据。"
+                "Brief 中以否定语气提到的旧机制表示不要求继承，不是创作建议。"
+            )
+        if direction_constraint:
+            # WHY: 选中的机制方向必须作为约束随请求进入，而 IR 契约本身不变；
+            # 这样 Stage B、持久化与已保存草稿都不需要迁移。
+            user_text = f"{user_text}\n\n{direction_constraint}"
         return AgentPrompt(
             system_contract=_CORE_STAGE_SYSTEM_CONTRACT,
             character=view,
             runtime=_combat_designer_runtime_view(),
-            messages=(ConversationMessage("user", "完成阶段 A：只提交紧凑的核心玩法概念 IR。"),),
+            messages=(ConversationMessage("user", user_text),),
             available_tools=(),
             session_id=f"combat-designer-{run.run_id}-concept",
             turn_number=1,
@@ -4407,25 +8484,681 @@ class CombatSkillKitDesignerApplication:
                 "identity_value_map": {
                     "axis_support": "support",
                 },
-                "existing_combat_profile": _compact_kit_for_stage_a(base),
+                "design_scope": (
+                    "EXPLICIT_FULL_REDESIGN"
+                    if full_redesign
+                    else "CURRENT_BRIEF_SCOPE"
+                ),
+                "canon_skillkit_status": _canon_skillkit_status(base),
+                "proposal_writeback": (
+                    "NOT_AUTHORIZED_BY_THIS_GENERATION"
+                    if full_redesign
+                    else "UNCHANGED"
+                ),
+                "existing_combat_profile": _authoring_current_profile_for_stage_a(
+                    run,
+                    full_redesign=full_redesign,
+                ),
                 "character_creative_context": creative_context,
             },
         )
+
+    def _design_first_reference_context(
+        self,
+        run: Any,
+        creative_context: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Select a few evidence-backed Corpus records through the existing selector."""
+
+        sources = creative_context.get("sources")
+        sources = sources if isinstance(sources, Mapping) else {}
+        character_profile = sources.get("character_profile")
+        character_profile = character_profile if isinstance(character_profile, Mapping) else {}
+        facts = character_profile.get("facts")
+        facts = facts if isinstance(facts, Mapping) else {}
+
+        # The selector remains the canonical ranking path. Adding the structured
+        # profile fields gives it the same weapon/role context the user asked us
+        # to consider; no new semantic index or character-specific reference list
+        # is introduced. The rank is a retrieval hint, never a quality score.
+        selector_query = json.dumps(
+            {
+                "user_brief": run.brief,
+                "character_facts": facts,
+                "confirmed_combat_identity": _confirmed_identity(run.base_kit),
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        grounding = load_reference_grounding(
+            selector_query,
+            corpus_root=DEFAULT_CORPUS_ROOT,
+            limit=16,
+        )
+        selection_by_id = {
+            str(item.get("reference_id")): item
+            for item in grounding.selection_audit
+            if isinstance(item, Mapping) and isinstance(item.get("reference_id"), str)
+        }
+
+        repository = CharacterReferenceRepository(DEFAULT_CORPUS_ROOT)
+        records_by_id = {
+            reference.reference_id: reference
+            for reference in repository.list_all()
+        }
+        selected_records: list[dict[str, Any]] = []
+        for summary in grounding.selected:
+            reference_id = summary.get("reference_id")
+            if not isinstance(reference_id, str):
+                continue
+            selection = selection_by_id.get(reference_id, {})
+            legacy_score = selection.get("legacy_score")
+            feature_score = selection.get("feature_secondary_score")
+            has_legacy_match = (
+                isinstance(legacy_score, (int, float))
+                and not isinstance(legacy_score, bool)
+                and legacy_score > 0
+            )
+            has_feature_match = (
+                isinstance(feature_score, (int, float))
+                and not isinstance(feature_score, bool)
+                and math.isfinite(feature_score)
+                and feature_score > 0
+            )
+            if not (has_legacy_match or has_feature_match):
+                continue
+            reference = records_by_id.get(reference_id)
+            if reference is None:
+                raise RuntimeError(
+                    "Reference selector returned an ID absent from the validated Corpus: "
+                    f"{reference_id}. The design request was not sent."
+                )
+            reference_facts = reference.facts.model_dump(mode="json")
+            reference_analysis = (
+                reference.analysis.model_dump(mode="json")
+                if reference.analysis is not None
+                else {}
+            )
+            reference_provenance = reference.provenance.model_dump(mode="json")
+
+            def compact_reference_text(value: Any, limit: int) -> str | None:
+                if not isinstance(value, str) or not value.strip():
+                    return None
+                text = " ".join(value.split())
+                return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+            combat = reference_facts.get("combat")
+            combat = combat if isinstance(combat, Mapping) else {}
+            abilities = combat.get("abilities")
+            abilities = abilities if isinstance(abilities, list) else []
+            relations = combat.get("relations")
+            relations = relations if isinstance(relations, list) else []
+            mechanics = combat.get("mechanics")
+            mechanics = mechanics if isinstance(mechanics, Mapping) else {}
+            resource_items = mechanics.get("resources", [])
+            resource_items = resource_items if isinstance(resource_items, list) else []
+            state_items = mechanics.get("states", [])
+            state_items = state_items if isinstance(state_items, list) else []
+            team_mechanics = combat.get("team_mechanics")
+            team_mechanics = team_mechanics if isinstance(team_mechanics, Mapping) else {}
+
+            ability_summaries: list[dict[str, str]] = []
+            for item in abilities:
+                if not isinstance(item, Mapping):
+                    continue
+                name = compact_reference_text(item.get("native_name"), 48)
+                description = compact_reference_text(item.get("description_summary"), 180)
+                if name or description:
+                    ability_summaries.append({
+                        key: value
+                        for key, value in (("name", name), ("documented_behavior", description))
+                        if value
+                    })
+                if len(ability_summaries) == 1:
+                    break
+
+            relation_summaries: list[str] = []
+            for item in relations:
+                if isinstance(item, Mapping):
+                    description = compact_reference_text(item.get("description_summary"), 160)
+                    if description:
+                        relation_summaries.append(description)
+                        break
+
+            resource_summaries: list[str] = []
+            for item in resource_items:
+                if isinstance(item, Mapping):
+                    description = compact_reference_text(item.get("description_summary"), 120)
+                    if description:
+                        resource_summaries.append(description)
+                        break
+
+            state_summaries: list[str] = []
+            for item in state_items:
+                if isinstance(item, Mapping):
+                    description = compact_reference_text(item.get("description_summary"), 120)
+                    if description:
+                        state_summaries.append(description)
+                        break
+
+            team_example: tuple[str, str] | None = None
+            for field_name in ("interactions", "buffs", "healing", "off_field_effects"):
+                values = team_mechanics.get(field_name, [])
+                if isinstance(values, list):
+                    for value in values:
+                        text = compact_reference_text(value, 150)
+                        if text:
+                            team_example = (field_name, text)
+                            break
+                if team_example is not None:
+                    break
+
+            analysis_combat = reference_analysis.get("combat_design")
+            analysis_combat = analysis_combat if isinstance(analysis_combat, Mapping) else {}
+            primary_loop = analysis_combat.get("primary_loop")
+            primary_loop = primary_loop if isinstance(primary_loop, Mapping) else {}
+            primary_loop_summary = compact_reference_text(primary_loop.get("summary"), 180)
+            core_mechanics = analysis_combat.get("core_mechanics", [])
+            core_mechanics = [
+                text
+                for value in core_mechanics[:2]
+                if (text := compact_reference_text(value, 48))
+            ] if isinstance(core_mechanics, list) else []
+
+            if not (
+                ability_summaries
+                or relation_summaries
+                or resource_summaries
+                or state_summaries
+                or team_example
+                or primary_loop.get("summary")
+            ):
+                continue
+
+            field_evidence = reference_provenance.get("field_evidence")
+            field_evidence = field_evidence if isinstance(field_evidence, Mapping) else {}
+            evidence_fields = (
+                "combat.abilities",
+                "combat.relations",
+                "combat.mechanics.resources",
+                "combat.mechanics.states",
+                "combat.team_mechanics.interactions",
+            )
+            source_ids = sorted({
+                source_id
+                for field_name in evidence_fields
+                for source_id in (
+                    field_evidence.get(field_name)
+                    if isinstance(field_evidence.get(field_name), list)
+                    else []
+                )
+                if isinstance(source_id, str)
+            })
+            verification = reference_provenance.get("verification")
+            verification = verification if isinstance(verification, Mapping) else {}
+
+            if team_example is not None:
+                team_field, team_summary = team_example
+                is_explicit_interaction = team_field == "interactions"
+                fact_example = {
+                    "kind": "team_interaction" if is_explicit_interaction else "team_effect_contrast",
+                    "summary": team_summary,
+                }
+                specific_method = (
+                    "检查记录中的协作是否要求队友采取具体行动，并让其操作改变局面。"
+                    if is_explicit_interaction
+                    else "把记录的队伍效果作为对照：先辨认它是否要求队友操作，再设计更具体的协作，不复制其增益。"
+                )
+                why_study = (
+                    "本记录含有来源支撑的显式队伍交互，可用于检查合作职责。"
+                    if is_explicit_interaction
+                    else "本记录主要是队伍效果，可用作泛化增益的对照，不作为优质协作机制范本。"
+                )
+            elif resource_summaries:
+                fact_example = {"kind": "resource", "summary": resource_summaries[0]}
+                specific_method = "检查资源如何在技能之间建立有因果的获得与使用关系。"
+                why_study = "本记录含有已记录的资源机制，可用于比较技能组的资源闭环。"
+            elif state_summaries:
+                fact_example = {"kind": "state", "summary": state_summaries[0]}
+                specific_method = "检查状态由谁创建、何时触发、怎样结束，以及实际操作如何改变。"
+                why_study = "本记录含有已记录的状态机制，可用于比较生命周期与战斗操作的关系。"
+            elif relation_summaries:
+                fact_example = {"kind": "skill_relation", "summary": relation_summaries[0]}
+                specific_method = "检查不同技能的触发与职责怎样连接，同时保留单技能价值。"
+                why_study = "本记录含有跨技能关系描述，可用于比较技能间的因果衔接。"
+            elif ability_summaries:
+                fact_example = {
+                    "kind": "ability_behavior",
+                    "summary": ability_summaries[0],
+                }
+                specific_method = "比较技能行为如何分担职责，不把多技能写成同一效果的重复版本。"
+                why_study = "本记录提供了可核对的技能行为示例，可用于比较职责分配。"
+            else:
+                fact_example = {
+                    "kind": "analysis_only",
+                    "summary": primary_loop_summary,
+                }
+                specific_method = "仅参考主循环的节奏拆解，不借用未被具体事实支撑的机制。"
+                why_study = "本记录只有分析摘要可用，创作时应把它视为待核对的设计启发。"
+            if primary_loop_summary:
+                specific_method += " 分析的主循环仅作节奏拆解，不作为事实或方案模板。"
+            selected_records.append({
+                "reference_id": reference_id,
+                "display_name": summary.get("display_name"),
+                "game_id": summary.get("game_id"),
+                "relevance_basis": "existing selector found a brief/profile overlap; this is not a semantic relevance or quality score",
+                "fact_verification_status": verification.get("status", "UNKNOWN"),
+                "fact_source_ids": source_ids[:2],
+                "one_documented_example": fact_example,
+                "analysis_summary_not_canon": {
+                    "primary_loop": primary_loop_summary,
+                    "core_mechanics": core_mechanics[:1],
+                },
+                "specific_design_method": specific_method,
+                "why_study": why_study,
+                "evidence_boundary": (
+                    "技能事实属于该游戏角色并受来源核验状态限制；主循环是 Corpus 分析，不是事实或《沿街》Canon。"
+                ),
+                "do_not_copy": "不得复制该角色的命名、技能机制、世界观或人物经历。Corpus 没有足够的中文命名审美证据。",
+            })
+            if len(selected_records) == 2:
+                break
+
+        return {
+            "status": "SELECTED" if selected_records else "NO_RELEVANT_EVIDENCE",
+            "authority": "INSPIRATION_ONLY_NOT_CANON",
+            "scope": "COMBAT_DESIGN_AND_MECHANIC_INSPIRATION_ONLY",
+            "corpus_baseline_id": grounding.corpus_baseline_id,
+            "candidate_count": grounding.total_records,
+            "selection_method": "existing_reference_selector_with_character_and_brief_context",
+            "records": selected_records,
+            "empty_reason": None if selected_records else "No selected record had a positive selector match and usable combat-design evidence.",
+        }
+
+    def _design_first_feedback_context(self, run: Any) -> dict[str, Any]:
+        """Read only explicit same-character feedback; never infer a reason for rejection."""
+
+        with PersistenceUnitOfWork(self.database_path) as unit:
+            history = unit.combat_skillkit_generation_runs.list_for_character(run.character_id)
+
+        items: list[dict[str, Any]] = []
+        seen_items: set[str] = set()
+        for record in history:
+            if record.run_id == run.run_id:
+                continue
+            for audit in reversed(record.audits):
+                if not isinstance(audit, Mapping):
+                    continue
+                if audit.get("stage") == "design_first_review":
+                    if audit.get("outcome") == "REJECTED":
+                        feedback = audit.get("user_feedback")
+                        if isinstance(feedback, str) and feedback.strip():
+                            item = {
+                                "kind": "EXPLICIT_DESIGN_REJECTION_FEEDBACK",
+                                "source_run_id": record.run_id,
+                                "scope": "complete_skill_design",
+                                "text": feedback.strip(),
+                            }
+                            key = json.dumps(item, ensure_ascii=False, sort_keys=True)
+                            if key not in seen_items:
+                                items.append(item)
+                                seen_items.add(key)
+                    elif audit.get("outcome") == "CONFIRMED":
+                        proposal = record.skill_proposal
+                        if not isinstance(proposal, Mapping):
+                            continue
+                        original = proposal.get("body")
+                        reviewed = proposal.get("reviewed_markdown")
+                        if not isinstance(original, str) or not isinstance(reviewed, str) or original == reviewed:
+                            continue
+                        changes = _design_first_reviewed_text_changes(original, reviewed)
+                        if changes:
+                            item = {
+                                "kind": "USER_REVIEWED_TEXT_CHANGES",
+                                "source_run_id": record.run_id,
+                                "scope": "complete_skill_design",
+                                "changes": changes,
+                                "authority": "human_edited_text; current Brief still takes priority",
+                            }
+                            key = json.dumps(item, ensure_ascii=False, sort_keys=True)
+                            if key not in seen_items:
+                                items.append(item)
+                                seen_items.add(key)
+                elif (
+                    audit.get("stage") == "authoring_name"
+                    and audit.get("target_type") in {"skill", "skill_group"}
+                ):
+                    preference = audit.get("preference")
+                    style_theme = audit.get("style_theme")
+                    rejected_names = _explicit_rejected_skill_names(audit)
+                    if not (
+                        (isinstance(preference, str) and preference.strip())
+                        or (isinstance(style_theme, str) and style_theme.strip())
+                        or rejected_names
+                    ):
+                        continue
+                    item = {
+                        "kind": "USER_SKILL_NAMING_FEEDBACK",
+                        "source_run_id": record.run_id,
+                        "scope": audit.get("target_type"),
+                        "preference": preference.strip()
+                        if isinstance(preference, str) and preference.strip()
+                        else None,
+                        "style_theme": style_theme.strip()
+                        if isinstance(style_theme, str) and style_theme.strip()
+                        else None,
+                        "explicitly_rejected_names": rejected_names,
+                    }
+                    key = json.dumps(item, ensure_ascii=False, sort_keys=True)
+                    if key not in seen_items:
+                        items.append(item)
+                        seen_items.add(key)
+                if len(items) >= 8:
+                    break
+            if len(items) >= 8:
+                break
+
+        bounded_items: list[dict[str, Any]] = []
+        context_character_budget = 3600
+        used_characters = 0
+        omitted_items = 0
+        for item in items:
+            item_characters = len(json.dumps(item, ensure_ascii=False, separators=(",", ":")))
+            if used_characters + item_characters > context_character_budget:
+                omitted_items += 1
+                continue
+            bounded_items.append(item)
+            used_characters += item_characters
+
+        return {
+            "status": "RECORDED_FEEDBACK_AVAILABLE" if bounded_items else "NO_PERSISTED_FEEDBACK",
+            "authority": "USER_FEEDBACK_NOT_CANON",
+            "items": bounded_items,
+            "omitted_item_count_due_to_context_budget": omitted_items,
+            "context_character_budget": context_character_budget,
+            "note": (
+                "Use only these explicit edits, preferences, or rejections for this character. "
+                "An unexplained rejection is not evidence of why the user rejected a proposal."
+            ),
+        }
+
+    def _build_design_first_prompt(self, run: Any) -> AgentPrompt:
+        """Build the single-pass, prose-only design request from current Studio evidence."""
+
+        base = run.base_kit
+        full_redesign = _is_explicit_full_redesign_run(run)
+        reused_stage_a = any(
+            isinstance(audit, Mapping)
+            and audit.get("stage") == "core_concept"
+            and audit.get("attempt_kind") == "REUSED_CORE_CONCEPT"
+            for audit in run.audits
+        )
+        view = _combat_designer_character_view(run.character_id, base["display_name"])
+        creative_context = self._character_creative_context(
+            run,
+            task_goal=(
+                "按当前用户 Brief 判断创作范围；结合 Canon、角色资料、适用参考资料和 Stage A 提案，"
+                "完成可供策划讨论的技能方案；不生成 Runtime 结构。"
+                if not full_redesign
+                else (
+                    "完成当前 Brief 授权的全套技能重设计；用户明确复用的 Stage A 只作参考、不冻结方案，"
+                    "其他旧技能资料不作为玩法依据；不修改正式 Canon。"
+                    if reused_stage_a
+                    else "完成当前 Brief 授权的全套技能重设计，保留已确认角色事实并提出替代方案；不修改正式 Canon。"
+                )
+            ),
+            design_first_authority=True,
+            full_redesign=full_redesign,
+        )
+        creative_sources = creative_context.get("sources")
+        creative_sources = creative_sources if isinstance(creative_sources, dict) else {}
+        user_requirement = creative_sources.get("user_requirement")
+        if isinstance(user_requirement, dict):
+            user_requirement["content"] = "完整需求见同级 brief 字段。"
+        user_supplement = creative_sources.get("user_supplement")
+        if isinstance(user_supplement, Mapping) and not user_supplement.get("content"):
+            creative_sources.pop("user_supplement", None)
+        # The system contract already contains the shared creative guidance;
+        # avoid sending a second copy with each character context.
+        creative_context.pop("creative_guidance", None)
+        creative_context["task_goal"] = (
+            (
+                "当前 Brief 明确授权全套技能重设计；Canon 只提供事实边界，"
+                "用户明确复用的 Stage A 只作参考、不冻结方案；Draft 只提供 Brief 点名保留的技能槽和命座参考。"
+                if reused_stage_a
+                else "当前 Brief 明确授权全套技能重设计；Canon 只提供事实边界，"
+                "同轮 Stage A 和未被 Brief 点名保留的 Draft 内容不作为玩法依据。"
+            )
+            if full_redesign
+            else "按 brief 判断设计范围；将 Canon 作为事实边界，将 Stage A 与保存的 Draft 按当前授权级别使用。"
+        )
+        authority_boundaries = creative_context.get("authority_boundaries")
+        if isinstance(authority_boundaries, dict):
+            authority_boundaries["reference_corpus"] = "INSPIRATION_ONLY_NOT_CANON"
+            if full_redesign:
+                authority_boundaries["current_draft"] = (
+                    "METADATA_ONLY; CONTENT_OMITTED_FOR_EXPLICIT_FULL_REDESIGN"
+                )
+        reference_context = self._design_first_reference_context(run, creative_context)
+        feedback_context = (
+            {
+                "status": "NOT_INCLUDED_FOR_EXPLICIT_FULL_REDESIGN",
+                "authority": "USER_FEEDBACK_NOT_CANON",
+                "items": [],
+                "note": "历史反馈保留在审计记录中；本次重设计以当前 Brief 为准。",
+            }
+            if full_redesign
+            else self._design_first_feedback_context(run)
+        )
+        stage_a_scope_text = (
+            "用户明确复用的 Stage A 只作参考，不冻结方案。"
+            if reused_stage_a
+            else "同轮 Stage A 提案不作为本次全新设计的依据。"
+        )
+        authoring_payload = {
+            "task": (
+                "先从当前用户 Brief 判断全新设计、保留核心改良或局部修订；"
+                "只有 Brief 授权重新设计核心时，才在本次请求中比较 2–3 个方向并完整展开其中一个。"
+                if not full_redesign
+                else "当前用户 Brief 已明确授权全套重设计。完整展开一套替代技能方案；"
+                "本次不改写 Canon。只保留 Brief 明示保留项和已确认角色/世界/武器事实；"
+                f"既有 SkillKit、当前 Draft 和历史拒绝方案不作为设计依据；{stage_a_scope_text}"
+            ),
+            "brief": run.brief,
+            "character_id": run.character_id,
+            "display_name": base["display_name"],
+            "source_fingerprint": run.source_fingerprint,
+            "confirmed_combat_identity": _confirmed_identity(base),
+            "design_scope": (
+                "EXPLICIT_FULL_REDESIGN"
+                if full_redesign
+                else "INFER_FROM_CURRENT_BRIEF"
+            ),
+            "existing_combat_profile": _authoring_current_profile_for_stage_a(
+                run,
+                full_redesign=full_redesign,
+            ),
+            "character_creative_context": creative_context,
+            "design_authority": {
+                "canon": "CONFIRMED_FACTS_ONLY",
+                "canon_skillkit_status": _canon_skillkit_status(base),
+                "proposal_writeback": (
+                    "NOT_AUTHORIZED_BY_THIS_GENERATION"
+                    if full_redesign
+                    else "UNCHANGED"
+                ),
+                "current_user_brief": "HIGHEST_CREATIVE_PRIORITY",
+                "saved_draft": (
+                    "FULL_CONTENT_OMITTED; only skills and constellations explicitly preserved in the current Brief are included"
+                    if full_redesign
+                    else "REFERENCE_ONLY; preserve confirmed or out-of-scope content only when the current task asks for that scope"
+                ),
+                "stage_a": (
+                    "USER_SELECTED_CONTEXT_NOT_FIELD_FREEZE"
+                    if reused_stage_a
+                    else "OMITTED_FROM_EXPLICIT_FULL_REDESIGN"
+                    if full_redesign
+                    else "UNCONFIRMED_MODEL_PROPOSAL"
+                ),
+                "binding_decisions": "Only decisions explicitly confirmed in current user instructions or saved human-edited content are binding.",
+            },
+            "user_named_character_positioning_reference": None,
+            "reference_design_methods": reference_context,
+            "task_scoped_user_feedback": feedback_context,
+        }
+        if not full_redesign or reused_stage_a:
+            authoring_payload["stage_a_core_proposal"] = copy.deepcopy(run.core_proposal)
+        return AgentPrompt(
+            system_contract=_DESIGN_FIRST_SKILL_PLAN_SYSTEM_CONTRACT,
+            character=view,
+            runtime=_combat_designer_runtime_view(),
+            messages=(),
+            available_tools=(),
+            session_id=f"combat-designer-{run.run_id}-design-first",
+            turn_number=1,
+            response_format=COMBAT_SKILLKIT_DESIGN_FIRST_MARKDOWN_V1,
+            invocation_purpose="combat_skillkit_design_first",
+            tool_invocation="disabled",
+            max_output_tokens=COMPACT_OUTPUT_TOKEN_BUDGETS["skill_mechanics"],
+            request_timeout_seconds=_DESIGN_FIRST_REQUEST_TIMEOUT_SECONDS,
+            authoring_payload=authoring_payload,
+        )
+
+    def _build_exploration_stage_a_prompt(
+        self, run: Any, model: Any
+    ) -> tuple[AgentPrompt, dict[str, Any]]:
+        """Propose mechanic directions, then bind the chosen one to Stage A.
+
+        WHY provider and contract failures are not caught here: falling back to the
+        single-shot prompt would silently change the strategy the caller asked for,
+        and the caller would not learn the exploration produced nothing usable. The
+        run fails visibly instead.
+        """
+
+        policy = self.mechanic_exploration_policy
+        if policy is None:  # pragma: no cover - guarded by the caller
+            raise MechanicExplorationError(
+                "MECHANIC_EXPLORATION_NOT_OPTED_IN",
+                "未启用机制探索策略。",
+            )
+        base = run.base_kit
+        view = _combat_designer_character_view(run.character_id, base["display_name"])
+        creative_context = self._character_creative_context(
+            run,
+            task_goal="先提出多个操作逻辑不同的战斗机制方向，再据此确定核心概念。",
+        )
+        exploration_prompt = build_exploration_prompt(
+            character=view,
+            runtime=_combat_designer_runtime_view(),
+            authoring_payload={
+                "brief": run.brief,
+                "character_id": run.character_id,
+                "display_name": base["display_name"],
+                "source_fingerprint": run.source_fingerprint,
+                "confirmed_combat_identity": _confirmed_identity(base),
+                "identity_value_map": {
+                    "axis_support": "support",
+                },
+                "existing_combat_profile": _authoring_current_profile_for_stage_a(run),
+                "character_creative_context": creative_context,
+            },
+            session_id=f"combat-designer-{run.run_id}-directions",
+            direction_count=policy.direction_count,
+            max_output_tokens=policy.max_output_tokens,
+        )
+        try:
+            with default_invocation_context(
+                budget_seconds=90.0,
+                transport_budget=_RunProviderTransportBudget(self, run.run_id, "core_concept"),
+            ):
+                turn = model.generate(exploration_prompt)
+        except (ModelError, ModelConfigurationError) as error:
+            details = _ai_generation_failure_details(
+                error,
+                response_contract=exploration_prompt.response_format,
+                model_invocations=model_invocations_from_error(error),
+            )
+            details.update({
+                "failure_stage": "core_concept",
+                "exploration_strategy": "multi_direction",
+                "output_token_budget": policy.max_output_tokens,
+            })
+            raise _StagedGenerationFailure(
+                code="COMBAT_SKILLKIT_MECHANIC_EXPLORATION_FAILED",
+                message="机制方向探索调用失败；没有回退到单概念策略，也没有生成概念。",
+                stage="core_concept",
+                reason_code="MECHANIC_EXPLORATION_PROVIDER_FAILURE",
+                details=details,
+            ) from None
+        try:
+            direction_set = MechanicDirectionSet.model_validate(turn.structured_output)
+        except ValidationError as error:
+            raise _StagedGenerationFailure(
+                code="COMBAT_SKILLKIT_MECHANIC_DIRECTIONS_INVALID",
+                message="机制方向输出未通过严格校验；没有回退到单概念策略。",
+                stage="core_concept",
+                reason_code="MECHANIC_DIRECTIONS_CONTRACT_INVALID",
+                details={
+                    "exploration_strategy": "multi_direction",
+                    "field_errors": error.errors(include_url=False, include_input=False),
+                },
+            ) from None
+        selected = select_direction(direction_set.directions, policy)
+        record = exploration_audit(
+            direction_set,
+            selected,
+            policy,
+            find_duplicate_directions(direction_set.directions),
+        )
+        return self._build_stage_a_prompt(
+            run, direction_constraint=build_direction_constraint(selected)
+        ), record
 
     def _build_stage_b_prompt(
         self,
         run: Any,
         concept: CombatSkillKitConceptIRV1 | CombatSkillKitConceptIRV2,
     ) -> AgentPrompt:
+        bridge_scope = _authoring_bridge_scope(run)
         creative_context = self._character_creative_context(
             run,
             task_goal="在相同角色人设依据下展开技能机制、动作表现和技能描述；不得超出已确认的核心概念。",
+        )
+        profile = creative_context["sources"]["character_profile"]
+        profile_facts = profile.get("facts")
+        if isinstance(profile_facts, Mapping) and "summary" in profile_facts:
+            # INVARIANT: Stage A already received the free-form Canon summary and
+            # distilled the approved concept. Keep Stage B's structured profile
+            # facts (including weapon/combat constraints) without repeating it.
+            profile["facts"] = {
+                key: value for key, value in profile_facts.items() if key != "summary"
+            }
+            profile["included_sections"] = sorted(profile["facts"])
+            omitted_sections = set(profile.get("omitted_sections", []))
+            omitted_sections.add("summary")
+            profile["omitted_sections"] = sorted(omitted_sections)
+            omission_reasons = dict(profile.get("omission_reasons", {}))
+            omission_reasons["summary"] = "already_received_and_distilled_by_stage_a"
+            profile["omission_reasons"] = omission_reasons
+        bridge_instruction = (
+            "\n\n这是历史 Draft 的定向补全。用户允许本次新设计的技能范围为："
+            f"{', '.join(bridge_scope['allowed_skill_slots'])}。"
+            "只针对该范围解释或补足机制；其余技能仅作依赖上下文，必须保留用户当前设计。"
+            "V6 响应结构要求包含全部技能槽，但超出范围的槽不得成为本次可采纳修改。"
+            "Stage A 核心概念已从当前 Draft 复用；不要改写 Resource、State 或其他角色规则。"
+            if bridge_scope is not None
+            else ""
         )
         return AgentPrompt(
             system_contract=_AUTHORING_STAGE_SYSTEM_CONTRACT,
             character=_combat_designer_character_view(run.character_id, run.base_kit["display_name"]),
             runtime=_combat_designer_runtime_view(),
-            messages=(ConversationMessage("user", "只根据已确认的核心玩法展开技能机制，不要添加数值。"),),
+            messages=(ConversationMessage(
+                "user",
+                "只根据已确认的核心玩法以及当前 Draft 的技能和 C1–C6 机制展开技能机制；"
+                "保留命座对基础技能规则的明确修改，不要新增或改写数值。"
+                + bridge_instruction,
+            ),),
             available_tools=(),
             session_id=f"combat-designer-{run.run_id}-skills",
             turn_number=2,
@@ -4437,6 +9170,13 @@ class CombatSkillKitDesignerApplication:
                 "core_concept": _concept_digest(concept),
                 "mechanic_contract": stage_b_mechanic_intent_contract(concept),
                 "conditioned_damage_runtime_contract": conditioned_damage_runtime_contract(),
+                "authoring_bridge_scope": (
+                    {
+                        "schema_version": bridge_scope["schema_version"],
+                        "allowed_skill_slots": bridge_scope["allowed_skill_slots"],
+                    }
+                    if bridge_scope is not None else None
+                ),
             },
         )
 
@@ -4548,69 +9288,100 @@ class CombatSkillKitDesignerApplication:
             changes.update({"core_proposal": proposal, "current_stage": "skill_mechanics"})
         elif stage == "skill_mechanics":
             changes.update({"skill_proposal": proposal})
-            if _PRODUCT_WORKBENCH_SCOPE in run.scope:
+            if _is_design_first_run(run):
+                stage_status["human_review"] = "REVIEW_REQUIRED"
+                changes.update({
+                    "status": "SUCCEEDED",
+                    "current_stage": "human_review",
+                    "expected_cancel_requested": False,
+                })
+            elif _is_v6_stage_b_only_run(run):
+                stage_status["human_review"] = "REVIEW_REQUIRED"
+                changes.update({
+                    "status": "SUCCEEDED",
+                    "current_stage": "human_review",
+                    "expected_cancel_requested": False,
+                })
+            elif _PRODUCT_WORKBENCH_SCOPE in run.scope and not _is_v6_unified_run(run):
                 stage_status["numeric_constellations"] = "NOT_STARTED"
                 changes.update({"status": "SUCCEEDED", "current_stage": "skill_mechanics"})
+            elif _uses_integrated_numeric_design(run):
+                stage_status["initial_numeric_design"] = "QUEUED"
+                stage_status["numeric_constellations"] = "NOT_STARTED"
+                changes.update({"current_stage": "initial_numeric_design"})
             else:
                 stage_status["numeric_constellations"] = "QUEUED"
                 changes.update({"current_stage": "numeric_constellations"})
+        elif stage == "initial_numeric_design":
+            stage_status["numeric_constellations"] = "QUEUED"
+            changes.update({"current_stage": "numeric_constellations"})
         elif stage == "numeric_constellations":
             stage_status["compile"] = "QUEUED"
             changes.update({"numeric_proposal": proposal, "current_stage": "compile"})
         else:
             raise ValueError(f"unsupported persisted provider stage: {stage}")
         self._update_generation_run(run_id, **changes)
-        if stage == "numeric_constellations":
+        if stage == "numeric_constellations" and not _is_v6_unified_run(run):
             self._attach_stage_c_to_authoring_draft(run_id, proposal)
 
     def _persist_stage_failure(self, run_id: str, failure: _StagedGenerationFailure) -> None:
-        run = self._load_generation_run(run_id)
-        if failure.audit is not None:
-            audits = copy.deepcopy(run.audits)
-            audit_id = failure.audit.get("attempt_id")
-            existing_ids = {
-                item.get("attempt_id")
-                for item in audits
-                if isinstance(item, Mapping) and item.get("attempt_id")
-            }
-            if not audit_id or audit_id not in existing_ids:
-                attempt_kind = "USER_RESUME" if run.resume_count else "INITIAL_GENERATION"
-                audits.append(_tag_provider_attempt(
-                    failure.audit,
-                    attempt_id=audit_id,
-                    attempt_kind=attempt_kind,
-                    attempt_index=_provider_attempt_count(audits, stage=failure.stage) + 1,
-                ))
-                self._update_generation_run(run_id, audits=audits)
-                run = self._load_generation_run(run_id)
-        if run.cancel_requested:
-            stage_name = failure.stage if failure.stage in run.stage_status else run.current_stage
-            stage_status = dict(run.stage_status)
-            if stage_name in stage_status:
-                stage_status[stage_name] = "CANCELLED"
-            safe_details = _safe_stage_details(failure.details)
-            safe_details["cancelled_before_next_call"] = True
-            self._update_generation_run(
-                run_id,
-                status="CANCELLED",
-                current_stage=stage_name,
-                stage_status=stage_status,
-                error={
-                    "code": failure.code,
-                    "stage": stage_name,
-                    "reason_code": failure.reason_code,
-                    "message": "当前阶段结果未通过校验；用户取消后续流程，因此没有发起下一次调用。",
-                    "details": safe_details,
-                },
-            )
-            return
-        self._persist_run_failure(
-            run_id,
-            stage=failure.stage,
-            code=failure.code,
-            message=failure.message,
-            details=failure.details,
-            reason_code=failure.reason_code,
+        for _attempt in range(3):
+            try:
+                with PersistenceUnitOfWork(self.database_path) as unit:
+                    repo = unit.combat_skillkit_generation_runs
+                    run = _get_generation_run(unit, run_id)
+                    if run.status in _TERMINAL_GENERATION_STATUSES:
+                        return
+
+                    stage_name = failure.stage if failure.stage in run.stage_status else run.current_stage
+                    stage_status = dict(run.stage_status)
+                    audits = copy.deepcopy(run.audits)
+                    if failure.audit is not None:
+                        audit_id = failure.audit.get("attempt_id")
+                        existing_ids = {
+                            item.get("attempt_id")
+                            for item in audits
+                            if isinstance(item, Mapping) and item.get("attempt_id")
+                        }
+                        if not audit_id or audit_id not in existing_ids:
+                            attempt_kind = "USER_RESUME" if run.resume_count else "INITIAL_GENERATION"
+                            audits.append(_tag_provider_attempt(
+                                failure.audit,
+                                attempt_id=audit_id,
+                                attempt_kind=attempt_kind,
+                                attempt_index=_provider_attempt_count(audits, stage=failure.stage) + 1,
+                            ))
+
+                    safe_details = _safe_stage_details(failure.details)
+                    status = "FAILED"
+                    message = failure.message
+                    if run.cancel_requested:
+                        status = "CANCELLED"
+                        message = "当前阶段结果未通过校验；用户取消后续流程，因此没有发起下一次调用。"
+                        safe_details["cancelled_before_next_call"] = True
+                    if stage_name in stage_status:
+                        stage_status[stage_name] = status
+                    error = {
+                        "code": failure.code,
+                        "stage": stage_name,
+                        "reason_code": failure.reason_code,
+                        "message": message,
+                        "details": safe_details,
+                    }
+                    repo.update(
+                        run_id,
+                        expected_revision=run.revision,
+                        status=status,
+                        current_stage=stage_name,
+                        stage_status=stage_status,
+                        audits=audits,
+                        error=error,
+                    )
+                return
+            except PersistenceWriteConflictError:
+                continue
+        raise PersistenceWriteConflictError(
+            "Combat SkillKit stage failure could not be committed after concurrent updates"
         )
 
     def _persist_run_failure(
@@ -4623,25 +9394,37 @@ class CombatSkillKitDesignerApplication:
         details: Mapping[str, Any],
         reason_code: str,
     ) -> None:
-        run = self._load_generation_run(run_id)
-        stage_name = stage if stage in run.stage_status else run.current_stage
-        stage_status = dict(run.stage_status)
-        if stage_name in stage_status:
-            stage_status[stage_name] = "FAILED"
-        safe_details = _safe_stage_details(details)
-        safe_error = {
-            "code": code,
-            "stage": stage_name,
-            "reason_code": reason_code,
-            "message": message,
-            "details": safe_details,
-        }
-        self._update_generation_run(
-            run_id,
-            status="FAILED",
-            current_stage=stage_name,
-            stage_status=stage_status,
-            error=safe_error,
+        for _attempt in range(3):
+            try:
+                with PersistenceUnitOfWork(self.database_path) as unit:
+                    repo = unit.combat_skillkit_generation_runs
+                    run = _get_generation_run(unit, run_id)
+                    if run.status in _TERMINAL_GENERATION_STATUSES:
+                        return
+                    stage_name = stage if stage in run.stage_status else run.current_stage
+                    stage_status = dict(run.stage_status)
+                    if stage_name in stage_status:
+                        stage_status[stage_name] = "FAILED"
+                    safe_error = {
+                        "code": code,
+                        "stage": stage_name,
+                        "reason_code": reason_code,
+                        "message": message,
+                        "details": _safe_stage_details(details),
+                    }
+                    repo.update(
+                        run_id,
+                        expected_revision=run.revision,
+                        status="FAILED",
+                        current_stage=stage_name,
+                        stage_status=stage_status,
+                        error=safe_error,
+                    )
+                return
+            except PersistenceWriteConflictError:
+                continue
+        raise PersistenceWriteConflictError(
+            "Combat SkillKit run failure could not be committed after concurrent updates"
         )
 
     def _mark_run_failed_before_provider(
@@ -4798,6 +9581,9 @@ class CombatSkillKitDesignerApplication:
         """Expose Authoring Draft identity and revision without parsing it as SkillKit V2."""
 
         draft = CombatAuthoringDraftV1.model_validate(record.payload)
+        creative_status = CombatSkillKitDesignerApplication._authoring_draft_payload(
+            record
+        )["creative_status"]
         return {
             "schema_version": "combat-authoring-draft-list-item/1.0",
             "draft_id": record.draft_id,
@@ -4807,10 +9593,19 @@ class CombatSkillKitDesignerApplication:
             "updated_at": record.updated_at,
             "run_id": draft.run_id or None,
             "character_name": draft.character_name,
+            "display_name": draft.display_name,
             "r_status": draft.r_status,
             "skill_names": {
                 slot: skill.name for slot, skill in draft.skills.items()
             },
+            "design_content_status": (
+                "PLAN_SAVED" if draft.design_first_plan is not None
+                else "STRUCTURED" if draft.skills or draft.core_concept or draft.mechanism_notes
+                else "EMPTY"
+            ),
+            # Derive finalization from the saved digest/revision checks. The
+            # raw status alone can describe an outdated finalization marker.
+            "creative_status": creative_status,
         }
 
     def get_authoring_draft(self, run_id: str) -> dict[str, Any] | None:
@@ -4818,9 +9613,269 @@ class CombatSkillKitDesignerApplication:
             run = _get_generation_run(unit, run_id)
             records = unit.combat_skillkit_drafts.list()
         for record in records:
-            if record.schema_version == "combat_authoring_draft_v1" and record.payload.get("run_id") == run_id:
+            plan = record.payload.get("design_first_plan")
+            plan_run_id = plan.get("source_run_id") if isinstance(plan, Mapping) else None
+            if record.schema_version == "combat_authoring_draft_v1" and (
+                record.payload.get("run_id") == run_id or plan_run_id == run_id
+            ):
                 return self._authoring_draft_response(run.character_id, record, run=run)
         return None
+
+    def create_authoring_draft(
+        self,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Create one empty, independent Authoring Draft for an existing role.
+
+        The initial snapshot deliberately carries no old skills or core concept:
+        it is the starting point for an AI-first redesign, not a copy of the
+        canonical Combat Draft.  The role's Canon and confirmed identity remain
+        available through the world adapter and source fingerprint.
+        """
+
+        character_id = payload.get("character_id")
+        if not isinstance(character_id, str) or not _SAFE_CHARACTER_ID.fullmatch(character_id):
+            raise _request_error("重新设计技能组需要合法的角色 ID。")
+        if character_id.startswith("combat_candidate_"):
+            raise _request_error("重新设计技能组仅支持现有 Canon 角色。")
+        brief = payload.get("creative_brief", "")
+        if not isinstance(brief, str):
+            raise _request_error("战斗设计要求必须是文本。")
+        brief = brief.strip()
+        if len(brief) > _MAX_BRIEF_CHARACTERS:
+            raise _request_error("战斗设计要求过长，请压缩到 12,000 个字符以内。")
+        display_name = payload.get("display_name", "")
+        if not isinstance(display_name, str) or len(display_name.strip()) > 80:
+            raise _request_error("草稿名称需要为 1–80 个字符。")
+        try:
+            character = self.world.get_character(character_id)
+        except CombatWorldError as error:
+            raise _world_error(error) from error
+        kit = character.kit if isinstance(character.kit, Mapping) else {}
+        draft = CombatAuthoringDraftV1(
+            # This is a local authoring-draft identity, not a GenerationRun.
+            run_id=f"redesign-{uuid4().hex}",
+            character_name=str(character.display_name),
+            display_name=display_name.strip(),
+            creative_brief=brief,
+            combat_identity=copy.deepcopy(dict(kit.get("combat_identity") or {})),
+            skills={},
+            r_status="UNKNOWN",
+        )
+        with PersistenceUnitOfWork(self.database_path) as unit:
+            record = unit.combat_skillkit_drafts.create(
+                character_id,
+                draft.schema_version,
+                character.source_fingerprint,
+                draft.model_dump(mode="json"),
+            )
+        result = self._authoring_draft_response(
+            character_id,
+            record,
+            run=None,
+            resolve_run=False,
+        )
+        result["character_id"] = character_id
+        result["run_id"] = record.payload.get("run_id")
+        result["source_fingerprint"] = record.source_fingerprint
+        result["linked_generation_run"] = None
+        return result
+
+    def copy_authoring_draft(
+        self,
+        draft_id: str,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Create an independent editable copy of one saved Authoring Draft."""
+
+        expected_revision = payload.get("expected_revision")
+        if isinstance(expected_revision, bool) or not isinstance(expected_revision, int):
+            raise _request_error("复制草稿必须提供当前 revision。")
+        copied_record = None
+        try:
+            with PersistenceUnitOfWork(
+                self.database_path,
+                transaction_mode="IMMEDIATE",
+            ) as unit:
+                try:
+                    source = unit.combat_skillkit_drafts.get(draft_id)
+                except PersistenceRecordNotFoundError:
+                    raise WebApplicationError(
+                        "COMBAT_AUTHORING_DRAFT_NOT_FOUND",
+                        "没有找到要复制的战斗创作草稿。",
+                        status_code=404,
+                        stage="combat_authoring_draft",
+                        retryable=False,
+                    ) from None
+                if source.schema_version != "combat_authoring_draft_v1":
+                    raise WebApplicationError(
+                        "COMBAT_AUTHORING_DRAFT_NOT_FOUND",
+                        "所选记录不是战斗创作草稿。",
+                        status_code=404,
+                        stage="combat_authoring_draft",
+                        retryable=False,
+                    )
+                if source.revision != expected_revision:
+                    raise _conflict_error("草稿已更新；请重新载入后再复制。")
+
+                source_draft = CombatAuthoringDraftV1.model_validate(source.payload)
+                copied_draft = source_draft.model_copy(deep=True)
+                copied_draft.run_id = f"copy-{uuid4().hex}"
+                copied_draft.source_artifact_id = None
+                copied_draft.finalization = CombatAuthoringFinalizationV1()
+                if copied_draft.design_first_plan is not None:
+                    copied_draft.design_first_plan = copied_draft.design_first_plan.model_copy(
+                        update={"draft_revision": 1},
+                    )
+                requested_name = payload.get("display_name")
+                if requested_name is not None:
+                    if not isinstance(requested_name, str) or not requested_name.strip() or len(requested_name.strip()) > 80:
+                        raise _request_error("草稿名称需要为 1–80 个字符。")
+                    copied_draft.display_name = requested_name.strip()
+                elif copied_draft.display_name:
+                    copied_draft.display_name = f"{copied_draft.display_name} · 副本"[:80]
+                copied_record = unit.combat_skillkit_drafts.create(
+                    source.character_id,
+                    source.schema_version,
+                    source.source_fingerprint,
+                    copied_draft.model_dump(mode="json"),
+                )
+        except PersistenceWriteConflictError:
+            raise _conflict_error("草稿在复制过程中发生变化；请重新载入后再试。") from None
+
+        assert copied_record is not None
+        return self._authoring_draft_response(
+            copied_record.character_id,
+            copied_record,
+            resolve_run=False,
+        ) | {
+            "character_id": copied_record.character_id,
+            "run_id": copied_record.payload.get("run_id"),
+            "source_fingerprint": copied_record.source_fingerprint,
+        }
+
+    def delete_authoring_draft(
+        self,
+        draft_id: str,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Delete one selected Authoring Draft while retaining all Run audits."""
+
+        expected_revision = payload.get("expected_revision")
+        if isinstance(expected_revision, bool) or not isinstance(expected_revision, int):
+            raise _request_error("删除草稿必须提供当前 revision。")
+        character_id = None
+        try:
+            with PersistenceUnitOfWork(
+                self.database_path,
+                transaction_mode="IMMEDIATE",
+            ) as unit:
+                try:
+                    current = unit.combat_skillkit_drafts.get(draft_id)
+                except PersistenceRecordNotFoundError:
+                    raise WebApplicationError(
+                        "COMBAT_AUTHORING_DRAFT_NOT_FOUND",
+                        "没有找到要删除的战斗创作草稿。",
+                        status_code=404,
+                        stage="combat_authoring_draft",
+                        retryable=False,
+                    ) from None
+                if current.schema_version != "combat_authoring_draft_v1":
+                    raise WebApplicationError(
+                        "COMBAT_AUTHORING_DRAFT_NOT_FOUND",
+                        "所选记录不是战斗创作草稿。",
+                        status_code=404,
+                        stage="combat_authoring_draft",
+                        retryable=False,
+                    )
+                if current.revision != expected_revision:
+                    raise _conflict_error("草稿已更新；请重新载入后再删除。")
+                character_id = current.character_id
+                unit.combat_skillkit_drafts.delete(draft_id, expected_revision)
+        except PersistenceWriteConflictError:
+            raise _conflict_error("草稿在删除过程中发生变化；请重新载入后再试。") from None
+
+        return {
+            "deleted": True,
+            "draft_id": draft_id,
+            "character_id": character_id,
+            "deleted_revision": expected_revision,
+        }
+
+    def rename_authoring_draft(
+        self,
+        draft_id: str,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Persist a presentation-only name without changing finalized design content."""
+
+        expected_revision = payload.get("expected_revision")
+        name = payload.get("display_name")
+        if isinstance(expected_revision, bool) or not isinstance(expected_revision, int):
+            raise _request_error("重命名草稿必须提供当前 revision。")
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 80:
+            raise _request_error("草稿名称需要为 1–80 个字符。")
+
+        updated_record = None
+        try:
+            with PersistenceUnitOfWork(
+                self.database_path,
+                transaction_mode="IMMEDIATE",
+            ) as unit:
+                try:
+                    current = unit.combat_skillkit_drafts.get(draft_id)
+                except PersistenceRecordNotFoundError:
+                    raise WebApplicationError(
+                        "COMBAT_AUTHORING_DRAFT_NOT_FOUND",
+                        "没有找到这份已保存的战斗创作草稿。",
+                        status_code=404,
+                        stage="combat_authoring_draft",
+                        retryable=False,
+                    ) from None
+                if current.schema_version != "combat_authoring_draft_v1":
+                    raise WebApplicationError(
+                        "COMBAT_AUTHORING_DRAFT_NOT_FOUND",
+                        "所选记录不是战斗创作草稿。",
+                        status_code=404,
+                        stage="combat_authoring_draft",
+                        retryable=False,
+                    )
+                if current.revision != expected_revision:
+                    raise _conflict_error("草稿已更新；请重新载入后再重命名。")
+
+                draft = CombatAuthoringDraftV1.model_validate(current.payload)
+                previous_finalization = draft.finalization
+                previous_digest = _content_sha256(_authoring_canon_snapshot(draft))
+                previous_gap_digest = _authoring_runtime_gap_digest(_authoring_runtime_gaps(draft))
+                draft.display_name = name.strip()
+                if (
+                    previous_finalization.status == "FINALIZED"
+                    and previous_finalization.finalized_revision == current.revision
+                    and previous_finalization.content_digest == previous_digest
+                    and previous_finalization.runtime_gap_acknowledgement_digest == previous_gap_digest
+                ):
+                    draft.finalization = previous_finalization.model_copy(update={
+                        "finalized_revision": current.revision + 1,
+                    })
+                updated_record = unit.combat_skillkit_drafts.update(
+                    current.draft_id,
+                    current.revision,
+                    payload=draft.model_dump(mode="json"),
+                    source_fingerprint=current.source_fingerprint,
+                )
+        except PersistenceWriteConflictError:
+            raise _conflict_error("草稿在重命名过程中发生变化；请重新载入后再试。") from None
+
+        assert updated_record is not None
+        result = self._authoring_draft_response(
+            updated_record.character_id,
+            updated_record,
+            resolve_run=False,
+        )
+        result["character_id"] = updated_record.character_id
+        result["run_id"] = updated_record.payload.get("run_id")
+        result["source_fingerprint"] = updated_record.source_fingerprint
+        return result
 
     def list_authoring_drafts_for_character(self, character_id: str) -> list[dict[str, Any]]:
         """Read saved Authoring Draft snapshots associated with one stable role ID."""
@@ -4893,9 +9948,6 @@ class CombatSkillKitDesignerApplication:
         result["character_id"] = record.character_id
         result["run_id"] = record.payload.get("run_id")
         result["source_fingerprint"] = record.source_fingerprint
-        result["linked_generation_run"] = (
-            self._generation_run_payload(run) if run is not None else None
-        )
         return result
 
     def update_authoring_draft_by_id(
@@ -4912,8 +9964,11 @@ class CombatSkillKitDesignerApplication:
             draft = CombatAuthoringDraftV1.model_validate(payload.get("draft"))
             if draft.stage_c_proposal is not None:
                 numeric_ir_from_payload(draft.stage_c_proposal)
-        except ValidationError:
-            raise _request_error("创作草稿格式不正确。") from None
+        except ValidationError as error:
+            issue = error.errors(include_input=False, include_context=False, include_url=False)[0]
+            path = ".".join(str(part) for part in issue.get("loc", ())) or "draft"
+            reason = str(issue.get("msg") or "字段值不符合当前结构化契约")
+            raise _request_error(f"字段 {path} 校验失败：{reason}。") from None
         except CreativeIRValidationError:
             raise _request_error("Stage C 数值提案格式不正确。") from None
 
@@ -4946,6 +10001,39 @@ class CombatSkillKitDesignerApplication:
                     or draft.source_artifact_id != current.payload.get("source_artifact_id")
                 ):
                     raise _request_error("不能更改草稿的任务或响应来源。")
+                current_saved_plan = current.payload.get("design_first_plan")
+                submitted_saved_plan = (
+                    draft.design_first_plan.model_dump(mode="json")
+                    if draft.design_first_plan is not None
+                    else None
+                )
+                if isinstance(current_saved_plan, Mapping):
+                    immutable_current_plan = CombatAuthoringSavedDesignPlanV1.model_validate(
+                        current_saved_plan
+                    ).model_dump(mode="json")
+                    immutable_submitted_plan = copy.deepcopy(submitted_saved_plan)
+                    if immutable_submitted_plan is None:
+                        raise _request_error("不能删除已保存策划方案；请保留原始 Run 与策划来源。")
+                    immutable_current_plan.pop("reviewed_markdown", None)
+                    immutable_submitted_plan.pop("reviewed_markdown", None)
+                    if immutable_submitted_plan != immutable_current_plan:
+                        raise _request_error(
+                            "只能编辑已保存策划方案的 reviewed_markdown；来源 Run 与原始响应不可更改。"
+                        )
+                elif submitted_saved_plan is not None:
+                    raise _request_error("不能通过普通草稿更新伪造策划来源；请从 Design-first 审核操作保存。")
+                current_plan_history = current.payload.get("design_first_plan_history", [])
+                if not isinstance(current_plan_history, list):
+                    raise _request_error("不能通过普通草稿更新修改策划历史来源。")
+                normalized_current_plan_history = [
+                    CombatAuthoringSavedDesignPlanV1.model_validate(item).model_dump(mode="json")
+                    for item in current_plan_history
+                ]
+                submitted_plan_history = [
+                    item.model_dump(mode="json") for item in draft.design_first_plan_history
+                ]
+                if submitted_plan_history != normalized_current_plan_history:
+                    raise _request_error("不能通过普通草稿更新修改策划历史来源。")
 
                 try:
                     draft = _prepare_authoring_draft_mechanic_state(
@@ -4957,6 +10045,17 @@ class CombatSkillKitDesignerApplication:
                     raise _request_error(str(error)) from None
 
                 candidate = draft.model_dump(mode="json")
+                try:
+                    _version_design_first_plan(
+                        candidate,
+                        candidate.get("design_first_plan"),
+                        next_revision=current.revision + 1,
+                        versioned_at=datetime.now(timezone.utc).isoformat(),
+                        current_plan=current.payload.get("design_first_plan"),
+                        current_history=current_plan_history,
+                    )
+                except (TypeError, ValueError, ValidationError):
+                    raise _request_error("策划方案或版本历史无法安全地保存。") from None
                 numeric_changed = candidate.get("numeric") != current.payload.get("numeric")
                 growth_curve_changed = (
                     candidate.get("standard_growth_curve")
@@ -4977,10 +10076,14 @@ class CombatSkillKitDesignerApplication:
                     content_version=previous_finalization.content_version,
                     content_digest=previous_finalization.content_digest,
                 )
+                candidate["numeric"] = (
+                    draft.numeric.model_dump(mode="json") if draft.numeric is not None else None
+                )
+                candidate["finalization"] = draft.finalization.model_dump(mode="json")
                 updated_record = unit.combat_skillkit_drafts.update(
                     current.draft_id,
                     current.revision,
-                    payload=draft.model_dump(mode="json"),
+                    payload=candidate,
                     source_fingerprint=current.source_fingerprint,
                 )
         except PersistenceWriteConflictError:
@@ -5020,7 +10123,54 @@ class CombatSkillKitDesignerApplication:
                     run = None
                 except ValueError:
                     run = None
-        response = self._authoring_draft_payload(record, audits=run.audits if run is not None else None)
+        linked_run = run
+        linked_run_id = record.payload.get("run_id")
+        if not isinstance(linked_run_id, str) or not linked_run_id or linked_run_id != getattr(run, "run_id", None):
+            linked_run = None
+            if isinstance(linked_run_id, str) and linked_run_id:
+                try:
+                    linked_run = self._load_generation_run(linked_run_id)
+                except PersistenceRecordNotFoundError:
+                    linked_run = None
+                except WebApplicationError as error:
+                    if error.status_code != 404:
+                        raise
+                    linked_run = None
+                except ValueError:
+                    linked_run = None
+
+        audit_history: list[Any] = []
+        if (
+            linked_run is not None
+            and linked_run.character_id == record.character_id
+            and linked_run.source_fingerprint == record.source_fingerprint
+        ):
+            audit_history.extend(linked_run.audits)
+        if (
+            run is not None
+            and (linked_run is None or run.run_id != linked_run.run_id)
+            and run.character_id == record.character_id
+            and run.source_fingerprint == record.source_fingerprint
+        ):
+            audit_history.extend(run.audits)
+
+        response = self._authoring_draft_payload(record, audits=audit_history or None)
+        # Keep every detail and write response on the same identity contract.
+        # Draft saves return this shape to the browser; omitting character_id here
+        # made its binding guard drop a just-saved Draft until a later GET.
+        response["character_id"] = character_id
+        response["run_id"] = record.payload.get("run_id")
+        response["source_fingerprint"] = record.source_fingerprint
+        response["typed_mechanic_preview"] = self._stage_b_typed_preview(record, run or linked_run)
+        response["linked_generation_run"] = self._authoring_draft_linked_run_payload(
+            record,
+            fallback=linked_run,
+        )
+        try:
+            concept = concept_ir_from_payload(dict(record.payload.get("core_concept") or {}))
+        except (CreativeIRValidationError, ValidationError, TypeError, ValueError):
+            concept = None
+        response["mechanic_contract"] = stage_b_mechanic_contract(concept)
         try:
             character = formal_character or self.world.get_character(character_id)
         except CombatWorldError as error:
@@ -5047,6 +10197,124 @@ class CombatSkillKitDesignerApplication:
         )
         return response
 
+    def _authoring_draft_linked_run_payload(
+        self,
+        record: Any,
+        *,
+        fallback: Any | None,
+    ) -> dict[str, Any] | None:
+        """Resolve the exact saved-plan Run without inventing a historical link."""
+
+        plan = record.payload.get("design_first_plan") if isinstance(record.payload, Mapping) else None
+        source_run_id = plan.get("source_run_id") if isinstance(plan, Mapping) else None
+        linked_run = fallback
+        if isinstance(source_run_id, str) and source_run_id:
+            try:
+                linked_run = self._load_generation_run(source_run_id)
+            except PersistenceRecordNotFoundError:
+                linked_run = None
+            except WebApplicationError as error:
+                if error.status_code != 404:
+                    raise
+                linked_run = None
+            except ValueError:
+                linked_run = None
+            if (
+                linked_run is None
+                or linked_run.character_id != record.character_id
+                or linked_run.run_id != source_run_id
+                or linked_run.source_fingerprint != plan.get("source_fingerprint")
+            ):
+                linked_run = None
+        if (
+            linked_run is None
+            or linked_run.character_id != record.character_id
+            or linked_run.source_fingerprint != record.source_fingerprint
+        ):
+            return None
+        # WHY: a linked Draft can itself contain this Run. Keep its nested
+        # projection shallow so the response cannot recurse through the link.
+        return self._generation_run_payload(
+            linked_run,
+            include_authoring_draft=False,
+        )
+
+    def _stage_b_typed_preview(
+        self,
+        record: Any,
+        run: Any | None,
+    ) -> dict[str, Any] | None:
+        """Project an unreviewed VNext Stage B result without persisting Typed IR."""
+
+        if (
+            run is None
+            or _is_design_first_run(run)
+            or _PRODUCT_WORKBENCH_SCOPE not in run.scope
+            or run.stage_status.get("skill_mechanics") != "SUCCEEDED"
+            or not isinstance(run.skill_proposal, Mapping)
+        ):
+            return None
+        try:
+            draft = CombatAuthoringDraftV1.model_validate(record.payload)
+            mechanics = CombatSkillKitMechanicIRV2.model_validate(run.skill_proposal)
+            readable_preview = extract_authoring_draft(
+                run.skill_proposal,
+                run.run_id,
+                core_concept=run.core_proposal,
+                base_kit=run.base_kit,
+            )
+        except (CreativeIRValidationError, ValidationError, TypeError, ValueError):
+            return None
+
+        skill_suggestions: dict[str, dict[str, Any]] = {}
+        for slot, mechanic in mechanics.skills.items():
+            current = draft.skills.get(slot)
+            projected = readable_preview.skills.get(slot)
+            if (
+                mechanic.status != "DEFINED"
+                or current is None
+                or current.typed_mechanic is not None
+                or projected is None
+                or current.trigger != projected.trigger
+                or current.actions != projected.actions
+            ):
+                continue
+            skill_suggestions[slot] = mechanic.model_dump(mode="json")
+
+        state_suggestions: list[dict[str, Any]] = []
+        if draft.typed_states is None:
+            used_source_indexes: set[int] = set()
+            typed_state_ids = set()
+            for state in mechanics.states:
+                if state.state_id in typed_state_ids:
+                    continue
+                typed_state_ids.add(state.state_id)
+                projection = extract_authoring_draft(
+                    {"states": [state.model_dump(mode="json")]}, run.run_id,
+                ).states[0]
+                source_index = next((
+                    index for index, text in enumerate(draft.states)
+                    if text == projection and index not in used_source_indexes
+                ), None)
+                if source_index is None:
+                    continue
+                used_source_indexes.add(source_index)
+                state_suggestions.append({
+                    "source_index": source_index,
+                    "typed_state": state.model_dump(mode="json"),
+                    "readable_projection": projection,
+                })
+
+        if not skill_suggestions and not state_suggestions:
+            return None
+        return {
+            "run_id": run.run_id,
+            "source_revision": record.revision,
+            "skills": skill_suggestions,
+            "states": state_suggestions,
+            "runtime_verified": False,
+        }
+
     def _authoring_runtime_candidate_summary(self, authoring_record: Any, *, formal_kit: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
         """Find a compiled SkillKit by its exact Authoring Draft version link."""
 
@@ -5064,7 +10332,7 @@ class CombatSkillKitDesignerApplication:
             return None
         draft = CombatAuthoringDraftV1.model_validate(authoring_record.payload)
         runtime_gaps = _authoring_runtime_gaps(draft)
-        runtime_gap_digest = _content_sha256(runtime_gaps) if runtime_gaps else None
+        runtime_gap_digest = _authoring_runtime_gap_digest(runtime_gaps)
         expected_source = None
         if (
             draft.finalization.status == "FINALIZED"
@@ -5122,8 +10390,39 @@ class CombatSkillKitDesignerApplication:
     @staticmethod
     def _authoring_draft_payload(record: Any, *, audits: list[Any] | None = None) -> dict[str, Any]:
         draft = CombatAuthoringDraftV1.model_validate(record.payload)
+        state_binding_current = (
+            draft.typed_states is not None
+            and authoring_states_binding_fingerprint(draft) == draft.typed_states_binding_fingerprint
+        )
+        unresolved_state_source_indexes = (
+            _authoring_unresolved_state_source_indexes(draft)
+            if state_binding_current else []
+        )
         runtime_gaps = _authoring_runtime_gaps(draft)
-        runtime_gap_digest = _content_sha256(runtime_gaps) if runtime_gaps else None
+        runtime_gap_digest = _authoring_runtime_gap_digest(runtime_gaps)
+        mechanic_recovery_sources = [
+            {
+                "source_id": f"skills.{slot}",
+                "source_type": "skill",
+                "slot": slot,
+            }
+            for slot, skill in draft.skills.items()
+            if authoring_skill_mechanic_status(skill) != "CURRENT"
+            and not (slot == "r" and draft.r_status == "NO_SKILL")
+        ]
+        state_source_indexes = (
+            list(range(len(draft.states)))
+            if draft.typed_states is None or not state_binding_current
+            else unresolved_state_source_indexes
+        )
+        mechanic_recovery_sources.extend(
+            {
+                "source_id": f"states.{source_index}",
+                "source_type": "state_or_resource",
+                "source_index": source_index,
+            }
+            for source_index in state_source_indexes
+        )
         content_digest = _content_sha256(_authoring_canon_snapshot(draft))
         creative_finalized = (
             draft.finalization.status == "FINALIZED"
@@ -5188,7 +10487,12 @@ class CombatSkillKitDesignerApplication:
             else True
         )
         catalog = build_authoring_numeric_catalog(draft, audits)
-        numeric_coverage_issues = _authoring_numeric_coverage_issues(draft, reference_catalog=catalog)
+        numeric_coverage_issues = _authoring_numeric_coverage_issues(
+            draft,
+            reference_catalog=catalog,
+            audits=audits,
+            include_issue_identity=True,
+        )
         needs_constellations = (
             constellation_ids != {f"C{index}" for index in range(1, 7)}
             or any(
@@ -5250,6 +10554,16 @@ class CombatSkillKitDesignerApplication:
                         "message": f"{item.label} 的成长锚点不完整；需要补齐后重新校验。",
                     })
         validation_issues.extend(numeric_coverage_issues)
+        existing_issue_paths = {issue["field_path"] for issue in validation_issues}
+        for source_index in unresolved_state_source_indexes:
+            field_path = f"states.{source_index}"
+            if field_path in existing_issue_paths:
+                continue
+            validation_issues.append({
+                "field_path": field_path,
+                "rule_code": "NUMERIC_TARGET_DEFINITION_REQUIRED",
+                "message": "此历史状态来源仍保留为原文，尚未确认对应资源或 Typed State；可以先保留并稍后处理。",
+            })
         return {
             "draft_id": record.draft_id,
             "revision": record.revision,
@@ -5281,12 +10595,13 @@ class CombatSkillKitDesignerApplication:
                 },
                 "states": (
                     "MISSING" if draft.typed_states is None
-                    else "CURRENT" if authoring_states_binding_fingerprint(draft) == draft.typed_states_binding_fingerprint
+                    else "CURRENT" if state_binding_current and not unresolved_state_source_indexes
                     else "NEEDS_REVIEW"
                 ),
                 "generic_program": authoring_mechanic_program_status(draft),
                 "approved_mechanic_decisions_persisted": bool(draft.approved_mechanic_decisions),
             },
+            "mechanic_recovery_sources": mechanic_recovery_sources,
             "creative_status": "FINALIZED" if creative_finalized else "DRAFT",
             "creative_finalized": creative_finalized,
             "runtime_gaps": runtime_gaps,
@@ -5417,6 +10732,8 @@ class CombatSkillKitDesignerApplication:
         return self.get_authoring_draft(run_id) or result
 
     def update_authoring_draft(self, run_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if "accepted_skill_proposal_id" in payload:
+            return self._apply_v6_skill_revision(run_id, payload)
         existing = self.get_authoring_draft(run_id)
         if existing is None:
             raise _request_error("创作草稿不存在。")
@@ -5429,8 +10746,11 @@ class CombatSkillKitDesignerApplication:
             draft = CombatAuthoringDraftV1.model_validate(payload.get("draft"))
             if draft.stage_c_proposal is not None:
                 numeric_ir_from_payload(draft.stage_c_proposal)
-        except ValidationError:
-            raise _request_error("创作草稿格式不正确。") from None
+        except ValidationError as error:
+            issue = error.errors(include_input=False, include_context=False, include_url=False)[0]
+            path = ".".join(str(part) for part in issue.get("loc", ())) or "draft"
+            reason = str(issue.get("msg") or "字段值不符合当前结构化契约")
+            raise _request_error(f"字段 {path} 校验失败：{reason}。") from None
         except CreativeIRValidationError:
             raise _request_error("Stage C 数值提案格式不正确。") from None
         if draft.run_id != run_id or draft.source_artifact_id != existing["draft"]["source_artifact_id"]:
@@ -5515,7 +10835,7 @@ class CombatSkillKitDesignerApplication:
                     draft, reviewed_slot = _apply_accepted_skill_proposal_structure(
                         CombatAuthoringDraftV1.model_validate(current.payload),
                         draft,
-                        live_run.audits,
+                        [item for item in live_run.audits if not isinstance(item, Mapping) or not item.get("revision_draft_id")],
                         current.revision,
                     )
                     draft = _prepare_authoring_draft_mechanic_state(
@@ -5732,7 +11052,7 @@ class CombatSkillKitDesignerApplication:
                 snapshot = _authoring_canon_snapshot(draft)
                 content_digest = _content_sha256(snapshot)
                 runtime_gaps = _authoring_runtime_gaps(draft)
-                runtime_gap_digest = _content_sha256(runtime_gaps) if runtime_gaps else None
+                runtime_gap_digest = _authoring_runtime_gap_digest(runtime_gaps)
                 already_finalized = (
                     draft.finalization.status == "FINALIZED"
                     and draft.finalization.finalized_revision == current.revision
@@ -5759,7 +11079,7 @@ class CombatSkillKitDesignerApplication:
                             "正式角色资料已变化；草稿保持不变，请基于最新版本重新审核。"
                         )
 
-                    audits = run.audits if run is not None else None
+                    audits = _authoring_numeric_audit_history(unit, current, run)
                     reference_catalog = build_authoring_numeric_catalog(draft, audits)
                     issues = _authoring_finalization_issues(
                         draft,
@@ -5872,6 +11192,7 @@ class CombatSkillKitDesignerApplication:
                     stage="combat_authoring_draft",
                     retryable=False,
                 ) from None
+            audits = _authoring_numeric_audit_history(unit, record)
         if record.schema_version != "combat_authoring_draft_v1":
             raise _request_error("所选记录不是战斗创作草稿。")
         if record.revision != expected_revision:
@@ -5880,7 +11201,7 @@ class CombatSkillKitDesignerApplication:
         draft = CombatAuthoringDraftV1.model_validate(record.payload)
         content_digest = _content_sha256(_authoring_canon_snapshot(draft))
         runtime_gaps = _authoring_runtime_gaps(draft)
-        runtime_gap_digest = _content_sha256(runtime_gaps) if runtime_gaps else None
+        runtime_gap_digest = _authoring_runtime_gap_digest(runtime_gaps)
         if (
             draft.finalization.status != "FINALIZED"
             or draft.finalization.finalized_revision != record.revision
@@ -5896,7 +11217,11 @@ class CombatSkillKitDesignerApplication:
         if character.source_fingerprint != record.source_fingerprint:
             raise _conflict_error("正式角色来源已变化；当前创作定稿保留，但不能编译为旧来源的 Runtime 候选。")
 
-        finalization_issues = _authoring_finalization_issues(draft)
+        catalog = build_authoring_numeric_catalog(draft, audits)
+        finalization_issues = _authoring_finalization_issues(
+            draft,
+            reference_catalog=catalog,
+        )
         if finalization_issues:
             raise WebApplicationError(
                 "COMBAT_AUTHORING_DRAFT_INCOMPLETE",
@@ -5913,7 +11238,6 @@ class CombatSkillKitDesignerApplication:
             validate_mechanics_against_concept(concept, mechanics)
             if draft.numeric is None:
                 raise CreativeIRValidationError("AUTHORING_NUMERIC_MISSING", ["numeric"])
-            catalog = build_authoring_numeric_catalog(draft)
             bound_numeric, reference_errors = catalog.resolve(draft.numeric)
             if reference_errors:
                 raise WebApplicationError(
@@ -6105,6 +11429,8 @@ class CombatSkillKitDesignerApplication:
             if audit.get("attempt_state") != "COMPLETED" or audit.get("outcome") != "SUCCEEDED":
                 continue
             if audit.get("stage") == "authoring_skill":
+                if audit.get("revision_draft_id"):
+                    continue  # V6 revisions require explicit acceptance by attempt ID.
                 skill = skills.get(audit.get("target_slot"))
                 if not _authoring_skill_is_complete(skill):
                     continue
@@ -6341,6 +11667,18 @@ class CombatSkillKitDesignerApplication:
         found = False
         with PersistenceUnitOfWork(self.database_path) as unit:
             run = _get_generation_run(unit, run_id)
+            if attempt_id == run_id and _is_v6_unified_run(run):
+                if run.status != "SUCCEEDED":
+                    raise _conflict_error("只有已生成的完整候选可以拒绝。")
+                if any(item.get("stage") == "v6_candidate_acceptance" and item.get("outcome") == "SUCCEEDED" for item in run.audits):
+                    raise _conflict_error("已采纳到 Draft 的方案不能再标记为拒绝；已保存内容保持不变。")
+                already_rejected = any(item.get("stage") == "v6_candidate_review" and item.get("outcome") == "REJECTED" for item in run.audits)
+                if not already_rejected:
+                    unit.combat_skillkit_generation_runs.update(
+                        run_id, expected_revision=run.revision,
+                        audits=[*run.audits, {"stage": "v6_candidate_review", "outcome": "REJECTED", "attempt_id": run_id}],
+                    )
+                return self._generation_run_payload(unit.combat_skillkit_generation_runs.get(run_id))
             audits = copy.deepcopy(run.audits)
             for audit in audits:
                 if not isinstance(audit, dict) or audit.get("attempt_id") != attempt_id:
@@ -6762,7 +12100,10 @@ class CombatSkillKitDesignerApplication:
         name_call_audits: list[dict[str, Any]] = []
         hard_errors: list[dict[str, str]] = []
         try:
-            with default_invocation_context(budget_seconds=90.0):
+            with default_invocation_context(
+                budget_seconds=90.0,
+                transport_budget=_RunProviderTransportBudget(self, run.run_id, "authoring_name"),
+            ):
                 for call_index in range(max_name_calls):
                     turn = None
                     provider_calls_started += 1
@@ -6816,9 +12157,24 @@ class CombatSkillKitDesignerApplication:
                     break
         except Exception as error:
             hard_failure = isinstance(error, _SkillNameHardNegativeError)
+            budget_error = (
+                self._provider_budget_exhausted_error(
+                    run_id,
+                    "authoring_name",
+                    error,
+                )
+                if isinstance(error, ModelCallBudgetExhaustedError)
+                else None
+            )
+            provider_call_status = (
+                budget_error.details["provider_call_status"]
+                if budget_error is not None
+                else "RESPONSE_RECEIVED" if turn is not None else "UNKNOWN"
+            )
             self._finish_authoring_skill_attempt(run_id, attempt_id, {
                 "outcome": "FAILED",
-                "provider_call_status": "RESPONSE_RECEIVED" if turn is not None else "UNKNOWN",
+                "provider_call_status": provider_call_status,
+                "reason_code": "CALL_BUDGET_EXHAUSTED" if budget_error is not None else None,
                 "exception_type": type(error).__name__,
                 "response_contract": COMBAT_AUTHORING_NAME_IR_V1,
                 "response_artifact_status": response_artifact_status,
@@ -6828,6 +12184,8 @@ class CombatSkillKitDesignerApplication:
                 "hard_errors": hard_errors,
                 "regeneration_status": "FAILED" if provider_calls_started > 1 else "NOT_ATTEMPTED",
             })
+            if budget_error is not None:
+                raise budget_error from None
             raise WebApplicationError(
                 "COMBAT_AUTHORING_NAME_PROPOSAL_FAILED",
                 (
@@ -7536,28 +12894,1176 @@ class CombatSkillKitDesignerApplication:
         normalized, _ = normalize_stage_b_response_v2(source, concept_ir_from_payload(draft["draft"]["core_concept"]))
         return normalized
 
+    def propose_authoring_mechanic_recovery(
+        self,
+        run_id: str,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Return one bounded batch of Typed IR suggestions without changing the draft."""
+
+        if payload.get("recovery_mode") == "EXISTING_EVIDENCE":
+            return self._propose_existing_mechanic_evidence(run_id, payload)
+        if payload.get("authorized_provider_call") is not True:
+            raise WebApplicationError(
+                "COMBAT_MECHANIC_RECOVERY_REQUIRES_CONSENT",
+                "需要先确认本次模型调用可能产生费用；草稿没有变化，也没有调用模型。",
+                status_code=403,
+                stage="skill_mechanics",
+                retryable=False,
+            )
+        expected_revision = payload.get("expected_revision")
+        if isinstance(expected_revision, bool) or not isinstance(expected_revision, int):
+            raise _request_error("expected_revision 必须是整数。")
+        expected_source_count = payload.get("expected_source_count")
+        if isinstance(expected_source_count, bool) or not isinstance(expected_source_count, int):
+            raise _request_error("expected_source_count 必须是整数。")
+        request_id = payload.get("request_id")
+        if not isinstance(request_id, str) or not re.fullmatch(r"[a-f0-9]{32}", request_id):
+            raise _request_error("机制恢复 request_id 格式不正确。")
+
+        requested_source_ids = payload.get("source_ids")
+        if requested_source_ids is not None and (
+            not isinstance(requested_source_ids, list)
+            or any(not isinstance(source_id, str) for source_id in requested_source_ids)
+            or len(set(requested_source_ids)) != len(requested_source_ids)
+        ):
+            raise _request_error("source_ids 必须是无重复的来源 ID 列表。")
+        fields_by_source = payload.get("fields_by_source", {})
+        if not isinstance(fields_by_source, Mapping):
+            raise _request_error("fields_by_source 必须是技能来源到字段列表的映射。")
+        regenerable_fields = {"description", "role_in_loop", "actions", "all"}
+        normalized_field_scopes: dict[str, list[str]] = {}
+        for source_id, fields in fields_by_source.items():
+            if (
+                not isinstance(source_id, str)
+                or not isinstance(fields, list)
+                or not fields
+                or any(not isinstance(field, str) for field in fields)
+                or len(set(fields)) != len(fields)
+                or not set(fields).issubset(regenerable_fields)
+                or ("all" in fields and fields != ["all"])
+            ):
+                raise _request_error(
+                    "fields_by_source 只接受 description、role_in_loop 或 actions 的非空字段列表。"
+                )
+            normalized_field_scopes[source_id] = list(fields)
+        if normalized_field_scopes and requested_source_ids is None:
+            raise _request_error("字段级补全必须同时明确 source_ids。")
+
+        run = self._load_generation_run(run_id)
+        draft_payload = self.get_authoring_draft(run_id)
+        if draft_payload is None:
+            raise _request_error("请先保存当前角色的创作草稿，再识别历史机制。")
+        if draft_payload["revision"] != expected_revision:
+            raise _conflict_error("草稿已更新；请重新载入后再生成机制建议。")
+        draft = CombatAuthoringDraftV1.model_validate(draft_payload["draft"])
+        concept = concept_ir_from_payload(dict(draft.core_concept or {}))
+        current_typed_states = list(draft.typed_states or [])
+        typed_state_binding_current = (
+            draft.typed_states is not None
+            and authoring_states_binding_fingerprint(draft) == draft.typed_states_binding_fingerprint
+        )
+        unresolved_state_indexes = (
+            _authoring_unresolved_state_source_indexes(draft)
+            if typed_state_binding_current
+            else list(range(len(draft.states)))
+        )
+        unresolved_skill_sources = [
+            slot
+            for slot, skill in draft.skills.items()
+            if authoring_skill_mechanic_status(skill) != "CURRENT"
+            and not (slot == "r" and draft.r_status == "NO_SKILL")
+        ]
+        available_source_ids = {
+            *(f"skills.{slot}" for slot in unresolved_skill_sources),
+            *(f"states.{source_index}" for source_index in unresolved_state_indexes),
+        }
+        for source_id in normalized_field_scopes:
+            slot = source_id.removeprefix("skills.")
+            skill = draft.skills.get(slot)
+            if (
+                not source_id.startswith("skills.")
+                or skill is None
+                or skill.typed_mechanic is None
+                or (slot == "r" and draft.r_status == "NO_SKILL")
+            ):
+                raise _request_error(f"{source_id} 没有可用于字段级补全的已保存 Typed 机制。")
+            available_source_ids.add(source_id)
+
+        if requested_source_ids is None:
+            selected_source_ids = [
+                *(f"skills.{slot}" for slot in unresolved_skill_sources),
+                *(f"states.{source_index}" for source_index in unresolved_state_indexes),
+            ]
+        else:
+            selected_source_ids = list(requested_source_ids)
+            unknown_source_ids = set(selected_source_ids) - available_source_ids
+            if unknown_source_ids:
+                raise _request_error(
+                    "请求包含当前不可补全的来源：" + "、".join(sorted(unknown_source_ids))
+                )
+        if set(normalized_field_scopes) - set(selected_source_ids):
+            raise _request_error("字段补全来源必须包含在 source_ids 中。")
+
+        skill_sources = [
+            source_id.removeprefix("skills.")
+            for source_id in selected_source_ids
+            if source_id.startswith("skills.")
+        ]
+        selected_state_indexes = [
+            int(source_id.removeprefix("states."))
+            for source_id in selected_source_ids
+            if source_id.startswith("states.")
+        ]
+        source_count = len(selected_source_ids)
+        if source_count == 0:
+            raise _request_error("当前草稿没有待补全的技能或状态来源。")
+        if source_count != expected_source_count:
+            raise _conflict_error("待处理来源数量已变化；请重新检查列表后再授权调用。")
+
+        history_response_unavailable = False
+        try:
+            historical_response = self._authoring_mechanic_source(run, draft_payload)
+        except WebApplicationError:
+            # The current saved text and Stage A remain useful recovery inputs.
+            # Report that the old response could not be read instead of silently
+            # treating the text as if it were the complete historical evidence.
+            historical_response = {}
+            history_response_unavailable = True
+        historical_response_skills = historical_response.get("skills")
+        relevant_historical_skills = {
+            slot: copy.deepcopy(historical_response_skills[slot])
+            for slot in skill_sources
+            if isinstance(historical_response_skills, Mapping)
+            and isinstance(historical_response_skills.get(slot), Mapping)
+        }
+        historical_response_states = historical_response.get("states")
+        historical_stage_b_source = {
+            "status": (
+                "AVAILABLE"
+                if relevant_historical_skills
+                or (isinstance(historical_response_states, list) and historical_response_states)
+                else "NOT_AVAILABLE"
+            ),
+            "schema_version": historical_response.get("schema_version"),
+            "unaccepted_reference_only": True,
+            "skills": relevant_historical_skills,
+            "states": (
+                copy.deepcopy(historical_response_states)
+                if isinstance(historical_response_states, list)
+                else []
+            ),
+        }
+        current_numeric_catalog = build_authoring_numeric_catalog(draft, run.audits)
+        current_numeric_target_context = {
+            "targets": [
+                {"target_id": key, **copy.deepcopy(value)}
+                for key, value in current_numeric_catalog.targets.items()
+            ],
+            "gaps": copy.deepcopy(current_numeric_catalog.gaps),
+        }
+
+        historical_sources = [
+            {
+                "source_id": f"skills.{slot}",
+                "source_type": "skill",
+                "slot": slot,
+                "text": {
+                    "name": draft.skills[slot].name,
+                    "description": draft.skills[slot].description,
+                    "trigger": draft.skills[slot].trigger,
+                    "actions": list(draft.skills[slot].actions),
+                },
+                "existing_typed_status": authoring_skill_mechanic_status(draft.skills[slot]),
+            }
+            for slot in skill_sources
+        ]
+        historical_sources.extend(
+            {
+                "source_id": f"states.{source_index}",
+                "source_type": "state_or_resource",
+                "source_index": source_index,
+                "text": draft.states[source_index],
+            }
+            for source_index in selected_state_indexes
+        )
+
+        resource_ids = {resource.resource_id for resource in concept.resources}
+        reserved_state_ids: dict[int, str] = {}
+        used_ids = resource_ids | {state.state_id for state in current_typed_states}
+        for source_index in selected_state_indexes:
+            candidate = f"recovered_state_{source_index + 1}"
+            while candidate in used_ids:
+                candidate += "_legacy"
+            reserved_state_ids[source_index] = candidate
+            used_ids.add(candidate)
+
+        context = {
+            "character": {
+                "character_id": run.character_id,
+                "display_name": draft.character_name or run.base_kit.get("display_name", ""),
+                "combat_identity": draft.combat_identity,
+                "creative_brief": draft.creative_brief or run.brief,
+            },
+            "stage_a_core_concept": draft.core_concept,
+            "stage_a_resource_and_action_contract": stage_b_mechanic_intent_contract(concept),
+            "saved_mechanism_notes": list(draft.mechanism_notes),
+            "saved_numeric_and_constellation_design": (
+                draft.numeric.model_dump(mode="json") if draft.numeric is not None else None
+            ),
+            "historical_stage_b_response": historical_stage_b_source,
+            "current_numeric_target_catalog": current_numeric_target_context,
+            "saved_skill_designs": {
+                slot: item.model_dump(mode="json")
+                for slot, item in draft.skills.items()
+            },
+            "confirmed_typed_mechanics": {
+                slot: item.typed_mechanic.model_dump(mode="json")
+                for slot, item in draft.skills.items()
+                if item.typed_mechanic is not None
+                and authoring_skill_mechanic_status(item) == "CURRENT"
+                and f"skills.{slot}" not in normalized_field_scopes
+            },
+            "typed_mechanics_with_explicit_field_scope": {
+                slot: draft.skills[slot].typed_mechanic.model_dump(mode="json")
+                for source_id in normalized_field_scopes
+                for slot in [source_id.removeprefix("skills.")]
+                if draft.skills[slot].typed_mechanic is not None
+            },
+            "typed_states_for_reference_only": [
+                state.model_dump(mode="json") for state in current_typed_states
+            ],
+            "approved_human_mechanic_decisions": copy.deepcopy(draft.approved_mechanic_decisions),
+            "historical_sources_to_recover": historical_sources,
+            "reserved_state_ids_by_source_index": {
+                str(index): state_id for index, state_id in reserved_state_ids.items()
+            },
+            "recovery_scope": {
+                "skill_slots_that_may_be_suggested": skill_sources,
+                "fields_by_source": normalized_field_scopes,
+                "r_status": draft.r_status,
+                "existing_typed_mechanics_preserve_unselected_fields": True,
+                "explicitly_selected_fields_require_user_confirmation": True,
+                "numeric_and_constellation_design_are_read_only": True,
+                "historical_stage_b_response_is_unaccepted_reference_only": True,
+                "current_numeric_target_catalog_is_read_only": True,
+                "program_is_not_requested_or_authorized": True,
+            },
+        }
+        request_fingerprint = _content_sha256({
+            "run_id": run_id,
+            "expected_revision": expected_revision,
+            "source_ids": [item["source_id"] for item in historical_sources],
+            "fields_by_source": normalized_field_scopes,
+        })
+
+        provider = self._provider_configuration()
+        model = self._build_model(provider)
+        attempt_id = uuid4().hex
+        with PersistenceUnitOfWork(self.database_path) as unit:
+            current_run = _get_generation_run(unit, run_id)
+            current_draft = next((
+                record for record in unit.combat_skillkit_drafts.list()
+                if record.schema_version == "combat_authoring_draft_v1"
+                and record.payload.get("run_id") == run_id
+            ), None)
+            if current_draft is None or current_draft.revision != expected_revision:
+                raise _conflict_error("草稿在准备模型请求期间已更新；没有发起调用。")
+            prior = next((
+                item for item in reversed(current_run.audits)
+                if isinstance(item, Mapping)
+                and item.get("stage") == "authoring_mechanic_recovery"
+                and item.get("request_id") == request_id
+            ), None)
+            if prior is not None:
+                if prior.get("request_fingerprint") != request_fingerprint:
+                    raise _conflict_error("同一 request_id 不能用于不同的草稿修订或来源列表。")
+                if (
+                    prior.get("attempt_state") == "COMPLETED"
+                    and prior.get("outcome") == "SUCCEEDED"
+                    and isinstance(prior.get("recovery_proposal"), Mapping)
+                ):
+                    result = copy.deepcopy(dict(prior["recovery_proposal"]))
+                    result["provider_call_count"] = 0
+                    result["reused_existing_proposal"] = True
+                    return result
+                raise _conflict_error("这次机制恢复请求已发起或失败；请先核对调用记录，再经确认创建新请求。")
+            if any(
+                isinstance(item, Mapping)
+                and item.get("stage") == "authoring_mechanic_recovery"
+                and item.get("attempt_state") == "STARTING"
+                for item in current_run.audits
+            ):
+                raise _conflict_error("已有机制恢复请求正在执行或结果未知；请等待，不要重复提交。")
+            audits = copy.deepcopy(current_run.audits)
+            audits.append({
+                "stage": "authoring_mechanic_recovery",
+                "attempt_id": attempt_id,
+                "request_id": request_id,
+                "request_fingerprint": request_fingerprint,
+                "expected_revision": expected_revision,
+                "source_ids": [item["source_id"] for item in historical_sources],
+                "attempt_kind": "USER_AUTHORIZED_TYPED_MECHANIC_RECOVERY",
+                "attempt_state": "STARTING",
+                "provider_call_status": "UNKNOWN",
+                "outcome": "UNKNOWN",
+            })
+            unit.combat_skillkit_generation_runs.update(
+                run_id,
+                expected_revision=current_run.revision,
+                audits=audits,
+            )
+
+        prompt = AgentPrompt(
+            system_contract=(
+                _SKILL_STAGE_SYSTEM_CONTRACT
+                + "本次是历史机制恢复，只为 recovery_scope.skill_slots_that_may_be_suggested 生成 Typed Skill Mechanic 建议；"
+                + "如果 recovery_scope.fields_by_source 指定了某技能字段，只能建议这些字段，其余已保存 Typed 字段必须原样保留；"
+                "其余槽位必须按已保存设计和 R 状态保留，不能借恢复任务重设计。"
+                "严格使用现有 combat_skillkit_mechanic_intent_ir_v1。"
+                "historical_stage_b_response 是未采纳的历史证据；若与当前已保存技能文本冲突，保留当前设计并标记需人工确认，不得把历史响应静默复制为确定设计。"
+                "current_numeric_target_catalog 只用于理解当前参数目标和缺口；本次不得输出或修改数值。"
+                "states 只可声明 historical_sources_to_recover 中的状态来源；如果提供状态定义，state.id 必须使用 reserved_state_ids_by_source_index 对应的 ID。"
+                "角色资源必须使用 Stage A 的 ResourceReference；不得将资源按 timed 状态处理。"
+                "保留所有未被 recovery_scope.fields_by_source 明确列出的现有 Typed Mechanic 字段、Typed State 和人工决策；仅允许对列出的字段提出建议，mechanic_program 必须为 null。"
+                "已保存数值、成长锚点、命座和机制说明均为只读上下文，本次不得重设或输出替代数值。"
+                "为缺少可靠结构化依据的复杂机制显式填写 runtime_gap；不要声称已验证。"
+            ),
+            character=_combat_designer_character_view(
+                run.character_id,
+                draft.character_name or run.base_kit.get("display_name", ""),
+            ),
+            runtime=_combat_designer_runtime_view(),
+            messages=(ConversationMessage(
+                "user",
+                "请理解已保存的历史来源，返回一次完整 Typed 机制恢复建议。只提出建议，不写入草稿、不编译候选、不写入 Canon。",
+            ),),
+            available_tools=(),
+            session_id=f"combat-designer-{run_id}-mechanic-recovery",
+            turn_number=1,
+            response_format=COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1,
+            invocation_purpose="combat_skillkit_mechanic_recovery",
+            max_output_tokens=COMPACT_OUTPUT_TOKEN_BUDGETS["skill_mechanics"],
+            authoring_payload=context,
+        )
+        turn = None
+        try:
+            with default_invocation_context(
+                budget_seconds=90.0,
+                transport_budget=_RunProviderTransportBudget(
+                    self,
+                    run_id,
+                    "authoring_mechanic_recovery",
+                ),
+            ):
+                turn = model.generate(prompt)
+            source_index_by_state_id = {
+                state_id: source_index
+                for source_index, state_id in reserved_state_ids.items()
+            }
+            response_payload = turn.structured_output
+            if not isinstance(response_payload, Mapping):
+                raise ValueError("模型响应必须是 combat_skillkit_mechanic_intent_ir_v1 对象。")
+            allowed_response_fields = {
+                "schema_version", "skills", "states", "mechanism_notes", "mechanic_program",
+            }
+            if set(response_payload) - allowed_response_fields:
+                raise ValueError("模型响应包含现有 Typed 契约未定义的顶层字段。")
+            if response_payload.get("schema_version") != COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1:
+                raise ValueError("模型响应的 schema_version 与现有 Typed 机制契约不一致。")
+            raw_skills = response_payload.get("skills")
+            if not isinstance(raw_skills, Mapping):
+                raise ValueError("skills：模型响应缺少技能来源映射。")
+            unknown_slots = set(raw_skills) - set(ALL_SKILL_SLOTS)
+            if unknown_slots:
+                raise ValueError("skills：模型响应包含未知技能槽：" + "、".join(sorted(unknown_slots)))
+            mechanism_notes = response_payload.get("mechanism_notes", [])
+            if not isinstance(mechanism_notes, list) or any(not isinstance(note, str) for note in mechanism_notes):
+                raise ValueError("mechanism_notes：必须是字符串列表。")
+
+            source_errors: list[dict[str, Any]] = []
+            contract_warnings: list[str] = []
+            skill_intents: dict[str, SkillMechanicIntentIRV1] = {}
+            for slot in skill_sources:
+                source_id = f"skills.{slot}"
+                raw_skill = raw_skills.get(slot)
+                if raw_skill is None:
+                    source_errors.append({
+                        "source_id": source_id,
+                        "field_errors": [{
+                            "field_path": source_id,
+                            "rule_code": "STRUCTURED_RESPONSE_MISSING",
+                            "message": "模型未返回此技能的结构化建议；原有草稿保持不变。",
+                        }],
+                    })
+                    continue
+                try:
+                    skill_intents[slot] = SkillMechanicIntentIRV1.model_validate(raw_skill)
+                except ValidationError as error:
+                    source_errors.append({
+                        "source_id": source_id,
+                        "field_errors": _mechanic_recovery_field_errors(error),
+                    })
+
+            raw_states = response_payload.get("states", [])
+            state_intents: dict[str, Any] = {}
+            unexpected_state_ids: set[str] = set()
+            if not isinstance(raw_states, list) or len(raw_states) > 6:
+                for source_index in selected_state_indexes:
+                    source_errors.append({
+                        "source_id": f"states.{source_index}",
+                        "field_errors": [{
+                            "field_path": f"states.{source_index}",
+                            "rule_code": "STRUCTURED_RESPONSE_INVALID",
+                            "message": "模型没有返回可校验的状态来源列表；原有说明保持不变。",
+                        }],
+                    })
+                raw_states = []
+            for raw_state in raw_states:
+                state_payload = raw_state.get("state") if isinstance(raw_state, Mapping) else None
+                state_id = state_payload.get("id") if isinstance(state_payload, Mapping) else None
+                if not isinstance(state_id, str) or state_id not in source_index_by_state_id:
+                    if isinstance(state_id, str):
+                        unexpected_state_ids.add(state_id)
+                    continue
+                source_index = source_index_by_state_id[state_id]
+                if source_index not in selected_state_indexes:
+                    unexpected_state_ids.add(state_id)
+                    continue
+                try:
+                    state_intent = TypeAdapter(StateIntentIRV1).validate_python(raw_state)
+                except ValidationError as error:
+                    source_errors.append({
+                        "source_id": f"states.{source_index}",
+                        "field_errors": _mechanic_recovery_field_errors(error),
+                    })
+                    continue
+                if state_id in state_intents:
+                    source_errors.append({
+                        "source_id": f"states.{source_index}",
+                        "field_errors": [{
+                            "field_path": f"states.{source_index}.state.id",
+                            "rule_code": "DUPLICATE_STATE_SOURCE",
+                            "message": "同一历史状态返回了多个建议；请保留原说明并手动确认。",
+                        }],
+                    })
+                    state_intents.pop(state_id, None)
+                    continue
+                state_intents[state_id] = state_intent
+            if unexpected_state_ids:
+                contract_warnings.append(
+                    "忽略了未关联到本次所选历史来源的状态 ID：" + "、".join(sorted(unexpected_state_ids))
+                )
+
+            suggested_states: dict[str, StateMechanicIRV2] = {}
+            state_suggestions: list[dict[str, Any]] = []
+            for state_id, state_intent in state_intents.items():
+                source_index = source_index_by_state_id[state_id]
+                try:
+                    typed_state = _compile_state_intent(state_intent)
+                except Exception as error:
+                    source_errors.append({
+                        "source_id": f"states.{source_index}",
+                        "field_errors": _mechanic_recovery_field_errors(error),
+                    })
+                    continue
+                suggested_states[state_id] = typed_state
+                projection = extract_authoring_draft(
+                    {"states": [typed_state.model_dump(mode="json")]}, run_id,
+                ).states[0]
+                gap = typed_state.lifecycle == "event_bound"
+                state_suggestions.append({
+                    "source_id": f"states.{source_index}",
+                    "source_type": "state",
+                    "source_index": source_index,
+                    "source_text": draft.states[source_index],
+                    "typed_state": typed_state.model_dump(mode="json"),
+                    "readable_projection": projection,
+                    "field_origins": {
+                        "state_id": "SYSTEM_RESERVED_FOR_SOURCE",
+                        "name": "MODEL_INFERENCE_REQUIRES_CONFIRMATION",
+                        "purpose": "MODEL_INFERENCE_REQUIRES_CONFIRMATION",
+                        "lifecycle": "MODEL_INFERENCE_REQUIRES_CONFIRMATION",
+                        "expires_on": "MODEL_INFERENCE_REQUIRES_CONFIRMATION" if gap else "NOT_APPLICABLE",
+                        "numeric_parameters": "DETERMINISTICALLY_DERIVED_FROM_TYPED_STATE",
+                    },
+                    "fields_requiring_confirmation": [
+                        "name", "purpose", "lifecycle",
+                        *( ["expires_on"] if gap else [] ),
+                    ],
+                    "required_numeric_parameters": ([{
+                        "authoring_id": f"state_{state_id}_duration_seconds",
+                        "label": f"{typed_state.name}持续时间",
+                        "unit": "seconds",
+                    }] if typed_state.lifecycle == "timed" else []),
+                    "runtime_check": {
+                        "status": "NOT_RUNTIME_VERIFIED",
+                        "message": "状态定义已通过 Typed State 结构校验；尚未生成或执行 Runtime Program。",
+                    },
+                })
+
+            suggested_skills: list[dict[str, Any]] = []
+            compiled_states = [*current_typed_states, *suggested_states.values()]
+            combined_skills = {
+                slot: item.typed_mechanic
+                for slot, item in draft.skills.items()
+                if item.typed_mechanic is not None
+                and authoring_skill_mechanic_status(item) == "CURRENT"
+            }
+            for slot in skill_sources:
+                source_id = f"skills.{slot}"
+                requested_fields = normalized_field_scopes.get(source_id)
+                try:
+                    skill_intent = skill_intents.get(slot)
+                    if skill_intent is None:
+                        continue
+                    if skill_intent.status != "DEFINED":
+                        raise ValueError(f"skills.{slot}.status：建议必须返回 DEFINED。")
+                    if skill_intent.reactive_damage:
+                        source_errors.append({
+                            "source_id": source_id,
+                            "field_errors": [{
+                                "field_path": f"skills.{slot}.reactive_damage",
+                                "rule_code": "SCHEMA_GAP",
+                                "message": "当前 Authoring Draft Typed Skill IR V2 无法保存此延后反应伤害结构；原技能说明已保留，本建议不可写入。",
+                            }],
+                        })
+                        continue
+
+                    saved_skill = draft.skills[slot]
+                    intent_payload = skill_intent.model_dump(mode="python")
+                    for field in ("name", "description", "trigger"):
+                        if requested_fields == ["all"]:
+                            continue
+                        if field == "description" and requested_fields and "description" in requested_fields:
+                            continue
+                        if getattr(saved_skill, field).strip():
+                            intent_payload[field] = getattr(saved_skill, field)
+                    preserved_intent = type(skill_intent).model_validate(intent_payload)
+                    if requested_fields and requested_fields != ["all"] and set(requested_fields).issubset({"description", "role_in_loop"}):
+                        existing_typed = saved_skill.typed_mechanic
+                        if existing_typed is None:
+                            raise ValueError(f"{source_id}.typed_mechanic：字段级补全需要现有 Typed 来源。")
+                        merged_typed = existing_typed.model_dump(mode="python")
+                        for field in requested_fields:
+                            merged_typed[field] = getattr(skill_intent, field)
+                        typed_mechanic = SkillMechanicIRV2.model_validate(merged_typed)
+                    else:
+                        typed_mechanic, _ = compile_skill_mechanic_intent(
+                            preserved_intent,
+                            slot=slot,
+                            resource_ids=resource_ids,
+                            existing_states=compiled_states,
+                        )
+                    if requested_fields and requested_fields != ["all"]:
+                        existing_typed = saved_skill.typed_mechanic
+                        if existing_typed is None:
+                            raise ValueError(f"{source_id}.typed_mechanic：字段级补全需要现有 Typed 来源。")
+                        generated_typed = typed_mechanic.model_dump(mode="python")
+                        merged_typed = existing_typed.model_dump(mode="python")
+                        for field in requested_fields:
+                            if field == "actions":
+                                merged_typed["actions"] = generated_typed["actions"]
+                            else:
+                                merged_typed[field] = generated_typed[field]
+                        typed_mechanic = SkillMechanicIRV2.model_validate(merged_typed)
+                    elif requested_fields == ["all"] and saved_skill.typed_mechanic is not None:
+                        # Full structured completion can replace mechanism fields,
+                        # but a slot's Typed name remains tied to its saved name.
+                        typed_mechanic = SkillMechanicIRV2.model_validate({
+                            **typed_mechanic.model_dump(mode="python"),
+                            "name": saved_skill.typed_mechanic.name,
+                        })
+
+                    projected = extract_authoring_draft(
+                        {
+                            "schema_version": COMBAT_SKILLKIT_SKILL_IR_V2,
+                            "skills": {slot: typed_mechanic.model_dump(mode="json")},
+                        },
+                        run_id,
+                    ).skills[slot]
+                    if requested_fields:
+                        # Typed description is a separate structured field; keep
+                        # the original user-authored readable text intact.
+                        projected.name = saved_skill.name
+                        projected.description = saved_skill.description
+                        if requested_fields != ["all"]:
+                            projected.trigger = saved_skill.trigger
+                    bound_skill = bind_authoring_skill_mechanic(projected, typed_mechanic)
+                    actions = [typed_mechanic.actions, *(mode.actions for mode in typed_mechanic.modes)]
+                    action_items = [action for group in actions for action in group]
+                    has_runtime_gap = any(action.machine_event is None for action in action_items)
+                    intent_actions = [
+                        *preserved_intent.actions,
+                        *(action for mode in preserved_intent.modes for action in mode.actions),
+                    ]
+                    runtime_gap_reasons = [
+                        {
+                            "action_index": index,
+                            "kind": action.kind,
+                            "message": action.runtime_gap,
+                        }
+                        for index, action in enumerate(intent_actions)
+                        if action.runtime_gap
+                    ]
+                    required_state_ids = sorted({
+                        action.reference_id
+                        for action in action_items
+                        if getattr(action, "kind", None) in {"state_apply", "state_consume", "state_clear"}
+                        and action.reference_id in suggested_states
+                    })
+                    validation_skills = dict(combined_skills)
+                    validation_skills[slot] = typed_mechanic
+                    validate_authoring_mechanic_sources(concept, validation_skills, compiled_states)
+                    combined_skills[slot] = typed_mechanic
+                    field_origins = {
+                        "name": "REUSED_FROM_SAVED_DRAFT" if saved_skill.name.strip() else "MODEL_INFERENCE_REQUIRES_CONFIRMATION",
+                        "description": "PRESERVED_FROM_EXISTING_TYPED_MECHANIC" if requested_fields and requested_fields != ["all"] and "description" not in requested_fields else "MODEL_INFERENCE_REQUIRES_CONFIRMATION",
+                        "trigger": "REUSED_FROM_SAVED_DRAFT" if saved_skill.trigger.strip() and requested_fields != ["all"] else "MODEL_INFERENCE_REQUIRES_CONFIRMATION",
+                        "input_type": "PRESERVED_FROM_EXISTING_TYPED_MECHANIC" if requested_fields and requested_fields != ["all"] else "MODEL_INFERENCE_REQUIRES_CONFIRMATION",
+                        "role_in_loop": "PRESERVED_FROM_EXISTING_TYPED_MECHANIC" if requested_fields and requested_fields != ["all"] and "role_in_loop" not in requested_fields else "MODEL_INFERENCE_REQUIRES_CONFIRMATION",
+                        "activation_cost_mode": "PRESERVED_FROM_EXISTING_TYPED_MECHANIC" if requested_fields and requested_fields != ["all"] else "MODEL_INFERENCE_REQUIRES_CONFIRMATION",
+                        "actions": "PRESERVED_FROM_EXISTING_TYPED_MECHANIC" if requested_fields and requested_fields != ["all"] and "actions" not in requested_fields else "MODEL_INFERENCE_REQUIRES_CONFIRMATION",
+                        "actions.machine_event": (
+                            "PRESERVED_FROM_EXISTING_TYPED_MECHANIC"
+                            if requested_fields and requested_fields != ["all"] and "actions" not in requested_fields
+                            else "DETERMINISTICALLY_COMPILED_FROM_TIMING_INTENT"
+                        ),
+                        "numeric_fields": (
+                            "PRESERVED_FROM_EXISTING_TYPED_MECHANIC"
+                            if requested_fields and requested_fields != ["all"]
+                            else "DETERMINISTICALLY_DERIVED_FROM_TYPED_MECHANIC"
+                        ),
+                    }
+                    suggested_skills.append({
+                        "source_id": source_id,
+                        "source_type": "skill",
+                        "slot": slot,
+                        "source_text": {
+                            "name": saved_skill.name,
+                            "description": saved_skill.description,
+                            "trigger": saved_skill.trigger,
+                            "actions": list(saved_skill.actions),
+                        },
+                        "projected_skill": bound_skill.model_dump(mode="json"),
+                        "typed_mechanic": typed_mechanic.model_dump(mode="json"),
+                        "required_state_ids": required_state_ids,
+                        "field_origins": field_origins,
+                        "fields_requiring_confirmation": [
+                            "input_type", "role_in_loop", "activation_cost_mode", "description", "trigger", "actions", "numeric_fields",
+                        ] if requested_fields == ["all"] else list(requested_fields) if requested_fields else [
+                            "input_type", "role_in_loop", "activation_cost_mode", "description", "trigger", "actions", "numeric_fields",
+                        ],
+                        "schema_gap_reasons": [],
+                        "runtime_gap_reasons": runtime_gap_reasons,
+                        "runtime_check": {
+                            "status": "RUNTIME_GAP" if has_runtime_gap else "TYPED_EVENT_CONTRACT_SUPPORTED_NOT_VERIFIED",
+                            "message": (
+                                "此建议至少包含一个尚未绑定 Runtime 事件的动作；缺口保留，未声称已验证。"
+                                if has_runtime_gap
+                                else "建议通过现有 Typed 事件契约；未生成或执行 Runtime Program，因此仍未验证。"
+                            ),
+                        },
+                    })
+                except Exception as error:
+                    source_errors.append({
+                        "source_id": source_id,
+                        "field_errors": _mechanic_recovery_field_errors(error),
+                    })
+
+            if suggested_states or suggested_skills:
+                validate_authoring_mechanic_sources(concept, combined_skills, compiled_states)
+        except Exception as error:
+            budget_error = (
+                self._provider_budget_exhausted_error(
+                    run_id,
+                    "authoring_mechanic_recovery",
+                    error,
+                )
+                if isinstance(error, ModelCallBudgetExhaustedError)
+                else None
+            )
+            provider_call_status = (
+                budget_error.details["provider_call_status"]
+                if budget_error is not None
+                else "RESPONSE_RECEIVED" if turn is not None else "UNKNOWN"
+            )
+            artifact = {} if budget_error is not None else self._save_stage_response_artifact(
+                run,
+                "skill_mechanics",
+                COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1,
+                structured_output=getattr(turn, "structured_output", None),
+                raw_response=getattr(turn, "text", None) if turn is not None else getattr(error, "private_raw_response", None),
+            )
+            self._finish_authoring_mechanic_recovery_attempt(run_id, attempt_id, {
+                "outcome": "FAILED",
+                "provider_call_status": provider_call_status,
+                **({"reason_code": "CALL_BUDGET_EXHAUSTED"} if budget_error is not None else {}),
+                "exception_type": type(error).__name__,
+                "field_errors": _mechanic_recovery_field_errors(error),
+                **artifact,
+            })
+            if budget_error is not None:
+                raise budget_error from None
+            raise WebApplicationError(
+                "COMBAT_MECHANIC_RECOVERY_FAILED",
+                (
+                    "模型响应未通过现有 Typed 契约校验；原草稿和人工设计没有修改。可继续手动编辑。"
+                    if turn is not None
+                    else "模型调用失败或连接状态未知；没有保存建议，原草稿和人工设计没有修改。可继续手动编辑。"
+                ),
+                status_code=422,
+                stage="skill_mechanics",
+                retryable=False,
+                details={
+                    "exception_type": type(error).__name__,
+                    "field_errors": _mechanic_recovery_field_errors(error),
+                    "provider_call_status": provider_call_status,
+                    "provider_call_count": 1,
+                    "max_provider_calls": 1,
+                },
+            ) from None
+
+        audit = _stage_invocation_audit(
+            "authoring_mechanic_recovery",
+            turn.invocation,
+            provider=provider.route.provider_id,
+            model=provider.route.model_id,
+            response_contract=COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1,
+            output_token_budget=COMPACT_OUTPUT_TOKEN_BUDGETS["skill_mechanics"],
+            outcome="SUCCEEDED",
+        )
+        result = {
+            "attempt_id": attempt_id,
+            "request_id": request_id,
+            "expected_revision": expected_revision,
+            "provider_call_count": 1,
+            "max_provider_calls": 1,
+            "source_count": source_count,
+            "coverage": {
+                    "requested_source_ids": [item["source_id"] for item in historical_sources],
+                "suggested_source_ids": [
+                    *(item["source_id"] for item in suggested_skills),
+                    *(item["source_id"] for item in state_suggestions),
+                ],
+                "unmatched_state_source_ids": [
+                    f"states.{index}"
+                    for index in selected_state_indexes
+                    if index not in {item["source_index"] for item in state_suggestions}
+                ],
+            },
+            "historical_stage_b_source": historical_stage_b_source,
+            "current_numeric_target_catalog": current_numeric_target_context,
+            "skill_suggestions": suggested_skills,
+            "state_suggestions": state_suggestions,
+            "source_errors": source_errors,
+            "warnings": [
+                *contract_warnings,
+                *(["关联的历史 Stage B 响应无法读取；本次只依据当前草稿、Stage A 和数值目标目录提出建议。"] if history_response_unavailable else []),
+                *(["没有可读取的历史 Stage B 响应；建议仅使用当前草稿、Stage A 和数值目标目录。"]
+                  if historical_stage_b_source["status"] == "NOT_AVAILABLE" and not history_response_unavailable else []),
+                *(["模型返回的 mechanic_program 未被应用；建议不会被标记为 Runtime VERIFIED。"]
+                  if response_payload.get("mechanic_program") is not None else []),
+            ],
+        }
+        latest_draft = self.get_authoring_draft(run_id)
+        if latest_draft is None or latest_draft["revision"] != expected_revision:
+            self._finish_authoring_mechanic_recovery_attempt(run_id, attempt_id, {
+                "outcome": "FAILED",
+                "provider_call_status": "RESPONSE_RECEIVED",
+                "exception_type": "STALE_AUTHORING_DRAFT",
+                "field_errors": [{
+                    "field_path": "expected_revision",
+                    "message": "模型请求期间草稿修订已变化；旧建议已丢弃，没有应用到新修订。",
+                }],
+            })
+            raise _conflict_error("模型响应返回时草稿修订已变化；建议已丢弃，请重新检查当前草稿后再授权请求。")
+
+        audit.update({
+            "request_id": request_id,
+            "request_fingerprint": request_fingerprint,
+            "expected_revision": expected_revision,
+            "source_ids": [item["source_id"] for item in historical_sources],
+            "recovery_proposal": copy.deepcopy(result),
+        })
+        self._finish_authoring_mechanic_recovery_attempt(run_id, attempt_id, audit)
+        return result
+
+    def _propose_existing_mechanic_evidence(
+        self, run_id: str, payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Offer exact historical projections for review without Provider or Draft writes.
+
+        Prose equality is deliberately strict: a changed action, trigger or name
+        invalidates recovery evidence. Unknown sources remain explicit gaps.
+        """
+        saved = self.get_authoring_draft(run_id)
+        expected = payload.get("expected_revision")
+        if saved is None or isinstance(expected, bool) or not isinstance(expected, int):
+            raise _request_error("请选择已保存的 Draft 和整数 expected_revision。")
+        if expected != saved["revision"]:
+            raise _conflict_error("草稿已更新；请重新载入后恢复已有证据。")
+        request_id = payload.get("request_id")
+        if not isinstance(request_id, str) or not re.fullmatch(r"[a-f0-9]{32}", request_id):
+            raise _request_error("机制恢复 request_id 格式不正确。")
+        run = self._load_generation_run(run_id)
+        draft = CombatAuthoringDraftV1.model_validate(saved["draft"])
+        concept = concept_ir_from_payload(dict(draft.core_concept or {}))
+        warnings: list[str] = []
+        try:
+            source = self._authoring_mechanic_source(run, saved)
+        except WebApplicationError as error:
+            source = {}
+            warnings.append(str(error))
+        skills: list[dict[str, Any]] = []
+        states: list[dict[str, Any]] = []
+        errors: list[dict[str, Any]] = []
+        compiled_states = list(draft.typed_states or []) if (
+            draft.typed_states is not None
+            and authoring_states_binding_fingerprint(draft) == draft.typed_states_binding_fingerprint
+        ) else []
+        unresolved_sources = {item["source_id"] for item in saved["mechanic_recovery_sources"]}
+        raw_states = source.get("states", [])
+        if not isinstance(raw_states, list):
+            warnings.append("历史状态列表格式无效；请审核来源或授权 AI 补全。")
+            raw_states = []
+        for raw in raw_states:
+            try:
+                state = (_compile_state_intent(TypeAdapter(StateIntentIRV1).validate_python(raw))
+                         if source.get("schema_version") == COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1
+                         else TypeAdapter(StateMechanicIRV2).validate_python(raw))
+                projection = extract_authoring_draft({"states": [state.model_dump(mode="json")]}, run_id).states[0]
+                indexes = [i for i, text in enumerate(draft.states) if text == projection]
+                if len(indexes) != 1:
+                    continue
+                if f"states.{indexes[0]}" not in unresolved_sources:
+                    continue
+                if not any(item.state_id == state.state_id for item in compiled_states):
+                    compiled_states.append(state)
+                states.append({"source_id": f"states.{indexes[0]}", "source_type": "state",
+                    "source_index": indexes[0], "source_text": projection, "readable_projection": projection,
+                    "typed_state": state.model_dump(mode="json"), "field_origins": {"all": "EXACT_HISTORICAL_PROJECTION"},
+                    "fields_requiring_confirmation": ["lifecycle"],
+                    "runtime_check": {"status": "NOT_RUNTIME_VERIFIED", "message": "历史结构与原文逐字匹配；仍需确认，未执行 Runtime。"}})
+            except (ValidationError, ValueError, TypeError) as error:
+                warnings.append(f"历史状态未通过现有契约：{type(error).__name__}")
+        source_skills = source.get("skills", {})
+        for item in saved["mechanic_recovery_sources"]:
+            source_id = item["source_id"]
+            if not source_id.startswith("skills."):
+                continue
+            slot = item["slot"]
+            try:
+                raw = source_skills.get(slot) if isinstance(source_skills, Mapping) else None
+                if raw is None:
+                    raise ValueError("没有历史结构化技能；需要授权批量 AI 提案，或补充触发、目标及动作证据。")
+                if source.get("schema_version") == COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1:
+                    intent = SkillMechanicIntentIRV1.model_validate(raw)
+                    if intent.reactive_damage:
+                        raise ValueError("当前 Authoring Typed Schema 无法保存 reactive_damage；原机制保留，需要明确处理 Schema 能力缺口。")
+                    mechanic, _ = compile_skill_mechanic_intent(intent,
+                        slot=slot, resource_ids={r.resource_id for r in concept.resources}, existing_states=compiled_states)
+                else:
+                    mechanic = SkillMechanicIRV2.model_validate(raw)
+                projected = extract_authoring_draft({"skills": {slot: mechanic.model_dump(mode="json")}}, run_id).skills[slot]
+                current = draft.skills[slot]
+                if any(getattr(current, field) != getattr(projected, field)
+                       for field in ("name", "description", "trigger", "actions", "required_numeric_fields")):
+                    raise ValueError("历史结构与当前技能原文不一致；保留现有设计，需要审核差异后授权 AI 提案。")
+                validate_authoring_mechanic_sources(concept, {slot: mechanic}, compiled_states)
+                bound = bind_authoring_skill_mechanic(projected, mechanic)
+                action_items = [*mechanic.actions, *(action for mode in mechanic.modes for action in mode.actions)]
+                proposed_state_ids = {state["typed_state"]["state_id"] for state in states}
+                required_state_ids = sorted({getattr(action, "reference_id", None) for action in action_items
+                    if action.kind in {"state_apply", "state_consume", "state_clear"}
+                    and getattr(action, "reference_id", None) in proposed_state_ids})
+                skills.append({"source_id": source_id, "source_type": "skill", "slot": slot,
+                    "source_text": current.model_dump(mode="json"), "projected_skill": bound.model_dump(mode="json"),
+                    "typed_mechanic": mechanic.model_dump(mode="json"),
+                    "field_origins": {"all": "EXACT_HISTORICAL_PROJECTION"},
+                    "fields_requiring_confirmation": ["actions"],
+                    "required_state_ids": required_state_ids,
+                    "runtime_check": {"status": "NOT_RUNTIME_VERIFIED", "message": "历史结构与原文逐字段匹配；仍需确认，未执行 Runtime。"}})
+            except (ValidationError, ValueError, TypeError, CreativeIRValidationError) as error:
+                errors.append({"source_id": source_id, "field_errors": [{"field_path": source_id,
+                    "rule_code": "HISTORICAL_EVIDENCE_UNRESOLVED", "message": str(error)}]})
+        suggested = [item["source_id"] for item in [*skills, *states]]
+        missing_states = [item["source_id"] for item in saved["mechanic_recovery_sources"]
+                          if item["source_id"].startswith("states.") and item["source_id"] not in suggested]
+        for source_id in missing_states:
+            errors.append({"source_id": source_id, "field_errors": [{"field_path": source_id,
+                "rule_code": "HISTORICAL_EVIDENCE_UNRESOLVED", "message": "缺少与原文唯一匹配的状态定义；不能判断这是 Resource 还是 State，需要确认分类和生命周期。"}]})
+        catalog = build_authoring_numeric_catalog(draft, run.audits)
+        result = {"attempt_id": uuid4().hex, "request_id": payload.get("request_id"),
+            "recovery_mode": "EXISTING_EVIDENCE", "expected_revision": expected,
+            "source_fingerprint": _content_sha256(source), "draft_fingerprint": _content_sha256(saved["draft"]),
+            "provider_call_count": 0, "max_provider_calls": 0,
+            "source_count": len(saved["mechanic_recovery_sources"]),
+            "coverage": {"requested_source_ids": [i["source_id"] for i in saved["mechanic_recovery_sources"]],
+                         "suggested_source_ids": suggested, "unmatched_state_source_ids": missing_states},
+            "skill_suggestions": skills, "state_suggestions": states, "source_errors": errors,
+            "current_numeric_target_catalog": {"targets": [{"target_id": k, **v} for k, v in catalog.targets.items()], "gaps": catalog.gaps},
+            "numeric_evidence": draft.numeric.model_dump(mode="json") if draft.numeric else None,
+            "warnings": [*warnings, "已有数值保持原值；缺失值仍为未知。机制确认后需按最新 Numeric Target 重新检查，未创建数值占位。"]}
+        with PersistenceUnitOfWork(self.database_path) as unit:
+            current = _get_generation_run(unit, run_id)
+            record = unit.combat_skillkit_drafts.get(saved["draft_id"])
+            if record.revision != expected:
+                raise _conflict_error("恢复期间 Draft 已变化；没有保存旧候选。")
+            prior = next((item for item in current.audits
+                          if item.get("stage") == "authoring_mechanic_recovery"
+                          and item.get("recovery_proposal", {}).get("request_id") == request_id), None)
+            if prior is not None:
+                if (prior.get("expected_revision") != expected
+                    or prior["recovery_proposal"].get("source_fingerprint") != result["source_fingerprint"]
+                    or prior["recovery_proposal"].get("draft_fingerprint") != result["draft_fingerprint"]):
+                    raise _conflict_error("同一恢复请求不能用于不同修订。")
+                return copy.deepcopy(prior["recovery_proposal"])
+            unit.combat_skillkit_generation_runs.update(run_id, expected_revision=current.revision,
+                audits=[*current.audits, {"stage": "authoring_mechanic_recovery", "outcome": "SUCCEEDED",
+                    "attempt_state": "COMPLETED", "attempt_id": result["attempt_id"],
+                    "expected_revision": expected, "provider_call_count": 0, "recovery_proposal": result}])
+        return result
+
+    def _finish_authoring_mechanic_recovery_attempt(
+        self,
+        run_id: str,
+        attempt_id: str,
+        audit: Mapping[str, Any],
+    ) -> None:
+        with PersistenceUnitOfWork(self.database_path) as unit:
+            current = _get_generation_run(unit, run_id)
+            audits = copy.deepcopy(current.audits)
+            for item in audits:
+                if isinstance(item, dict) and item.get("attempt_id") == attempt_id:
+                    item.update(audit)
+                    item["attempt_state"] = "COMPLETED"
+                    break
+            else:
+                raise RuntimeError("mechanic recovery audit reservation is missing")
+            unit.combat_skillkit_generation_runs.update(
+                run_id,
+                expected_revision=current.revision,
+                audits=audits,
+            )
+
+    def _apply_v6_skill_revision(self, run_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Commit only the server-stored revision the user explicitly reviewed."""
+        draft_id = payload.get("draft_id")
+        revision = payload.get("expected_revision")
+        attempt_id = payload.get("accepted_skill_proposal_id")
+        if (
+            not isinstance(draft_id, str) or not draft_id
+            or type(revision) is not int
+            or not isinstance(attempt_id, str) or not re.fullmatch(r"[a-f0-9]{32}", attempt_id)
+        ):
+            raise _request_error("保存单技能修订需要草稿 ID、修订号和提案 ID。")
+        try:
+            with PersistenceUnitOfWork(
+                self.database_path,
+                transaction_mode="IMMEDIATE",
+            ) as unit:
+                run = _get_generation_run(unit, run_id)
+                record = _v6_skill_revision_record(unit, run, draft_id)
+                if record is None or record.revision != revision:
+                    raise _conflict_error("修订来源草稿已变化，请重新打开当前草稿。")
+                audits = copy.deepcopy(run.audits)
+                audit = next((item for item in audits if isinstance(item, dict) and item.get("attempt_id") == attempt_id), None)
+                if (
+                    audit is None or audit.get("stage") != "authoring_skill"
+                    or audit.get("attempt_state") != "COMPLETED" or audit.get("outcome") != "SUCCEEDED"
+                    or audit.get("revision_draft_id") != draft_id or audit.get("expected_revision") != revision
+                    or audit.get("revision_source_fingerprint") != record.source_fingerprint
+                    or audit.get("proposal_applied") or audit.get("proposal_rejected")
+                    or audit.get("proposal_resolved") or audit.get("proposal_superseded")
+                ):
+                    raise _conflict_error("该提案已处理或与当前草稿不匹配；本次没有保存。")
+                before = CombatAuthoringDraftV1.model_validate(record.payload)
+                try:
+                    validation_audits = _authoring_numeric_audit_history(unit, record, run)
+                    revised = _prepare_v6_skill_revision(before, audit, validation_audits, revision)
+                except ValidationError:
+                    raise _conflict_error("已保存的技能提案无法通过结构校验；本次没有保存。") from None
+                except ValueError as error:
+                    raise _conflict_error(str(error)) from None
+
+                try:
+                    _require_current_v6_skill_typed_review(run.run_id, record, audit)
+                except ValueError as error:
+                    raise _conflict_error(str(error)) from None
+
+                revised.finalization = before.finalization.model_copy(update={
+                    "status": "IN_PROGRESS",
+                    "runtime_gap_acknowledgement_digest": None,
+                })
+                saved = unit.combat_skillkit_drafts.update(
+                    draft_id, revision, payload=revised.model_dump(mode="json"),
+                    source_fingerprint=record.source_fingerprint,
+                )
+                audit.update(
+                    proposal_applied=True,
+                    applied_draft_revision=saved.revision,
+                    proposal_applied_at=datetime.now(timezone.utc).isoformat(),
+                )
+                updated_run = unit.combat_skillkit_generation_runs.update(
+                    run_id, expected_revision=run.revision, audits=audits,
+                )
+        except PersistenceWriteConflictError:
+            raise _conflict_error("草稿或提案记录已被其他编辑更新；本次没有保存。") from None
+        return {
+            **self._authoring_draft_response(saved.character_id, saved, run=updated_run),
+            "character_id": saved.character_id,
+            "source_fingerprint": saved.source_fingerprint,
+        }
+
+    def review_v6_skill_revision(
+        self,
+        run_id: str,
+        attempt_id: str,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Persist an explicit text-to-Typed review without changing the Draft."""
+        draft_id = payload.get("draft_id")
+        expected_revision = payload.get("expected_revision")
+        expected_fingerprint = payload.get("proposal_content_fingerprint")
+        status = payload.get("status")
+        if (
+            not isinstance(draft_id, str) or not draft_id
+            or type(expected_revision) is not int
+            or not isinstance(expected_fingerprint, str)
+            or not re.fullmatch(r"[a-f0-9]{64}", expected_fingerprint)
+            or not isinstance(status, str)
+            or status not in _V6_SKILL_TYPED_REVIEW_STATUSES
+        ):
+            raise _request_error("文案与 Typed 审核需要有效的草稿版本、提案指纹和审核状态。")
+
+        try:
+            with PersistenceUnitOfWork(
+                self.database_path,
+                transaction_mode="IMMEDIATE",
+            ) as unit:
+                run = _get_generation_run(unit, run_id)
+                record = _v6_skill_revision_record(unit, run, draft_id)
+                if record is None or record.revision != expected_revision:
+                    raise _conflict_error("审核来源草稿已变化；请重新读取当前提案。")
+                audits = copy.deepcopy(run.audits)
+                audit = next((
+                    item for item in audits
+                    if isinstance(item, dict) and item.get("attempt_id") == attempt_id
+                ), None)
+                if (
+                    audit is None
+                    or audit.get("stage") != "authoring_skill"
+                    or audit.get("attempt_state") != "COMPLETED"
+                    or audit.get("outcome") != "SUCCEEDED"
+                    or audit.get("revision_draft_id") != draft_id
+                    or audit.get("expected_revision") != expected_revision
+                    or audit.get("revision_source_fingerprint") != record.source_fingerprint
+                    or audit.get("proposal_applied") is True
+                    or audit.get("proposal_rejected") is True
+                    or audit.get("proposal_resolved") is True
+                    or audit.get("proposal_superseded") is True
+                    or not isinstance(audit.get("proposal_payload"), Mapping)
+                ):
+                    raise _conflict_error("该技能提案已处理或不属于当前草稿；没有保存审核记录。")
+                current_fingerprint = _v6_skill_revision_content_fingerprint(run_id, audit)
+                if expected_fingerprint != current_fingerprint:
+                    raise _conflict_error("提案内容已变化；旧审核意见不能用于当前内容。")
+                try:
+                    review = _build_v6_skill_typed_review(
+                        run_id=run_id,
+                        audit=audit,
+                        record=record,
+                        status=status,
+                        typed_mappings=payload.get("typed_mappings", []),
+                        rationale=payload.get("rationale", ""),
+                        content_fingerprint=current_fingerprint,
+                    )
+                except ValueError as error:
+                    raise _request_error(str(error)) from None
+
+                previous = audit.get("typed_text_review")
+                if isinstance(previous, Mapping) and _v6_skill_typed_reviews_equal(previous, review):
+                    return {
+                        "attempt_id": attempt_id,
+                        "typed_text_review": _project_v6_skill_typed_review(
+                            run_id, audit, review, record,
+                        ),
+                        "idempotent": True,
+                    }
+                history = audit.get("typed_text_review_history")
+                history = copy.deepcopy(history) if isinstance(history, list) else []
+                if isinstance(previous, Mapping):
+                    history.append(copy.deepcopy(dict(previous)))
+                audit["typed_text_review_history"] = history
+                audit["typed_text_review"] = review
+                updated_run = unit.combat_skillkit_generation_runs.update(
+                    run_id,
+                    expected_revision=run.revision,
+                    audits=audits,
+                )
+        except PersistenceWriteConflictError:
+            raise _conflict_error("提案审核或 Run 记录刚刚被其他操作更新；请重新读取后再审核。") from None
+        return {
+            "attempt_id": attempt_id,
+            "typed_text_review": _project_v6_skill_typed_review(
+                run_id, audit, review, record,
+            ),
+            "run_revision": updated_run.revision,
+        }
+
     def propose_authoring_skill(self, run_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Propose one skill with at most one correction, never applying it implicitly."""
 
         run = self._load_generation_run(run_id)
-        draft = self.get_authoring_draft(run_id)
         slot = payload.get("slot")
-        if draft is None or slot not in ALL_SKILL_SLOTS:
+        if not isinstance(slot, str) or slot not in ALL_SKILL_SLOTS:
             raise _request_error("请选择已有创作草稿中的技能槽。")
-        if payload.get("expected_revision") != draft["revision"]:
+        revision_scope: dict[str, Any] = {}
+        if _is_v6_unified_run(run):
+            draft_id = payload.get("draft_id")
+            if not isinstance(draft_id, str) or not draft_id:
+                raise _request_error("请从已保存草稿中选择要定向修订的技能。")
+            if payload.get("authorized_provider_call") is not True:
+                raise WebApplicationError(
+                    "COMBAT_SKILL_REVISION_REQUIRES_CONSENT",
+                    "请先确认此次模型调用；草稿未改动。",
+                    status_code=403, stage="skill_mechanics", retryable=False,
+                )
+            with PersistenceUnitOfWork(self.database_path) as unit:
+                record = _v6_skill_revision_record(unit, run, draft_id)
+            if record is None:
+                raise _conflict_error("此生成记录没有采纳到所选草稿；不能用它发起技能修订。")
+            draft = {"draft_id": record.draft_id, "revision": record.revision, "draft": record.payload}
+            revision_scope = {"revision_draft_id": record.draft_id, "revision_source_fingerprint": record.source_fingerprint}
+            saved_skill = CombatAuthoringDraftV1.model_validate(record.payload).skills.get(slot)
+            if saved_skill is None or authoring_skill_mechanic_status(saved_skill) != "CURRENT":
+                raise _request_error("所选技能没有已确认的结构化机制；请先采纳生成方案或修复该技能来源。")
+        else:
+            draft = self.get_authoring_draft(run_id)
+        if draft is None:
+            raise _request_error("请选择已有创作草稿中的技能槽。")
+        if type(payload.get("expected_revision")) is not int or payload["expected_revision"] != draft["revision"]:
             raise _conflict_error("草稿已更新，请重新载入后再生成局部提案。")
         instruction = payload.get("instruction", "")
         if not isinstance(instruction, str) or len(instruction) > 1000:
             raise _request_error("修改要求必须为不超过 1000 字的文本。")
+        if revision_scope and not instruction.strip():
+            raise _request_error("请填写对所选技能的修改要求。")
         try:
             saved_concept = concept_ir_from_payload(draft["draft"]["core_concept"])
         except (ValidationError, CreativeIRValidationError, TypeError, AttributeError):
             raise _request_error("缺少可用的已保存核心玩法；请先完成核心玩法，再设计局部技能。") from None
-        source = self._authoring_mechanic_source(run, draft)
+        source = {} if revision_scope else self._authoring_mechanic_source(run, draft)
         saved_mechanics = _saved_authoring_mechanic_context(
             run, draft, source_payload=source, replacing_skill_slot=slot
         )
         local_contract = _authoring_skill_mechanic_contract(saved_concept, slot)
+        dependency_draft = CombatAuthoringDraftV1.model_validate(draft["draft"])
+        revision_dependency_context = _v6_authoring_skill_revision_dependency_context(
+            dependency_draft,
+            slot,
+        )
         request_id = payload.get("request_id")
         if request_id is None:
             request_id = uuid4().hex
@@ -7567,6 +14073,7 @@ class CombatSkillKitDesignerApplication:
             "slot": slot,
             "instruction": instruction,
             "expected_revision": draft["revision"],
+            **revision_scope,
         })
         creative_context = self._character_creative_context(
             run,
@@ -7579,7 +14086,10 @@ class CombatSkillKitDesignerApplication:
         allow_unapplied_retry = payload.get("allow_unapplied_retry") is True
         attempt_id = uuid4().hex
         reused_proposal: dict[str, Any] | None = None
-        with PersistenceUnitOfWork(self.database_path) as unit:
+        with PersistenceUnitOfWork(
+            self.database_path,
+            transaction_mode="IMMEDIATE" if revision_scope else "DEFERRED",
+        ) as unit:
             current = _get_generation_run(unit, run_id)
             previous_request = next((
                 item for item in reversed(current.audits)
@@ -7604,6 +14114,7 @@ class CombatSkillKitDesignerApplication:
                     "expected_revision": previous_request.get("expected_revision"),
                     "slot": previous_request.get("target_slot"),
                     "skill": copy.deepcopy(dict(proposal_payload)),
+                    **_skill_revision_review_fields(previous_request),
                 }
             if reused_proposal is not None:
                 pass
@@ -7611,7 +14122,9 @@ class CombatSkillKitDesignerApplication:
                 if any(isinstance(item, Mapping) and item.get("stage") == "authoring_skill" and item.get("attempt_state") == "STARTING" for item in current.audits):
                     raise _conflict_error("已有局部技能请求正在执行或结果未知，请先核对调用记录。")
                 current_authoring_draft = unit.combat_skillkit_drafts.get(draft["draft_id"])
-                if current_authoring_draft.revision != draft["revision"]:
+                if current_authoring_draft.revision != draft["revision"] or (
+                    revision_scope and current_authoring_draft.source_fingerprint != revision_scope["revision_source_fingerprint"]
+                ):
                     raise _conflict_error("创作草稿刚刚更新，请重新载入后再请求局部提案。")
                 current_skill = current_authoring_draft.payload.get("skills", {}).get(slot)
                 slot_is_missing = not _authoring_skill_is_complete(current_skill)
@@ -7639,7 +14152,7 @@ class CombatSkillKitDesignerApplication:
                         details={"reason_code": "UNAPPLIED_OR_UNKNOWN_SKILL_PROPOSAL", "target_slot": slot},
                     )
                 audits = copy.deepcopy(current.audits)
-                audits.append({"stage": "authoring_skill", "target_slot": slot, "expected_revision": draft["revision"], "attempt_id": attempt_id, "request_id": request_id, "request_fingerprint": request_fingerprint, "attempt_kind": "USER_SKILL_PROPOSAL", "attempt_state": "STARTING", "provider_call_status": "UNKNOWN", "outcome": "UNKNOWN", "creative_context_trace": context_trace})
+                audits.append({"stage": "authoring_skill", "target_slot": slot, "expected_revision": draft["revision"], "attempt_id": attempt_id, "request_id": request_id, "request_fingerprint": request_fingerprint, "attempt_kind": "USER_SKILL_PROPOSAL", "attempt_state": "STARTING", "provider_call_status": "UNKNOWN", "outcome": "UNKNOWN", "creative_context_trace": context_trace, "revision_dependency_context": copy.deepcopy(revision_dependency_context), **revision_scope})
                 unit.combat_skillkit_generation_runs.update(run_id, expected_revision=current.revision, audits=audits)
         if reused_proposal is not None:
             return {
@@ -7649,8 +14162,6 @@ class CombatSkillKitDesignerApplication:
                 "reused_existing_proposal": True,
                 "status": "REVIEW_REQUIRED",
             }
-        provider = self._provider_configuration()
-        model = self._build_model(provider)
         prompt = AgentPrompt(
             system_contract=_with_combat_generation_quality_contract(
                 "只设计指定技能槽，输出 combat_authoring_skill_intent_ir_v1；保留现有角色设计和其他技能不变。"
@@ -7668,6 +14179,9 @@ class CombatSkillKitDesignerApplication:
                 "resource_spend 不会产生 state_consumed 事件；不能把资源消费收益伪装成状态消费伤害。"
                 "若伤害需要在后续普攻、E、Q 或其他技能命中时按状态触发，必须用 skill.reactive_damage 声明 State 与 source_skill_slots；不能把后续事件写成当前 R 的 Mode。"
                 "reactive_damage 由编译器映射到 Generic Runtime 的 direct_hit + state_exists + skill_slot；消费状态时在同一事务中结算伤害后清除。状态必须有可执行创建动作，且不得在 direct_hit 条件检查前过期。"
+                "revision_dependency_context 是基于当前 Draft Typed IR 的只读跨技能依赖；必须保留其中 target_actions 的共享 Resource/State 动作及其引用，不得删除、替换、改时机或重定义。若用户要求需要改动共享依赖，保留它并说明该改动必须进入联合审核。"
+                "existing_state_ids 已经在 Draft 中定义；state_definitions 只能包含真正新增的状态，不能重复声明现有 ID。现有状态应以 StateReference 引用；不得为修复校验而编造新 ID。"
+                "技能说明、触发和模式条件只能描述 actions、modes、reactive_damage 中实际表达的效果；不得用文字声称结构化机制没有实现的状态消耗、时机门槛、引爆或追加效果。若现有 Typed/Runtime 无法表达用户要求，保留可执行机制并明确留待人工设计。"
                 "字段长度遵守 Schema（技能说明最多120字）；具体机制分配到合法动作，不能用空 timing_intent 代替尚未实现的延迟效果。"
                 "局部技能契约不支持的复杂机制必须明确报 Runtime GAP；不能省略核心效果、编造状态来源或执行证据。"
             ),
@@ -7681,12 +14195,18 @@ class CombatSkillKitDesignerApplication:
             invocation_purpose="combat_skillkit_skill_mechanics",
             max_output_tokens=COMPACT_OUTPUT_TOKEN_BUDGETS["skill_mechanics"],
             authoring_payload={
-                "brief": run.brief, "target_slot": slot,
+                "brief": (draft["draft"].get("creative_brief") or run.brief) if revision_scope else run.brief,
+                "target_slot": slot,
                 "target_operation": "modify" if _authoring_skill_is_complete(draft["draft"]["skills"].get(slot)) else "create",
                 "required_status": "DEFINED", "instruction": instruction,
                 "character_creative_context": creative_context, "existing_draft": draft["draft"],
                 "mechanic_contract": stage_b_mechanic_intent_contract(saved_concept),
                 "local_skill_contract": local_contract,
+                "revision_dependency_context": revision_dependency_context,
+                "text_typed_alignment_contract": (
+                    "技能文案和触发描述必须能在本提案的 Typed actions、modes 或 reactive_damage 中找到对应效果；"
+                    "自然语言不会自动增加 Runtime 行为，无法结构化表达的玩法必须保留为人工审核缺口。"
+                ),
                 "conditioned_damage_runtime_contract": conditioned_damage_runtime_contract(),
                 "verified_saved_mechanics": {
                     "skills": {key: _skill_mechanic_intent_context(value) for key, value in saved_mechanics.skills.items()},
@@ -7709,23 +14229,46 @@ class CombatSkillKitDesignerApplication:
             },
         )
         turn = None
+        provider_started = False
         try:
-            with default_invocation_context(budget_seconds=90.0):
+            provider = self._provider_configuration()
+            model = self._build_model(provider)
+            with default_invocation_context(
+                budget_seconds=90.0,
+                transport_budget=_RunProviderTransportBudget(self, run_id, "authoring_skill"),
+            ):
+                provider_started = True
                 turn = model.generate(prompt)
             proposal = _validate_authoring_skill_proposal(run, draft, slot, turn.structured_output, saved_mechanics=saved_mechanics)
         except Exception as error:
-            artifact = self._save_stage_response_artifact(
+            budget_error = (
+                self._provider_budget_exhausted_error(
+                    run_id,
+                    "authoring_skill",
+                    error,
+                )
+                if isinstance(error, ModelCallBudgetExhaustedError)
+                else None
+            )
+            provider_call_status = (
+                budget_error.details["provider_call_status"]
+                if budget_error is not None
+                else "RESPONSE_RECEIVED" if turn is not None else "UNKNOWN" if provider_started else "NOT_CALLED"
+            )
+            artifact = {} if budget_error is not None else self._save_stage_response_artifact(
                 run, "skill_mechanics", prompt.response_format,
                 structured_output=getattr(turn, "structured_output", None),
                 raw_response=getattr(turn, "text", None) if turn is not None else getattr(error, "private_raw_response", None),
             )
-            self._finish_authoring_skill_attempt(run_id, attempt_id, {"outcome": "FAILED", "provider_call_status": "RESPONSE_RECEIVED" if turn is not None else "UNKNOWN", "exception_type": type(error).__name__, "field_errors": _authoring_skill_field_errors(error, slot) if turn is not None else [], "creative_context_trace": context_trace, **artifact})
+            self._finish_authoring_skill_attempt(run_id, attempt_id, {"outcome": "FAILED", "provider_call_status": provider_call_status, **({"reason_code": "CALL_BUDGET_EXHAUSTED"} if budget_error is not None else {}), "exception_type": type(error).__name__, "field_errors": _authoring_skill_field_errors(error, slot, turn.structured_output if turn is not None and isinstance(turn.structured_output, Mapping) else None) if turn is not None else [], "creative_context_trace": context_trace, **artifact})
+            if budget_error is not None:
+                raise budget_error from None
             if turn is not None and isinstance(error, (ValidationError, ValueError)):
-                return self._repair_authoring_skill(run, draft, slot, model, provider, prompt, turn, request_id, request_fingerprint, error, saved_mechanics)
+                return self._repair_authoring_skill(run, draft, slot, model, provider, prompt, turn, request_id, request_fingerprint, error, saved_mechanics, revision_scope)
             raise WebApplicationError(
                 "COMBAT_AUTHORING_SKILL_PROPOSAL_FAILED", "局部技能提案未通过校验；现有草稿未修改。",
                 status_code=422, stage="skill_mechanics", retryable=False,
-                details={"exception_type": type(error).__name__, "provider_call_status": "UNKNOWN"},
+                details={"exception_type": type(error).__name__, "provider_call_status": provider_call_status},
             ) from None
         audit = _stage_invocation_audit(
             "authoring_skill", turn.invocation, provider=provider.route.provider_id,
@@ -7743,19 +14286,33 @@ class CombatSkillKitDesignerApplication:
         audit["expected_revision"] = draft["revision"]
         audit["proposal_payload"] = skill_payload
         audit["proposal_ir"] = proposal.model_dump(mode="json")
+        audit["revision_dependency_context"] = copy.deepcopy(revision_dependency_context)
+        scope_conflicts = _v6_skill_shared_dependency_conflicts(
+            dependency_draft,
+            slot,
+            AuthoringDraftSkill.model_validate(skill_payload),
+        )
+        audit["scope_conflicts"] = copy.deepcopy(scope_conflicts)
         if proposal.source_intent is not None:
             audit["proposal_ir"]["source_intent_ir"] = copy.deepcopy(dict(proposal.source_intent))
             audit["proposal_state_definitions"] = [state.model_dump(mode="json") for state in proposal.state_definitions]
             audit["proposal_mechanic_program"] = proposal.mechanic_program.model_dump(mode="json") if proposal.mechanic_program is not None else None
         audit["creative_context_trace"] = context_trace
         stored_skill = current_authoring_draft.payload.get("skills", {}).get(slot)
-        if isinstance(stored_skill, Mapping):
+        if revision_scope:
+            audit["proposal_before_payload"] = copy.deepcopy(stored_skill)
+        elif isinstance(stored_skill, Mapping):
             before_skill = extract_authoring_draft({"skills": {slot: stored_skill}}, run_id).skills[slot]
             audit["proposal_before_payload"] = before_skill.model_dump(mode="json")
         else:
             audit["proposal_before_payload"] = {"name": "", "description": "", "trigger": "", "actions": []}
+        if revision_scope:
+            audit.update(revision_scope)
+            audit["attempt_id"] = attempt_id
+            audit["run_id"] = run_id
+            audit["typed_text_review"] = _new_v6_skill_typed_review(run_id, audit)
         self._finish_authoring_skill_attempt(run_id, attempt_id, audit)
-        return {"attempt_id": attempt_id, "request_id": request_id, "slot": slot, "expected_revision": draft["revision"], "skill": skill_payload, "provider_call_count": 1, "status": "REVIEW_REQUIRED"}
+        return {"attempt_id": attempt_id, "request_id": request_id, "slot": slot, "expected_revision": draft["revision"], "skill": skill_payload, "scope_conflicts": scope_conflicts, "provider_call_count": 1, "status": "REVIEW_REQUIRED", **_skill_revision_review_fields({**audit, **revision_scope})}
 
     def _repair_authoring_skill(
         self,
@@ -7770,16 +14327,17 @@ class CombatSkillKitDesignerApplication:
         request_fingerprint: str,
         validation_error: Exception,
         saved_mechanics: SimpleNamespace,
+        revision_scope: Mapping[str, Any],
     ) -> dict[str, Any]:
         """Reserve at most one correction for the user's single-skill request."""
         attempt_id = uuid4().hex
         with PersistenceUnitOfWork(self.database_path) as unit:
             current = _get_generation_run(unit, run.run_id)
             audits = copy.deepcopy(current.audits)
-            audits.append({"stage": "authoring_skill", "target_slot": slot, "expected_revision": draft["revision"], "attempt_id": attempt_id, "request_id": request_id, "request_fingerprint": request_fingerprint, "attempt_kind": "USER_SKILL_REPAIR", "attempt_state": "STARTING", "provider_call_status": "UNKNOWN", "outcome": "UNKNOWN", "creative_context_trace": _creative_context_trace(prompt.authoring_payload)})
+            audits.append({"stage": "authoring_skill", "target_slot": slot, "expected_revision": draft["revision"], "attempt_id": attempt_id, "request_id": request_id, "request_fingerprint": request_fingerprint, "attempt_kind": "USER_SKILL_REPAIR", "attempt_state": "STARTING", "provider_call_status": "UNKNOWN", "outcome": "UNKNOWN", "creative_context_trace": _creative_context_trace(prompt.authoring_payload), **revision_scope})
             unit.combat_skillkit_generation_runs.update(run.run_id, expected_revision=current.revision, audits=audits)
-        errors = _authoring_skill_field_errors(validation_error, slot)
         original = original_turn.structured_output if isinstance(original_turn.structured_output, Mapping) else {}
+        errors = _authoring_skill_field_errors(validation_error, slot, original)
         if original.get("schema_version") == COMBAT_AUTHORING_SKILL_INTENT_IR_V1:
             feedback = _authoring_skill_intent_repair_feedback(
                 original,
@@ -7787,6 +14345,9 @@ class CombatSkillKitDesignerApplication:
                 prompt.authoring_payload["local_skill_contract"],
                 prompt.authoring_payload.get("runtime_state_creation_paths", []),
                 prompt.authoring_payload.get("blocked_state_creation_paths", []),
+                existing_state_ids=set(
+                    state.state_id for state in saved_mechanics.states
+                ),
             )
         else:
             candidate = {"skills": {slot: original.get("skill", {})}}
@@ -7804,6 +14365,11 @@ class CombatSkillKitDesignerApplication:
             "资源越权优先改成不依赖核心资源的完整设计；状态无合法来源时重设计该效果，不能伪造引用。"
             "不能只改 timing_intent、置空触发或删除有效效果来过校验。必须返回 DEFINED。"
         )
+        if any(item.get("rule_code") == "MECHANIC_STATE_ID_DUPLICATE" for item in feedback):
+            correction_instruction += (
+                "重复状态 ID 已在当前 Draft 中定义；不要在 state_definitions 再声明，也不要换成新造 ID。"
+                "保留动作对既有 StateReference 的引用；若所需效果需要改变共享状态定义，保留为联合审核缺口。"
+            )
         if any(item.get("required_reexpression_field") == "skill.reactive_damage" for item in feedback):
             correction_instruction += (
                 "本次失败的 Mode 伤害实际意图是后续技能事件上的状态条件效果；请把同一效果迁移到 skill.reactive_damage，"
@@ -7819,14 +14385,52 @@ class CombatSkillKitDesignerApplication:
         )
         repaired_turn = None
         try:
-            with default_invocation_context(budget_seconds=90.0):
+            with default_invocation_context(
+                budget_seconds=90.0,
+                transport_budget=_RunProviderTransportBudget(
+                    self,
+                    run.run_id,
+                    "authoring_skill",
+                ),
+            ):
                 repaired_turn = model.generate(repair_prompt)
             proposal = _validate_authoring_skill_proposal(run, draft, slot, repaired_turn.structured_output, saved_mechanics=saved_mechanics)
         except Exception as error:
-            artifact = self._save_stage_response_artifact(run, "skill_mechanics", prompt.response_format, structured_output=getattr(repaired_turn, "structured_output", None), raw_response=getattr(repaired_turn, "text", None) if repaired_turn is not None else getattr(error, "private_raw_response", None))
-            self._finish_authoring_skill_attempt(run.run_id, attempt_id, {"outcome": "FAILED", "provider_call_status": "RESPONSE_RECEIVED" if repaired_turn is not None else "UNKNOWN", "exception_type": type(error).__name__, "field_errors": _authoring_skill_field_errors(error, slot) if repaired_turn is not None else [], "creative_context_trace": _creative_context_trace(prompt.authoring_payload), **artifact})
+            budget_error = (
+                self._provider_budget_exhausted_error(
+                    run.run_id,
+                    "authoring_skill",
+                    error,
+                )
+                if isinstance(error, ModelCallBudgetExhaustedError)
+                else None
+            )
+            provider_call_status = (
+                budget_error.details["provider_call_status"]
+                if budget_error is not None
+                else "RESPONSE_RECEIVED" if repaired_turn is not None else "UNKNOWN"
+            )
+            artifact = {} if budget_error is not None else self._save_stage_response_artifact(
+                run,
+                "skill_mechanics",
+                prompt.response_format,
+                structured_output=getattr(repaired_turn, "structured_output", None),
+                raw_response=getattr(repaired_turn, "text", None) if repaired_turn is not None else getattr(error, "private_raw_response", None),
+            )
+            self._finish_authoring_skill_attempt(run.run_id, attempt_id, {
+                "outcome": "FAILED",
+                "provider_call_status": provider_call_status,
+                **({"reason_code": "CALL_BUDGET_EXHAUSTED"} if budget_error is not None else {}),
+                "initial_response_received": True,
+                "exception_type": type(error).__name__,
+                "field_errors": _authoring_skill_field_errors(error, slot, repaired_turn.structured_output if repaired_turn is not None and isinstance(repaired_turn.structured_output, Mapping) else None) if repaired_turn is not None else [],
+                "creative_context_trace": _creative_context_trace(prompt.authoring_payload),
+                **artifact,
+            })
+            if budget_error is not None:
+                raise budget_error from None
             raise WebApplicationError("COMBAT_AUTHORING_SKILL_PROPOSAL_FAILED", "技能提案及一次自动纠错均未通过校验；草稿未修改。请查看具体字段。", status_code=422, stage="skill_mechanics", retryable=False,
-                                      details={"field_errors": _authoring_skill_field_errors(error, slot), "max_provider_calls": 2}) from None
+                                      details={"field_errors": _authoring_skill_field_errors(error, slot, repaired_turn.structured_output if isinstance(repaired_turn.structured_output, Mapping) else None), "max_provider_calls": 2}) from None
         audit = _stage_invocation_audit("authoring_skill", repaired_turn.invocation, provider=provider.route.provider_id, model=provider.route.model_id, response_contract=prompt.response_format, output_token_budget=COMPACT_OUTPUT_TOKEN_BUDGETS["skill_mechanics"], outcome="SUCCEEDED")
         audit["target_slot"] = slot
         extracted = extract_authoring_draft({"skills": {slot: proposal.skill.model_dump(mode="json")}}, run.run_id)
@@ -7839,19 +14443,39 @@ class CombatSkillKitDesignerApplication:
         audit["expected_revision"] = draft["revision"]
         audit["proposal_payload"] = skill_payload
         audit["proposal_ir"] = proposal.model_dump(mode="json")
+        dependency_draft = CombatAuthoringDraftV1.model_validate(draft["draft"])
+        revision_dependency_context = prompt.authoring_payload.get(
+            "revision_dependency_context", {}
+        )
+        scope_conflicts = _v6_skill_shared_dependency_conflicts(
+            dependency_draft,
+            slot,
+            AuthoringDraftSkill.model_validate(skill_payload),
+        )
+        audit["revision_dependency_context"] = copy.deepcopy(
+            revision_dependency_context
+        )
+        audit["scope_conflicts"] = copy.deepcopy(scope_conflicts)
         if proposal.source_intent is not None:
             audit["proposal_ir"]["source_intent_ir"] = copy.deepcopy(dict(proposal.source_intent))
             audit["proposal_state_definitions"] = [state.model_dump(mode="json") for state in proposal.state_definitions]
             audit["proposal_mechanic_program"] = proposal.mechanic_program.model_dump(mode="json") if proposal.mechanic_program is not None else None
         audit["creative_context_trace"] = _creative_context_trace(prompt.authoring_payload)
         prior_skill = draft.get("draft", {}).get("skills", {}).get(slot)
-        if isinstance(prior_skill, Mapping):
+        if revision_scope:
+            audit["proposal_before_payload"] = copy.deepcopy(prior_skill)
+        elif isinstance(prior_skill, Mapping):
             before_skill = extract_authoring_draft({"skills": {slot: prior_skill}}, run.run_id).skills[slot]
             audit["proposal_before_payload"] = before_skill.model_dump(mode="json")
         else:
             audit["proposal_before_payload"] = {"name": "", "description": "", "trigger": "", "actions": []}
+        if revision_scope:
+            audit.update(revision_scope)
+            audit["attempt_id"] = attempt_id
+            audit["run_id"] = run.run_id
+            audit["typed_text_review"] = _new_v6_skill_typed_review(run.run_id, audit)
         self._finish_authoring_skill_attempt(run.run_id, attempt_id, audit)
-        return {"attempt_id": attempt_id, "request_id": request_id, "slot": slot, "expected_revision": draft["revision"], "skill": skill_payload, "provider_call_count": 2, "status": "REVIEW_REQUIRED"}
+        return {"attempt_id": attempt_id, "request_id": request_id, "slot": slot, "expected_revision": draft["revision"], "skill": skill_payload, "scope_conflicts": scope_conflicts, "provider_call_count": 2, "status": "REVIEW_REQUIRED", **_skill_revision_review_fields({**audit, **revision_scope})}
 
     def propose_authoring_numeric(self, run_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Propose numbers and constellations from the saved draft without compiling AST."""
@@ -7925,6 +14549,36 @@ class CombatSkillKitDesignerApplication:
             raise _request_error("只补全缺失内容的请求不能指定单个数值或命座。")
         if redesign_existing and (proposal_scope not in {"constellations", "numbers"} or completion_only):
             raise _request_error("完整重设计只能用于数值或六命座提案范围。")
+        proposes_constellations = (
+            proposal_scope == "constellations"
+            or target_constellation_id is not None
+            or candidate_parent_attempt_id is not None
+            or (proposal_scope == "all" and target_authoring_id is None and not is_numeric_target_repair)
+        )
+        # INVARIANT: VNext's guided C1–C6 order must also hold for direct API callers.
+        unresolved_mechanics = draft.get("mechanic_recovery_sources", [])
+        if (
+            _PRODUCT_WORKBENCH_SCOPE in run.scope
+            and proposes_constellations
+            and unresolved_mechanics
+        ):
+            source_ids = [
+                item.get("source_id")
+                for item in unresolved_mechanics
+                if isinstance(item, Mapping) and isinstance(item.get("source_id"), str)
+            ]
+            raise WebApplicationError(
+                "COMBAT_AUTHORING_MECHANICS_REQUIRED",
+                f"仍有 {len(unresolved_mechanics)} 个机制来源未结构化审核；请先接受并保存这些机制后再生成 C1–C6。没有调用模型。",
+                status_code=409,
+                stage="constellations",
+                retryable=False,
+                details={
+                    "unresolved_source_ids": source_ids,
+                    "expected_revision": draft["revision"],
+                    "provider_call_count": 0,
+                },
+            )
         repair_catalog = None
         if is_numeric_target_repair:
             repair_catalog = build_authoring_numeric_catalog(
@@ -8399,6 +15053,31 @@ class CombatSkillKitDesignerApplication:
             + design_basis_contract
             + f"{scope_instruction}"
         )
+        mechanism_reference_catalog = reference_catalog.prompt_value()
+        if proposal_scope == "constellations" or target_constellation_id is not None:
+            scoped_constellation_ids = (
+                {target_constellation_id}
+                if target_constellation_id is not None
+                else set()
+                if redesign_existing
+                else None
+            )
+            if scoped_constellation_ids is not None:
+                # WHY: a scoped constellation edit must not expose unrelated
+                # constellation effects as examples; a full redesign must not
+                # inherit the old set as hidden prompt guidance. Skill and State
+                # objects remain available as the actual design references.
+                mechanism_reference_catalog["objects"] = [
+                    item for item in mechanism_reference_catalog["objects"]
+                    if item.get("type") != "constellation"
+                    or item.get("id") in scoped_constellation_ids
+                ]
+                for collection_name in ("targets", "unresolved_targets"):
+                    mechanism_reference_catalog[collection_name] = [
+                        item for item in mechanism_reference_catalog[collection_name]
+                        if not item.get("constellation_id")
+                        or item.get("constellation_id") in scoped_constellation_ids
+                    ]
         prompt = AgentPrompt(
             system_contract=_with_combat_generation_quality_contract(numeric_system_contract),
             character=_combat_designer_character_view(run.character_id, run.base_kit["display_name"]),
@@ -8463,7 +15142,7 @@ class CombatSkillKitDesignerApplication:
                 "existing_authoring_ids": sorted(current_numeric_ids),
                 "available_constellation_ids": sorted(current_constellation_ids),
                 "required_numeric_coverage": numeric_coverage_contract,
-                "mechanism_reference_catalog": reference_catalog.prompt_value(),
+                "mechanism_reference_catalog": mechanism_reference_catalog,
                 "reference_repair": reference_repair_context,
                 "existing_draft": _authoring_constellation_context_draft(
                     draft["draft"],
@@ -8482,7 +15161,16 @@ class CombatSkillKitDesignerApplication:
         proposal = None
         design_basis = None
         try:
-            with default_invocation_context(budget_seconds=90.0):
+            with default_invocation_context(
+                budget_seconds=90.0,
+                transport_budget=_RunProviderTransportBudget(
+                    self,
+                    run_id,
+                    "authoring_constellation"
+                    if proposal_scope == "constellations"
+                    else "authoring_numeric",
+                ),
+            ):
                 turn = model.generate(prompt)
             if numeric_response_format == COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2:
                 proposal_response = CombatAuthoringNumericProposalIRV2.model_validate(turn.structured_output)
@@ -8601,8 +15289,34 @@ class CombatSkillKitDesignerApplication:
                         },
                     )
         except Exception as error:
-            artifact = self._save_stage_response_artifact(run, "numeric_constellations", numeric_response_format, structured_output=getattr(turn, "structured_output", None), raw_response=getattr(turn, "text", None) if turn is not None else getattr(error, "private_raw_response", None))
-            validation_reason = _authoring_numeric_error_code(error)
+            budget_error = (
+                self._provider_budget_exhausted_error(
+                    run_id,
+                    "authoring_constellation"
+                    if proposal_scope == "constellations"
+                    else "authoring_numeric",
+                    error,
+                )
+                if isinstance(error, ModelCallBudgetExhaustedError)
+                else None
+            )
+            provider_call_status = (
+                budget_error.details["provider_call_status"]
+                if budget_error is not None
+                else "RESPONSE_RECEIVED" if turn is not None else "UNKNOWN"
+            )
+            artifact = {} if budget_error is not None else self._save_stage_response_artifact(
+                run,
+                "numeric_constellations",
+                numeric_response_format,
+                structured_output=getattr(turn, "structured_output", None),
+                raw_response=getattr(turn, "text", None) if turn is not None else getattr(error, "private_raw_response", None),
+            )
+            validation_reason = (
+                "CALL_BUDGET_EXHAUSTED"
+                if budget_error is not None
+                else _authoring_numeric_error_code(error)
+            )
             error_details = error.safe_details if isinstance(error, _AuthoringNumericProposalError) else {}
             failed_body = {}
             if (proposal_scope == 'numbers' or is_numeric_target_repair) and proposal is not None and not proposal.constellations and not proposal.rotations:
@@ -8616,7 +15330,9 @@ class CombatSkillKitDesignerApplication:
                                'proposal_before_payload': copy.deepcopy(draft['draft'].get('numeric') or {'values': [], 'constellations': [], 'rotations': []})}
                 if design_basis is not None:
                     failed_body['proposal_design_basis'] = design_basis
-            self._finish_authoring_skill_attempt(run_id, attempt_id, {"outcome": "FAILED", "provider_call_status": "RESPONSE_RECEIVED" if turn is not None else "UNKNOWN", "exception_type": type(error).__name__, "reason_code": validation_reason, "creative_context_trace": context_trace, "numeric_reference_source_digest": reference_digest, "field_errors": error_details.get("field_errors", []), **failed_body, **artifact})
+            self._finish_authoring_skill_attempt(run_id, attempt_id, {"outcome": "FAILED", "provider_call_status": provider_call_status, "exception_type": type(error).__name__, "reason_code": validation_reason, "creative_context_trace": context_trace, "numeric_reference_source_digest": reference_digest, "field_errors": error_details.get("field_errors", []), **failed_body, **artifact})
+            if budget_error is not None:
+                raise budget_error from None
             if failed_body:
                 error_details = {**error_details, 'numeric_proposal': self.get_ai_generation_run(run_id)['authoring_numeric_proposal']}
             message = _authoring_numeric_user_message(error, validation_reason)
@@ -9275,7 +15991,18 @@ class CombatSkillKitDesignerApplication:
 
     def get_draft(self, draft_id: str) -> dict[str, Any]:
         with PersistenceUnitOfWork(self.database_path) as unit:
-            record = unit.combat_skillkit_drafts.get(draft_id)
+            try:
+                record = unit.combat_skillkit_drafts.get(draft_id)
+            except PersistenceRecordNotFoundError:
+                # NOTE: 缺失草稿是正常的「没有这份记录」，不是内部错误。
+                # 未捕获时它会冒泡到 Web 全局异常处理器并返回 500。
+                raise WebApplicationError(
+                    "COMBAT_SKILLKIT_DRAFT_NOT_FOUND",
+                    "没有找到这份 SkillKit 草稿。",
+                    status_code=404,
+                    stage="combat_skillkit_draft",
+                    retryable=False,
+                ) from None
         if record.schema_version != COMBAT_SKILLKIT_V2:
             raise WebApplicationError(
                 "COMBAT_SKILLKIT_DRAFT_NOT_FOUND",
@@ -9355,6 +16082,15 @@ class CombatSkillKitDesignerApplication:
                     payload=kit.model_dump(mode="json"),
                     source_fingerprint=source_fingerprint,
                 )
+        except PersistenceRecordNotFoundError:
+            # NOTE: 与 get_draft 同一契约：缺失草稿是 404，不是内部错误。
+            raise WebApplicationError(
+                "COMBAT_SKILLKIT_DRAFT_NOT_FOUND",
+                "没有找到这份 SkillKit 草稿。",
+                status_code=404,
+                stage="combat_skillkit_draft",
+                retryable=False,
+            ) from None
         except PersistenceWriteConflictError:
             raise _conflict_error("草稿已被其他编辑更新，请重新载入并检查修改差异。") from None
         return _draft_payload(record)
@@ -9405,7 +16141,7 @@ class CombatSkillKitDesignerApplication:
         except (ValidationError, TypeError, ValueError):
             raise _conflict_error("Runtime 候选的创作来源已失效；请重新完成创作定稿和编译。") from None
         expected_gaps = _authoring_runtime_gaps(draft)
-        expected_gap_digest = _content_sha256(expected_gaps) if expected_gaps else None
+        expected_gap_digest = _authoring_runtime_gap_digest(expected_gaps)
         if (
             draft.finalization.content_digest != _content_sha256(_authoring_canon_snapshot(draft))
             or draft.finalization.runtime_gap_acknowledgement_digest != expected_gap_digest
@@ -9416,7 +16152,8 @@ class CombatSkillKitDesignerApplication:
                 "创作定稿已修改或 Runtime GAP 确认已失效；旧候选与验证证据不能用于当前设计。"
             )
 
-    def evaluate(self, kit_payload: Any, *, draft_id: str | None = None, expected_revision: int | None = None) -> dict[str, Any]:
+    def evaluate(self, kit_payload: Any) -> dict[str, Any]:
+        """Preview deterministic checks without persisting the result or draft."""
         kit = _validate_kit(kit_payload)
         self._assert_authoring_runtime_source_current(kit)
         evaluation = evaluate_combat_skillkit(kit)
@@ -9470,26 +16207,42 @@ class CombatSkillKitDesignerApplication:
             "human_review_state": "REVIEW_REQUIRED",
             "mechanism_verification": evaluation["mechanism_verification"],
         }
-        if draft_id is not None:
-            if not isinstance(expected_revision, int) or isinstance(expected_revision, bool):
-                raise _request_error("expected_revision 必须是整数。")
-            try:
-                with PersistenceUnitOfWork(self.database_path) as unit:
-                    record = unit.combat_skillkit_drafts.get(draft_id)
-                    if record.revision != expected_revision:
-                        raise _conflict_error("草稿已被其他编辑更新，请重新载入。")
-                    updated = unit.combat_skillkit_drafts.update(
-                        draft_id, expected_revision, payload=updated_payload,
-                        source_fingerprint=record.source_fingerprint,
-                    )
-                    record = unit.combat_skillkit_drafts.save_review(
-                        draft_id, updated.revision, review=evaluation,
-                        review_state=evaluation["review_state"],
-                    )
-            except PersistenceWriteConflictError:
-                raise _conflict_error("草稿已被其他编辑更新，请重新载入并检查修改差异。") from None
-            evaluation["draft"] = _draft_payload(record)
         evaluation["kit"] = updated_payload
+        return evaluation
+
+    def persist_review(self, draft_id: str, expected_revision: Any) -> dict[str, Any]:
+        """Save a formal deterministic review for the exact persisted draft revision."""
+
+        if not isinstance(expected_revision, int) or isinstance(expected_revision, bool):
+            raise _request_error("expected_revision 必须是整数。")
+
+        try:
+            with PersistenceUnitOfWork(self.database_path) as unit:
+                record = unit.combat_skillkit_drafts.get(draft_id)
+                if record.revision != expected_revision:
+                    raise _conflict_error("草稿已被其他编辑更新，请重新载入。")
+
+                evaluation = self.evaluate(record.payload)
+                reviewed_record = unit.combat_skillkit_drafts.save_review(
+                    draft_id,
+                    expected_revision,
+                    payload=evaluation["kit"],
+                    review=evaluation,
+                    review_state=evaluation["review_state"],
+                )
+        except PersistenceRecordNotFoundError:
+            # NOTE: 与 get_draft 同一契约：缺失草稿是 404，不是内部错误。
+            raise WebApplicationError(
+                "COMBAT_SKILLKIT_DRAFT_NOT_FOUND",
+                "没有找到这份 SkillKit 草稿。",
+                status_code=404,
+                stage="combat_skillkit_draft",
+                retryable=False,
+            ) from None
+        except PersistenceWriteConflictError:
+            raise _conflict_error("草稿已被其他编辑更新，请重新载入并检查修改差异。") from None
+
+        evaluation["draft"] = _draft_payload(reviewed_record)
         return evaluation
 
     def simulate(self, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -9553,6 +16306,18 @@ class CombatSkillKitDesignerApplication:
         }
 
     def generate_with_ai(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if self.generation_mode == "live":
+            # INVARIANT: real Combat Designer generation must have a persisted
+            # Generation Run so each HTTP transport can reserve its shared
+            # six-attempt budget before dispatch. This legacy synchronous route
+            # has no Run identity and cannot safely participate in that cap.
+            raise WebApplicationError(
+                "COMBAT_SKILLKIT_GENERATION_RUN_REQUIRED",
+                "实时技能生成需要使用带持久化传输预算的 V6 Generation Run；本次没有调用模型或修改草稿。",
+                status_code=409,
+                stage="ai_configuration",
+                retryable=False,
+            )
         scope = payload.get("scope")
         if isinstance(scope, list) and "all" in scope:
             return self._generate_full_skillkit_synchronously(payload)
@@ -10139,6 +16904,80 @@ class CombatSkillKitDesignerApplication:
                 stage="ai_configuration", retryable=False,
             ) from None
 
+    def provider_budget_status(self) -> dict[str, Any]:
+        """Report the enforced Run transport cap and safe skill route readiness."""
+
+        configuration = None
+        configuration_error = None
+        if self.generation_mode == "live" and self.live_provider_resolver is not None:
+            try:
+                configuration = self._provider_configuration()
+            except WebApplicationError as error:
+                configuration_error = error.code
+
+        route = getattr(configuration, "route", None)
+        provider = getattr(route, "provider_id", DEEPSEEK_OFFICIAL_PROVIDER_ID)
+        model = getattr(route, "model_id", DEEPSEEK_OFFICIAL_MODEL_ID)
+        identity_matches = isinstance(provider, str) and bool(provider) and isinstance(model, str) and bool(model)
+        return {
+            "schema_version": "combat-provider-budget-status/1.0",
+            "guard_version": _PROVIDER_TRANSPORT_BUDGET_SCHEMA,
+            "guard_enabled": True,
+            "ready": (
+                self.generation_mode != "offline"
+                and configuration is not None
+                and identity_matches
+            ),
+            "provider": provider,
+            "model": model,
+            "configuration_error": configuration_error,
+            "max_transport_attempts": _MAX_PROVIDER_TRANSPORT_ATTEMPTS_PER_RUN,
+            "max_attempts_per_logical_call": 3,
+            "stage_b_max_auto_repairs": 1,
+            "output_token_budgets": {
+                "stage_a": COMPACT_OUTPUT_TOKEN_BUDGETS["core_concept"],
+                "stage_b_mechanics": COMPACT_OUTPUT_TOKEN_BUDGETS["skill_mechanics"],
+                "stage_b_initial_values": COMPACT_OUTPUT_TOKEN_BUDGETS["initial_numeric_design"],
+                "stage_c": COMPACT_OUTPUT_TOKEN_BUDGETS["numeric_constellations"],
+            },
+            "cost_estimate": "UNKNOWN",
+        }
+
+    def _provider_budget_exhausted_error(
+        self,
+        run_id: str,
+        stage: str,
+        error: ModelCallBudgetExhaustedError,
+    ) -> WebApplicationError:
+        """Expose a pre-dispatch budget block without implying another send."""
+
+        invocation = error.audit
+        attempts = invocation.attempts if invocation is not None else ()
+        last_attempt = attempts[-1] if attempts else None
+        provider_call_status = (
+            _provider_call_status(invocation, last_attempt)
+            if last_attempt is not None
+            else "NOT_CALLED"
+        )
+        run = self._load_generation_run(run_id)
+        return WebApplicationError(
+            "CALL_BUDGET_EXHAUSTED",
+            "当前 Generation Run 的 Provider 传输预算已用完；被阻断的请求没有发送，已发生的尝试记录仍保留。",
+            status_code=409,
+            stage=stage,
+            retryable=False,
+            details={
+                "reason_code": "CALL_BUDGET_EXHAUSTED",
+                "provider_call_status": provider_call_status,
+                "blocked_transport_attempt_dispatched": False,
+                "attempts_before_block": len(attempts),
+                "provider_transport_budget": _provider_transport_budget_projection(
+                    run.audits
+                ),
+                "provider_usage": _generation_provider_usage(run.audits),
+            },
+        )
+
     def _build_model(self, provider_configuration):
         if self.model_factory is not None:
             return self.model_factory(provider_configuration)
@@ -10146,17 +16985,24 @@ class CombatSkillKitDesignerApplication:
         environment["NPC_AGENT_MODEL"] = "live"
         environment["NPC_LLM_PROVIDER"] = provider_configuration.route.provider_id
         environment["NPC_LLM_MODEL"] = provider_configuration.route.model_id
-        # WHY: A four-phase run has only three provider-call phases. The
-        # shared factory may inherit NPC retry defaults, so this operation fixes
-        # transport retries at zero without changing other Web consumers.
+        # WHY: A v5 legacy-full run has four bounded provider stages; historical
+        # v3/v4 runs retain three. The shared factory may inherit NPC retry
+        # defaults, so this operation fixes transport retries at zero without
+        # changing other Web consumers.
         environment["NPC_LLM_MAX_RETRIES"] = "0"
+        if provider_configuration.route.provider_id == DEEPSEEK_OFFICIAL_PROVIDER_ID:
+            # Use the route's verified direct profile rather than generic Web
+            # transport/capability overrides that may belong to another provider.
+            environment.pop("NPC_LLM_BASE_URL", None)
+            environment.pop("NPC_LLM_TRANSPORT", None)
+            environment.pop("NPC_LLM_STRUCTURED_OUTPUT", None)
         if provider_configuration.route.base_url:
             environment["NPC_LLM_BASE_URL"] = provider_configuration.route.base_url
         try:
             return character_model_from_environment(
                 environment,
                 mode_override="live",
-                operation="character_generation",
+                operation=provider_configuration.route.operation,
                 runtime_route=provider_configuration.route,
                 api_key_override=provider_configuration.api_key,
             )
@@ -10423,12 +17269,16 @@ def _source_context_changes(
     return []
 
 
-def _authoring_skill_field_errors(error: Exception, slot: str) -> list[dict[str, Any]]:
+def _authoring_skill_field_errors(
+    error: Exception,
+    slot: str,
+    response_payload: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     """Expose field/rule diagnostics without copying private skill text or inputs."""
     if isinstance(error, CreativeIRValidationError):
         if "field_errors" in error.details:
             return error.details["field_errors"]
-        return _safe_creative_ir_field_errors(error, None)
+        return _safe_creative_ir_field_errors(error, response_payload)
     if isinstance(error, ValidationError):
         errors = []
         for issue in error.errors(include_input=False)[:16]:
@@ -10467,6 +17317,8 @@ def _authoring_skill_intent_repair_feedback(
     local_contract: Mapping[str, Any],
     available_state_paths: list[Mapping[str, Any]],
     blocked_state_paths: list[Mapping[str, Any]],
+    *,
+    existing_state_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Give bounded correction choices using semantic fields, never runtime IDs."""
 
@@ -10539,6 +17391,12 @@ def _authoring_skill_intent_repair_feedback(
             item["available_state_creation_paths"] = available_state_paths
             item["blocked_state_creation_paths"] = blocked_state_paths
             item["scope_preserving_repair"] = "保留有效效果；只能引用带 state namespace 的实际状态。没有合法创建来源时，重设计受影响效果，不能造一个 Resource/State ID 或空引用。"
+        if code == "MECHANIC_STATE_ID_DUPLICATE":
+            item["existing_state_ids"] = sorted(existing_state_ids or set())
+            item["scope_preserving_repair"] = (
+                "该 State ID 已在当前 Draft 定义，不得重复写入 state_definitions。"
+                "删除重复声明并通过现有 StateReference 复用已保存状态；只有确需新状态且设计了真实来源时才可使用未占用 ID，不能编造或重命名共享状态。"
+            )
         action_needs_event_binding = (
             isinstance(action, Mapping)
             and action.get("kind") == "damage"
@@ -10714,11 +17572,13 @@ def _saved_authoring_mechanic_context(
         if authoring_skill_mechanic_status(saved_skill) == "CURRENT":
             verified_skills[saved_slot] = saved_skill.typed_mechanic
     if persisted.typed_states is not None:
-        states = (
-            list(persisted.typed_states)
-            if authoring_states_binding_fingerprint(persisted) == persisted.typed_states_binding_fingerprint
-            else []
-        )
+        if authoring_states_binding_fingerprint(persisted) == persisted.typed_states_binding_fingerprint:
+            states = list(persisted.typed_states)
+        else:
+            # A stale persisted binding cannot be restored from a linked
+            # artifact; only legacy drafts with no typed-state field may use
+            # the exact-projection recovery path above.
+            states = []
     concept = concept_ir_from_payload(saved["core_concept"])
     resource_ids = {resource.resource_id for resource in concept.resources}
     namespace_conflicts = sorted({state.state_id for state in states}.intersection(resource_ids))
@@ -10909,14 +17769,7 @@ def _append_reactive_damage_review_text(
     reactive_items = skill.get("reactive_damage") if isinstance(skill, Mapping) else None
     if not isinstance(reactive_items, list):
         return result
-    slot_labels = {
-        "basic_attack": "普通攻击",
-        "passive": "被动",
-        "e": "E",
-        "q": "Q",
-        "support": "Support",
-        "r": "R",
-    }
+    slot_labels = COMBAT_SKILLKIT_SLOT_LABELS
     target_labels = {
         "self": "自身",
         "enemy": "当前敌人",
@@ -11026,7 +17879,7 @@ def _translate_intent_field_errors(
     concept: Any,
     state_ids: set[str],
 ) -> list[dict[str, Any]]:
-    fields = _authoring_skill_field_errors(error, slot)
+    fields = _authoring_skill_field_errors(error, slot, source_intent)
     resources = {item.resource_id for item in concept.resources}
     translated = []
     for item in fields:
@@ -11247,6 +18100,27 @@ def _validate_authoring_skill_proposal(
     return _ValidatedAuthoringSkillProposal(compiled=validated)
 
 
+def _support_switch_contract_issues(support: SkillMechanicIRV2) -> list[dict[str, str]]:
+    """Use the same Support trigger requirements in Stage B repair and skill revision."""
+    issues = []
+    if support.input_type != "support_switch":
+        issues.append({
+            "field_path": "skills.support.input_type",
+            "error_type": "support_trigger_contract",
+            "rule_code": "SUPPORT_SWITCH_INPUT_REQUIRED",
+            "message": "Support 必须由支援切入身份触发，不能与普通换人或属性反应混为一类。",
+        })
+    actions = [*support.actions, *(action for mode in support.modes for action in mode.actions)]
+    if not any(action.machine_event == "legal_support_switch" for action in actions):
+        issues.append({
+            "field_path": "skills.support.actions",
+            "error_type": "support_trigger_contract",
+            "rule_code": "SUPPORT_LEGAL_SWITCH_EVENT_REQUIRED",
+            "message": "Support 至少需要一个合法支援切换事件；普通换人和反应事件不会替代它。",
+        })
+    return issues
+
+
 def _validate_legacy_authoring_skill_proposal(run: Any, draft: Mapping[str, Any], slot: str, payload: Any, *, saved_mechanics: SimpleNamespace | None = None) -> CombatAuthoringSkillIRV1:
     """Collect independent shape/semantic errors before the one bounded correction.
 
@@ -11261,6 +18135,8 @@ def _validate_legacy_authoring_skill_proposal(run: Any, draft: Mapping[str, Any]
         proposal = CombatAuthoringSkillIRV1.model_validate(payload)
     except ValidationError as error:
         errors.extend(_authoring_skill_field_errors(error, slot))
+    if proposal is not None and slot == "support" and _is_v6_unified_run(run):
+        errors.extend(_support_switch_contract_issues(proposal.skill))
     raw = payload if isinstance(payload, Mapping) else {}
     if raw.get("slot") != slot:
         errors.append({"field_path": "slot", "rule_code": "TARGET_SLOT_MISMATCH", "message": "不能返回其他技能槽。"})
@@ -11524,6 +18400,172 @@ def _creative_context_status(
     }
 
 
+def _explicit_rejected_skill_names(audit: Mapping[str, Any]) -> list[str]:
+    """Return names that the user explicitly rejected in a skill-name review."""
+
+    rejected: list[str] = []
+    saved_rejections = audit.get("rejected_names")
+    if isinstance(saved_rejections, Mapping):
+        for values in saved_rejections.values():
+            if isinstance(values, list):
+                rejected.extend(
+                    value for value in values if isinstance(value, str) and value.strip()
+                )
+
+    if audit.get("proposal_rejected") is True:
+        proposal = audit.get("proposal_payload")
+        proposal = proposal if isinstance(proposal, Mapping) else {}
+        items = proposal.get("items")
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, Mapping):
+                    continue
+                candidates = item.get("candidates")
+                if not isinstance(candidates, list):
+                    continue
+                rejected.extend(
+                    candidate["name"]
+                    for candidate in candidates
+                    if isinstance(candidate, Mapping)
+                    and isinstance(candidate.get("name"), str)
+                    and candidate["name"].strip()
+                )
+    return list(dict.fromkeys(name.strip() for name in rejected))[:12]
+
+
+def _design_first_reviewed_text_changes(
+    original: str,
+    reviewed: str,
+    *,
+    max_changes: int = 4,
+    max_characters: int = 1200,
+) -> list[dict[str, str]]:
+    """Extract only user-edited Markdown hunks without interpreting their meaning."""
+
+    original_lines = original.splitlines()
+    reviewed_lines = reviewed.splitlines()
+    matcher = difflib.SequenceMatcher(
+        a=original_lines,
+        b=reviewed_lines,
+        autojunk=False,
+    )
+    changes: list[dict[str, str]] = []
+    current_size = 0
+    for operation, first_start, first_end, second_start, second_end in matcher.get_opcodes():
+        if operation == "equal":
+            continue
+        original_text = "\n".join(original_lines[first_start:first_end]).strip()
+        reviewed_text = "\n".join(reviewed_lines[second_start:second_end]).strip()
+        if not original_text and not reviewed_text:
+            continue
+        change = {
+            "operation": operation,
+            "original_text": original_text,
+            "user_reviewed_text": reviewed_text,
+        }
+        serialized_size = len(json.dumps(change, ensure_ascii=False))
+        if current_size + serialized_size > max_characters:
+            break
+        changes.append(change)
+        current_size += serialized_size
+        if len(changes) >= max_changes:
+            break
+    return changes
+
+
+def _design_first_draft_reference(
+    draft: Mapping[str, Any],
+    *,
+    current_brief: str,
+) -> dict[str, Any]:
+    """Project a saved Draft into bounded prose context, excluding machine IR."""
+
+    truncated_fields: list[str] = []
+
+    def bounded_text(value: Any, *, field: str, limit: int) -> str | None:
+        if not isinstance(value, str) or not value.strip():
+            return None
+        text = value.strip()
+        if len(text) <= limit:
+            return text
+        truncated_fields.append(field)
+        return text[:limit].rstrip() + "…"
+
+    saved_brief = draft.get("creative_brief")
+    if isinstance(saved_brief, str) and current_brief and saved_brief.startswith(current_brief):
+        saved_brief = saved_brief[len(current_brief):].strip()
+    saved_text = bounded_text(
+        saved_brief,
+        field="creative_brief_reference",
+        limit=1600,
+    )
+
+    identity = draft.get("combat_identity")
+    identity = identity if isinstance(identity, Mapping) else {}
+    skills = draft.get("skills")
+    skills = skills if isinstance(skills, Mapping) else {}
+    skill_references: dict[str, dict[str, Any]] = {}
+    for slot in COMBAT_SKILLKIT_SLOT_LABELS:
+        skill = skills.get(slot)
+        if not isinstance(skill, Mapping):
+            continue
+        summary = {
+            key: text
+            for key, value, limit in (
+                ("name", skill.get("name"), 40),
+                ("description", skill.get("description"), 90),
+                ("trigger", skill.get("trigger"), 70),
+            )
+            if (text := bounded_text(value, field=f"skills.{slot}.{key}", limit=limit))
+        }
+        actions = skill.get("actions")
+        if isinstance(actions, list):
+            action_summaries = [
+                text
+                for index, value in enumerate(actions[:2])
+                if (text := bounded_text(
+                    value,
+                    field=f"skills.{slot}.actions[{index}]",
+                    limit=60,
+                ))
+            ]
+            if action_summaries:
+                summary["actions"] = action_summaries
+        if summary:
+            skill_references[slot] = summary
+
+    notes = draft.get("mechanism_notes")
+    notes = notes if isinstance(notes, list) else []
+    note_references = [
+        text
+        for index, value in enumerate(notes[:6])
+        if (text := bounded_text(value, field=f"mechanism_notes[{index}]", limit=120))
+    ]
+    states = draft.get("states")
+    states = states if isinstance(states, list) else []
+    state_references = [
+        text
+        for index, value in enumerate(states[:6])
+        if (text := bounded_text(value, field=f"states[{index}]", limit=80))
+    ]
+
+    return {
+        "character_name": draft.get("character_name"),
+        "creative_brief_reference": saved_text,
+        "combat_identity": {
+            field: identity[field]
+            for field in ("element", "combat_profession", "team_role")
+            if isinstance(identity.get(field), str)
+        },
+        "skills": skill_references,
+        "mechanism_notes": note_references,
+        "states": state_references,
+        "r_status": draft.get("r_status"),
+        "truncated_fields": truncated_fields,
+        "authority": "USER_SAVED_REFERENCE_NOT_CANON_OR_AUTOMATICALLY_FROZEN",
+    }
+
+
 def _creative_context_trace(authoring_payload: Any) -> dict[str, Any]:
     """Persist provenance metadata without copying sensitive profile text."""
 
@@ -11591,6 +18633,23 @@ def _confirmed_identity(base_kit: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _canon_skillkit_status(base_kit: Mapping[str, Any]) -> dict[str, str]:
+    """Expose recorded Canon lifecycle fields without inferring approval."""
+
+    metadata = base_kit.get("validation_metadata")
+    metadata = metadata if isinstance(metadata, Mapping) else {}
+    return {
+        field: metadata.get(field)
+        if isinstance(metadata.get(field), str) and metadata.get(field)
+        else "UNKNOWN"
+        for field in (
+            "authoring_status",
+            "review_state",
+            "runtime_validation_status",
+        )
+    }
+
+
 def _compact_kit_for_stage_a(kit: Mapping[str, Any]) -> dict[str, Any]:
     skills = kit.get("skills") if isinstance(kit.get("skills"), Mapping) else {}
     names: dict[str, Any] = {}
@@ -11605,18 +18664,53 @@ def _compact_kit_for_stage_a(kit: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _concept_digest(concept: CombatSkillKitConceptIRV1 | CombatSkillKitConceptIRV2) -> dict[str, Any]:
+    """Project a Stage A concept into the Stage B/C authoring payload.
+
+    IMPORTANT: this is the only channel through which Stage B learns the approved
+    design intent, so it must not silently drop design-bearing fields. Everything
+    that decides what the mechanic means is carried over:
+
+    - ``core_mechanic`` keeps its rule, trigger, payoff and limitation, plus the
+      V2 ``mechanic_features`` that become verification obligations later.
+    - ``resources`` keeps ``purpose`` (why the resource exists) and
+      ``accumulates`` (whether it stacks or is overwritten). ``accumulates`` is
+      behavioural: Stage C only assigns a cap to an accumulating resource, so
+      dropping it here would make Stage B model a different economy than the one
+      Stage A approved.
+    - both rotations stay separate, and ``team_synergy`` keeps its own limitation.
+
+    Only ``schema_version`` is omitted: both stages select their own response
+    contract, and the presence of ``mechanic_features`` already distinguishes a
+    V2 mechanic from a V1 one.
+    """
     return {
         "combat_identity": concept.combat_identity.model_dump(mode="json"),
         "core_mechanic": concept.core_mechanic.model_dump(mode="json"),
         "resources": [
-            {"resource_id": item.resource_id, "name": item.name,
-             "gained_by_slots": item.gained_by_slots, "spent_by_slots": item.spent_by_slots}
+            {
+                "resource_id": item.resource_id,
+                "name": item.name,
+                "purpose": item.purpose,
+                "gained_by_slots": item.gained_by_slots,
+                "spent_by_slots": item.spent_by_slots,
+                "accumulates": item.accumulates,
+                "quantity_kind": getattr(item, "quantity_kind", "continuous"),
+            }
             for item in concept.resources
         ],
         "normal_rotation": list(concept.normal_rotation),
         "advanced_rotation": list(concept.advanced_rotation),
         "team_synergy": concept.team_synergy.model_dump(mode="json"),
         "design_tradeoffs": list(concept.design_tradeoffs),
+        # WHY: Stage B is where a decision becomes a real branch. Omitting it here
+        # leaves the model free to design any rotation, which is exactly how every
+        # concept collapsed onto the same action skeleton. V1 concepts have no
+        # such field, so the lookup stays tolerant.
+        "player_decision": (
+            concept.player_decision.model_dump(mode="json")
+            if getattr(concept, "player_decision", None) is not None
+            else None
+        ),
     }
 
 
@@ -11638,6 +18732,15 @@ def _skill_mechanics_digest(mechanics: CombatSkillKitMechanicIRV1 | CombatSkillK
                 result["condition_state_id"] = action.condition_state_id
         else:
             result["trigger_text"] = action.trigger
+        if getattr(action, "spend_policy", None) is not None:
+            result["spend_policy"] = action.spend_policy
+        if getattr(action, "receipt_ref", None) is not None:
+            result["receipt_ref"] = action.receipt_ref
+        if getattr(action, "minimum_spent_parameter_id", None) is not None:
+            result["minimum_spent_parameter_id"] = action.minimum_spent_parameter_id
+        dynamic_scaling = getattr(action, "dynamic_scaling", None)
+        if dynamic_scaling is not None:
+            result["dynamic_scaling"] = dynamic_scaling.model_dump(mode="json")
         return result
 
     return {
@@ -11665,8 +18768,10 @@ def _skill_mechanics_digest(mechanics: CombatSkillKitMechanicIRV1 | CombatSkillK
         "generic_mechanic_targets": (
             {
                 "schema_version": mechanics.mechanic_program.schema_version,
+                "dynamic_resource_scaling_version": mechanics.mechanic_program.dynamic_resource_scaling_version,
                 "parameter_targets": [
-                    {"parameter_id": item.parameter_id, "unit": item.unit, "growth_scaled": item.growth_scaled}
+                    {"parameter_id": item.parameter_id, "unit": item.unit,
+                     "purpose": item.purpose, "growth_scaled": item.growth_scaled}
                     for item in mechanics.mechanic_program.parameters
                 ],
                 "rules": [
@@ -11740,6 +18845,56 @@ def _effect_summary(value: Any) -> list[dict[str, Any]]:
     return result
 
 
+def _selected_exploration_direction(
+    record: Mapping[str, Any],
+) -> Mapping[str, Any] | None:
+    """Return the direction the exploration policy picked, as plain data.
+
+    The audit record keeps directions serialized, so the transfer check compares
+    against a mapping rather than a live ``MechanicDirection`` instance.
+    """
+
+    selected_id = record.get("selected_direction_id")
+    for item in record.get("directions") or []:
+        if isinstance(item, Mapping) and item.get("direction_id") == selected_id:
+            return item
+    return None
+
+
+def _apply_authoritative_direction(
+    concept: Any,
+    direction: Mapping[str, Any],
+    audit: dict[str, Any],
+) -> Any:
+    """Record the system-selected direction as authoritative metadata.
+
+    WHY: the direction is selected by the system, not proposed by the model, so a
+    missing or mismatched ``source_direction_id`` is a bookkeeping gap rather than
+    a creative one. The value is applied here, and the model's own declaration is
+    preserved in the audit so a reviewer can still see whether the model noticed
+    the constraint. A mismatch is never reported as a successful transfer.
+    """
+
+    selected_id = direction.get("direction_id")
+    decision = getattr(concept, "player_decision", None)
+    if not isinstance(selected_id, str) or decision is None:
+        return concept
+
+    declared = getattr(decision, "source_direction_id", None)
+    audit["decision_direction"] = {
+        "selected": selected_id,
+        "declared_by_model": declared,
+        "applied": selected_id,
+        "model_declaration_matches": declared == selected_id,
+        "source": "system_selected_direction",
+    }
+    if declared == selected_id:
+        return concept
+
+    patched_decision = decision.model_copy(update={"source_direction_id": selected_id})
+    return concept.model_copy(update={"player_decision": patched_decision})
+
+
 def _stage_invocation_audit(
     stage: str,
     invocation: ModelInvocationAudit | None,
@@ -11808,6 +18963,315 @@ def _provider_attempt_count(
             # same limit when an old run is read or explicitly resumed.
             count += 1
     return count
+
+
+def _find_provider_transport_budget(audits: Any) -> dict[str, Any] | None:
+    if not isinstance(audits, list):
+        return None
+    for audit in audits:
+        if (
+            isinstance(audit, dict)
+            and audit.get("stage") == "provider_transport_budget"
+            and audit.get("schema_version") == _PROVIDER_TRANSPORT_BUDGET_SCHEMA
+        ):
+            return audit
+    return None
+
+
+def _find_provider_transport_attempt(
+    budget: Mapping[str, Any] | None,
+    transport_attempt_id: str,
+) -> dict[str, Any] | None:
+    if not isinstance(budget, Mapping):
+        return None
+    attempts = budget.get("attempts")
+    if not isinstance(attempts, list):
+        return None
+    for attempt in attempts:
+        if (
+            isinstance(attempt, dict)
+            and attempt.get("transport_attempt_id") == transport_attempt_id
+        ):
+            return attempt
+    return None
+
+
+def _legacy_provider_transport_summary(
+    audits: Any,
+    error: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Conservatively carry old logical call audits into the new physical cap."""
+
+    count = 0
+    logical_count = 0
+    response_count = 0
+    unknown_count = 0
+    retry_count = 0
+    detail_complete = True
+    seen_logical_attempts: set[str] = set()
+    if isinstance(audits, list):
+        for audit in audits:
+            if (
+                not isinstance(audit, Mapping)
+                or audit.get("stage") == "provider_transport_budget"
+                or audit.get("provider_call_status") == "NOT_CALLED"
+            ):
+                continue
+            call_status = audit.get("provider_call_status")
+            attempt_id = audit.get("attempt_id")
+            if not isinstance(attempt_id, str) or not attempt_id:
+                if call_status not in {"RESPONSE_RECEIVED", "FAILED", "UNKNOWN"}:
+                    continue
+                detail_complete = False
+                logical_key = f"legacy-anonymous-{len(seen_logical_attempts)}"
+            else:
+                logical_key = attempt_id
+            seen_logical_attempts.add(logical_key)
+            attempt_count = audit.get("attempt_count")
+            retries = audit.get("retry_count")
+            attempt_count_valid = (
+                isinstance(attempt_count, int)
+                and not isinstance(attempt_count, bool)
+                and attempt_count > 0
+            )
+            retries_valid = (
+                isinstance(retries, int)
+                and not isinstance(retries, bool)
+                and retries >= 0
+            )
+            if attempt_count_valid and retries_valid:
+                count += max(attempt_count, retries + 1)
+                if attempt_count != retries + 1:
+                    detail_complete = False
+            elif attempt_count_valid:
+                count += attempt_count
+            elif retries_valid:
+                count += retries + 1
+            else:
+                count += 1
+                detail_complete = False
+            if retries_valid:
+                retry_count += retries
+            elif attempt_count_valid:
+                retry_count += max(0, attempt_count - 1)
+            if call_status == "RESPONSE_RECEIVED":
+                response_count += 1
+            elif call_status == "UNKNOWN":
+                unknown_count += attempt_count if attempt_count_valid else 1
+        logical_count = len(seen_logical_attempts)
+
+    if isinstance(error, Mapping):
+        details = error.get("details")
+        call_status = details.get("provider_call_status") if isinstance(details, Mapping) else None
+        if call_status in {"UNKNOWN", "RESPONSE_RECEIVED"} and count == 0:
+            count = 1
+            logical_count = 1
+            detail_complete = False
+            if call_status == "UNKNOWN":
+                unknown_count = 1
+            else:
+                response_count = 1
+
+    return {
+        "attempt_count": count,
+        "logical_call_count": logical_count,
+        "response_count": min(response_count, count),
+        "unknown_count": min(unknown_count, count),
+        "retry_count": retry_count,
+        "detail_complete": detail_complete,
+    }
+
+
+def _get_or_create_provider_transport_budget(
+    audits: list[dict[str, Any]],
+    error: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    current = _find_provider_transport_budget(audits)
+    if current is not None:
+        return current
+    legacy = _legacy_provider_transport_summary(audits, error)
+    budget: dict[str, Any] = {
+        "stage": "provider_transport_budget",
+        "schema_version": _PROVIDER_TRANSPORT_BUDGET_SCHEMA,
+        "limit": _MAX_PROVIDER_TRANSPORT_ATTEMPTS_PER_RUN,
+        "legacy_reserved_attempts": legacy["attempt_count"],
+        "legacy_logical_calls": legacy["logical_call_count"],
+        "legacy_response_count": legacy["response_count"],
+        "legacy_unknown_count": legacy["unknown_count"],
+        "legacy_retry_count": legacy["retry_count"],
+        "legacy_detail_complete": legacy["detail_complete"],
+        "attempts": [],
+        "blocked_attempts": [],
+    }
+    audits.append(budget)
+    return budget
+
+
+def _provider_transport_budget_used(budget: Mapping[str, Any]) -> int:
+    attempts = budget.get("attempts")
+    legacy = budget.get("legacy_reserved_attempts", 0)
+    explicit_count = len(attempts) if isinstance(attempts, list) else 0
+    legacy_count = legacy if isinstance(legacy, int) and not isinstance(legacy, bool) else 0
+    return max(0, legacy_count) + explicit_count
+
+
+def _provider_transport_budget_projection(audits: Any) -> dict[str, Any]:
+    budget = _find_provider_transport_budget(audits)
+    if budget is None:
+        legacy = _legacy_provider_transport_summary(audits)
+        used = legacy["attempt_count"]
+        return {
+            "schema_version": _PROVIDER_TRANSPORT_BUDGET_SCHEMA,
+            "limit": _MAX_PROVIDER_TRANSPORT_ATTEMPTS_PER_RUN,
+            "used": used,
+            "remaining": max(0, _MAX_PROVIDER_TRANSPORT_ATTEMPTS_PER_RUN - used),
+            "logical_calls": legacy["logical_call_count"],
+            "reservation_count": used,
+            "reserved": 0,
+            "dispatched": used,
+            "responses_received": legacy["response_count"],
+            "state_unknown": legacy["unknown_count"],
+            "blocked": 0,
+            "retries": legacy["retry_count"],
+            "legacy_detail_complete": legacy["detail_complete"],
+        }
+
+    attempts = budget.get("attempts")
+    attempts = attempts if isinstance(attempts, list) else []
+    legacy_reserved = budget.get("legacy_reserved_attempts", 0)
+    legacy_reserved = legacy_reserved if isinstance(legacy_reserved, int) else 0
+    legacy_responses = budget.get("legacy_response_count", 0)
+    legacy_responses = legacy_responses if isinstance(legacy_responses, int) else 0
+    legacy_unknown = budget.get("legacy_unknown_count", 0)
+    legacy_unknown = legacy_unknown if isinstance(legacy_unknown, int) else 0
+    legacy_retries = budget.get("legacy_retry_count", 0)
+    legacy_retries = legacy_retries if isinstance(legacy_retries, int) else 0
+    legacy_logical_calls = budget.get("legacy_logical_calls", 0)
+    legacy_logical_calls = legacy_logical_calls if isinstance(legacy_logical_calls, int) else 0
+    reserved = sum(1 for item in attempts if isinstance(item, Mapping) and item.get("state") == "RESERVED")
+    dispatched = sum(
+        1 for item in attempts
+        if isinstance(item, Mapping) and item.get("dispatched_at") is not None
+    )
+    responses = sum(
+        1 for item in attempts
+        if isinstance(item, Mapping) and item.get("state") == "RESPONSE_RECEIVED"
+    )
+    unknown = sum(
+        1 for item in attempts
+        if isinstance(item, Mapping) and item.get("state") in {"DISPATCHED", "UNKNOWN"}
+    )
+    retries = sum(
+        1 for item in attempts
+        if isinstance(item, Mapping)
+        and isinstance(item.get("logical_attempt_index"), int)
+        and item["logical_attempt_index"] > 1
+    )
+    used = _provider_transport_budget_used(budget)
+    logical_ids = {
+        str(item["logical_invocation_id"])
+        for item in attempts
+        if isinstance(item, Mapping) and isinstance(item.get("logical_invocation_id"), str)
+    }
+    blocked = budget.get("blocked_attempts")
+    if isinstance(blocked, list):
+        logical_ids.update(
+            str(item["logical_invocation_id"])
+            for item in blocked
+            if isinstance(item, Mapping) and isinstance(item.get("logical_invocation_id"), str)
+        )
+    return {
+        "schema_version": _PROVIDER_TRANSPORT_BUDGET_SCHEMA,
+        "limit": _MAX_PROVIDER_TRANSPORT_ATTEMPTS_PER_RUN,
+        "used": used,
+        "remaining": max(0, _MAX_PROVIDER_TRANSPORT_ATTEMPTS_PER_RUN - used),
+        "logical_calls": legacy_logical_calls + len(logical_ids),
+        "reservation_count": used,
+        "reserved": reserved,
+        "dispatched": legacy_reserved + dispatched,
+        "responses_received": legacy_responses + responses,
+        "state_unknown": legacy_unknown + unknown,
+        "blocked": len(budget.get("blocked_attempts", []))
+        if isinstance(budget.get("blocked_attempts"), list) else 0,
+        "retries": legacy_retries + retries,
+        "legacy_detail_complete": bool(budget.get("legacy_detail_complete", True)),
+    }
+
+
+def _provider_transport_token_usage(audits: Any) -> dict[str, Any]:
+    """Sum usage per transport, and keep partial or unknown charges explicit."""
+
+    budget = _find_provider_transport_budget(audits)
+    if budget is None:
+        legacy = _legacy_provider_transport_summary(audits)
+        if legacy["attempt_count"] == 0:
+            return {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "total_tokens": 0,
+                "complete": True,
+            }
+
+        # COMPAT: old runs expose one usage summary per logical attempt. It is
+        # safe to add those summaries only when every recorded call had exactly
+        # one transport and a confirmed response; retried and unknown legacy
+        # attempts remain explicitly unpriced.
+        totals = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+        complete = isinstance(audits, list)
+        for audit in audits if isinstance(audits, list) else []:
+            if (
+                not isinstance(audit, Mapping)
+                or audit.get("stage") == "provider_transport_budget"
+                or not isinstance(audit.get("attempt_id"), str)
+                or not audit.get("attempt_id")
+                or audit.get("provider_call_status") == "NOT_CALLED"
+            ):
+                continue
+            attempt_count = audit.get("attempt_count")
+            retry_count = audit.get("retry_count")
+            if (
+                audit.get("provider_call_status") != "RESPONSE_RECEIVED"
+                or attempt_count != 1
+                or retry_count not in {None, 0}
+            ):
+                complete = False
+                continue
+            usage = audit.get("usage")
+            values = [usage.get(key) for key in totals] if isinstance(usage, Mapping) else []
+            if any(
+                not isinstance(value, int) or isinstance(value, bool) or value < 0
+                for value in values
+            ):
+                complete = False
+                continue
+            for key, value in zip(totals, values):
+                totals[key] += value
+        return {
+            **(totals if complete else {key: None for key in totals}),
+            "complete": complete,
+        }
+
+    legacy_attempts = budget.get("legacy_reserved_attempts", 0)
+    if not isinstance(legacy_attempts, int) or legacy_attempts < 0:
+        legacy_attempts = 0
+    attempts = budget.get("attempts")
+    attempts = attempts if isinstance(attempts, list) else []
+    totals = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+    complete = legacy_attempts == 0
+    for attempt in attempts:
+        if not isinstance(attempt, Mapping) or attempt.get("state") != "RESPONSE_RECEIVED":
+            complete = False
+            continue
+        values = [attempt.get(key) for key in totals]
+        if any(not isinstance(value, int) or isinstance(value, bool) or value < 0 for value in values):
+            complete = False
+            continue
+        for key, value in zip(totals, values):
+            totals[key] += value
+    return {
+        **(totals if complete else {key: None for key in totals}),
+        "complete": complete,
+    }
 
 
 def _tag_provider_attempt(
@@ -11880,6 +19344,8 @@ def _auto_repair_eligible(failure: _StagedGenerationFailure) -> bool:
         }
         or reason_code in {
             "INVALID_JSON",
+            "JSON_TRAILING_CONTENT",
+            "JSON_DUPLICATE_KEY",
             "WRONG_TOP_LEVEL_TYPE",
             "EMPTY_COMPLETION",
             "OUTPUT_TRUNCATED",
@@ -11898,6 +19364,18 @@ def _response_format_repair_error(failure: _StagedGenerationFailure) -> dict[str
             "完整的 JSON 对象",
             "无法解析的 JSON 文本",
             "修复 JSON 结构并返回完整阶段对象；不得省略原有有效设计。",
+        ),
+        "JSON_TRAILING_CONTENT": (
+            "JSON_TRAILING_CONTENT",
+            "完整且唯一的根 JSON 对象",
+            "根值结束后仍有内容",
+            "最后一个 } 后立即结束；不得在对象外续写字段、说明或另一个对象。",
+        ),
+        "JSON_DUPLICATE_KEY": (
+            "JSON_DUPLICATE_KEY",
+            "对象内的键各出现一次",
+            "对象内有重复键",
+            "每个字段只写一次；不要用重复键覆盖已写的值。",
         ),
         "WRONG_TOP_LEVEL_TYPE": (
             "WRONG_TOP_LEVEL_TYPE",
@@ -11962,6 +19440,36 @@ def _validated_payload(value: Any) -> Mapping[str, Any] | None:
     return None
 
 
+def _stage_b_state_reference_id_paths(
+    value: Any,
+    state_id: str,
+) -> list[tuple[Any, ...]]:
+    """Find every namespaced State ID occurrence for a scoped symbol rename."""
+
+    paths: list[tuple[Any, ...]] = []
+
+    def visit(node: Any, path: tuple[Any, ...]) -> None:
+        if isinstance(node, Mapping):
+            if node.get("namespace") == "state" and node.get("id") == state_id:
+                paths.append((*path, "id"))
+                return
+            for key, child in node.items():
+                visit(child, (*path, key))
+        elif isinstance(node, list):
+            for index, child in enumerate(node):
+                visit(child, (*path, index))
+
+    visit(value, ())
+    return paths
+
+
+def _stage_b_display_field_path(path: tuple[Any, ...]) -> str:
+    rendered = ""
+    for item in path:
+        rendered += f"[{item}]" if isinstance(item, int) else f".{item}" if rendered else str(item)
+    return rendered or "$root"
+
+
 def _repair_scope_violation_paths(
     stage: str,
     original: Mapping[str, Any] | None,
@@ -11984,11 +19492,48 @@ def _repair_scope_violation_paths(
     if not error_paths or "$root" in error_paths or "$" in error_paths:
         return ["$root"]
 
-    allowed_paths = [_parse_safe_field_path(path) for path in error_paths]
+    semantic_stage_b = (
+        stage == "skill_mechanics"
+        and original.get("schema_version") == COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1
+    )
+    allowed_paths: list[tuple[Any, ...]] = []
+    collision_references: dict[str, list[tuple[Any, ...]]] = {}
+    for item in raw_errors if isinstance(raw_errors, list) else []:
+        if not isinstance(item, Mapping) or not isinstance(item.get("field_path"), str):
+            continue
+        path = _wire_action_location(original, _parse_safe_field_path(item["field_path"]))
+        if semantic_stage_b and item.get("rule_code") == "MECHANIC_ID_NAMESPACE_COLLISION":
+            value = _safe_value_at_path(original, path)
+            state_id = None
+            if isinstance(value, Mapping) and value.get("namespace") == "state":
+                state_id = value.get("id")
+            elif path and path[-1] == "id":
+                state_reference = _safe_value_at_path(original, path[:-1])
+                if isinstance(state_reference, Mapping) and state_reference.get("namespace") == "state":
+                    state_id = value
+            if isinstance(state_id, str):
+                references = _stage_b_state_reference_id_paths(original, state_id)
+                if references:
+                    collision_references[state_id] = references
+                    allowed_paths.extend(references)
+                    continue
+        allowed_paths.append(path)
+    if not allowed_paths:
+        allowed_paths = [
+            _wire_action_location(original, _parse_safe_field_path(path))
+            for path in error_paths
+        ]
     violations: list[str] = []
 
     def path_allowed(path: tuple[Any, ...]) -> bool:
         return any(path[:len(allowed)] == allowed for allowed in allowed_paths)
+
+    def numeric_target_is_diagnosed(target_id: str) -> bool:
+        return any(
+            allowed[:2] == ("values", target_id)
+            or allowed[:3] == ("design_basis", "calibration_changes", target_id)
+            for allowed in allowed_paths
+        )
 
     def display_path(path: tuple[Any, ...]) -> str:
         result = ""
@@ -11999,29 +19544,173 @@ def _repair_scope_violation_paths(
                 result = f"{result}.{item}" if result else str(item)
         return result or "$root"
 
+    if semantic_stage_b:
+        for item in raw_errors if isinstance(raw_errors, list) else []:
+            if not isinstance(item, Mapping) or not isinstance(item.get("field_path"), str):
+                continue
+            path = _wire_action_location(original, _parse_safe_field_path(item["field_path"]))
+            rule = item.get("rule_code")
+            before_value = _safe_value_at_path(original, path)
+            protects_original = (
+                (rule == "FIELD_NOT_ALLOWED" and before_value not in (None, ""))
+                or rule == "STATE_CREATION_ORDER_INVALID"
+            )
+            if protects_original and before_value != _safe_value_at_path(repaired, path):
+                # A rejected opaque field or a same-hit read does not authorize
+                # discarding design data or substituting a different State.
+                violations.append(display_path(path))
+            before_action = _safe_value_at_path(original, path[:-1])
+            after_action = _safe_value_at_path(repaired, path[:-1])
+            if not isinstance(before_action, Mapping) or not isinstance(after_action, Mapping):
+                continue
+            if path[-1:] != ("timing_intent",):
+                continue
+            needs_q_gap = (
+                rule == "Q_AXIS_PREREQUISITES_MISSING"
+                or (rule == "ACTION_EVENT_UNSUPPORTED" and _is_q_main_axis_timing(path, before_action))
+            )
+            can_add_missing_gap = (
+                item.get("rule_code") == "ACTION_TIMING_OR_RUNTIME_GAP_REQUIRED"
+                and before_action.get("timing_intent") is None
+            )
+            if needs_q_gap or can_add_missing_gap:
+                gap = after_action.get("runtime_gap")
+                if after_action.get("timing_intent") is None and isinstance(gap, str) and gap.strip():
+                    allowed_paths.append((*path[:-1], "runtime_gap"))
+                elif needs_q_gap and after_action.get("timing_intent") != before_action.get("timing_intent"):
+                    # Moving two Q beats or relabelling them as ordinary
+                    # hits would change the gameplay timing, even if typed.
+                    violations.append(display_path(path))
+
     def compare(before: Any, after: Any, path: tuple[Any, ...]) -> None:
         # Null is permitted for genuinely unsupported design intent, but an
         # automatic repair must not erase an existing event to evade validation.
         if stage == "skill_mechanics" and path and path[-1] == "machine_event" and before is not None and after is None:
             violations.append(display_path(path))
             return
-        if before == after or path_allowed(path):
+        # Python considers booleans equal to 0/1, including inside a dict.
+        # Recurse into Stage B containers so this cannot conceal a JSON edit.
+        scalar_equal = before == after
+        if semantic_stage_b and (
+            isinstance(before, (Mapping, list)) or isinstance(after, (Mapping, list))
+            or isinstance(before, bool) != isinstance(after, bool)
+        ):
+            scalar_equal = False
+        if scalar_equal or path_allowed(path):
             return
+        if (
+            stage in {"initial_numeric_design", "numeric_constellations"}
+            and isinstance(before, (str, int, float, Decimal))
+            and isinstance(after, (str, int, float, Decimal))
+        ):
+            try:
+                numeric_values_equal = Decimal(str(before)) == Decimal(str(after))
+            except (InvalidOperation, TypeError, ValueError):
+                numeric_values_equal = False
+            if numeric_values_equal:
+                return
         if isinstance(before, Mapping) and isinstance(after, Mapping):
             for key in before:
                 child = (*path, key)
                 if key not in after:
+                    if before[key] is None:
+                        continue
                     if not path_allowed(child):
                         violations.append(display_path(child))
                     continue
                 compare(before[key], after[key], child)
             for key in after:
                 if key not in before:
+                    if after[key] is None:
+                        continue
                     child = (*path, key)
                     if not path_allowed(child):
                         violations.append(display_path(child))
             return
         if isinstance(before, list) and isinstance(after, list):
+            if (
+                stage in {"initial_numeric_design", "numeric_constellations"}
+                and path == ("values",)
+                and all(isinstance(item, Mapping) for item in [*before, *after])
+            ):
+                before_by_id = {
+                    item.get("target_id") or item.get("authoring_id"): item
+                    for item in before
+                    if isinstance(item.get("target_id") or item.get("authoring_id"), str)
+                }
+                after_by_id = {
+                    item.get("target_id") or item.get("authoring_id"): item
+                    for item in after
+                    if isinstance(item.get("target_id") or item.get("authoring_id"), str)
+                }
+                if len(before_by_id) != len(before) or len(after_by_id) != len(after):
+                    violations.append(display_path(path))
+                    return
+                for target_id, before_item in before_by_id.items():
+                    target_path = (*path, target_id)
+                    after_item = after_by_id.get(target_id)
+                    if after_item is None:
+                        if not path_allowed(target_path):
+                            violations.append(display_path(target_path))
+                        continue
+                    compare(before_item, after_item, target_path)
+                for target_id in after_by_id.keys() - before_by_id.keys():
+                    target_path = (*path, target_id)
+                    if not path_allowed(target_path):
+                        violations.append(display_path(target_path))
+                return
+            if (
+                stage in {"initial_numeric_design", "numeric_constellations"}
+                and path == ("design_basis", "parameter_rationales")
+                and all(isinstance(item, Mapping) for item in [*before, *after])
+            ):
+                before_by_id = {
+                    item.get("authoring_id"): item
+                    for item in before
+                    if isinstance(item.get("authoring_id"), str)
+                }
+                after_by_id = {
+                    item.get("authoring_id"): item
+                    for item in after
+                    if isinstance(item.get("authoring_id"), str)
+                }
+                for target_id, before_item in before_by_id.items():
+                    after_item = after_by_id.get(target_id)
+                    if after_item is None:
+                        if not numeric_target_is_diagnosed(target_id):
+                            violations.append(display_path((*path, target_id)))
+                        continue
+                    compare(before_item, after_item, (*path, target_id))
+                for target_id in after_by_id.keys() - before_by_id.keys():
+                    if not numeric_target_is_diagnosed(target_id):
+                        violations.append(display_path((*path, target_id)))
+                return
+            if (
+                stage in {"initial_numeric_design", "numeric_constellations"}
+                and path == ("design_basis", "calibration_changes")
+                and all(isinstance(item, Mapping) for item in [*before, *after])
+            ):
+                before_by_id = {
+                    item.get("target_id"): item
+                    for item in before
+                    if isinstance(item.get("target_id"), str)
+                }
+                after_by_id = {
+                    item.get("target_id"): item
+                    for item in after
+                    if isinstance(item.get("target_id"), str)
+                }
+                for target_id, before_item in before_by_id.items():
+                    after_item = after_by_id.get(target_id)
+                    if after_item is None:
+                        if not numeric_target_is_diagnosed(target_id):
+                            violations.append(display_path((*path, target_id)))
+                        continue
+                    compare(before_item, after_item, (*path, target_id))
+                for target_id in after_by_id.keys() - before_by_id.keys():
+                    if not numeric_target_is_diagnosed(target_id):
+                        violations.append(display_path((*path, target_id)))
+                return
             if len(before) != len(after) and not path_allowed(path):
                 violations.append(display_path(path))
                 return
@@ -12036,6 +19725,17 @@ def _repair_scope_violation_paths(
         violations.append(display_path(path))
 
     compare(original, repaired, ())
+    for original_state_id, reference_paths in collision_references.items():
+        repaired_ids = [_safe_value_at_path(repaired, path) for path in reference_paths]
+        if all(value == original_state_id for value in repaired_ids):
+            continue
+        if (
+            not repaired_ids
+            or not isinstance(repaired_ids[0], str)
+            or repaired_ids[0] == original_state_id
+            or any(value != repaired_ids[0] for value in repaired_ids)
+        ):
+            violations.extend(display_path(path) for path in reference_paths)
     if stage == "skill_mechanics":
         violations.extend(
             _shared_binding_scope_violations(original, repaired, error_paths)
@@ -12091,7 +19791,9 @@ def _shared_binding_scope_violations(
         matching = next(
             (
                 item for item in repaired_bindings
-                if isinstance(item, Mapping) and item.get("feature_id") == feature_id
+                if isinstance(item, Mapping)
+                and item.get("feature_id") == feature_id
+                and item.get("rule_id") == rule_id
             ),
             None,
         )
@@ -12127,7 +19829,7 @@ def _authoring_canon_snapshot(draft: CombatAuthoringDraftV1) -> dict[str, Any]:
 
     return draft.model_dump(
         mode="json",
-        exclude={"source_artifact_id", "finalization", "creative_brief"},
+        exclude={"source_artifact_id", "finalization", "creative_brief", "display_name"},
     )
 
 
@@ -12219,18 +19921,48 @@ def _authoring_mechanics_from_draft(
         ) from None
 
 
-def _authoring_runtime_gaps(draft: CombatAuthoringDraftV1) -> list[dict[str, str]]:
-    """Return explicit Runtime capability gaps; structural inconsistency is separate."""
+def _authoring_runtime_gap_digest(gaps: list[dict[str, Any]]) -> str | None:
+    """Keep acknowledgement identity on the original stable gap contract.
 
-    gaps: list[dict[str, str]] = []
+    Diagnostic evidence is additive. It must not invalidate an existing gap
+    acknowledgement merely because the response gained richer explanatory fields.
+    Newly detected capability gaps still change the digest through their original
+    field path, rule code, or message.
+    """
+
+    if not gaps:
+        return None
+    stable_gaps = [
+        {
+            "field_path": gap["field_path"],
+            "rule_code": gap["rule_code"],
+            "message": gap["message"],
+        }
+        for gap in gaps
+    ]
+    return _content_sha256(stable_gaps)
+
+
+def _authoring_runtime_gaps(draft: CombatAuthoringDraftV1) -> list[dict[str, Any]]:
+    """Return actionable Runtime gaps without conflating them with static validity."""
+
+    gaps: list[dict[str, Any]] = []
     if draft.typed_mechanic_program is None:
         gaps.append({
             "field_path": "typed_mechanic_program",
             "rule_code": "GENERIC_MECHANIC_PROGRAM_MISSING",
             "message": "当前设计尚未编译为 Generic Mechanic Program；创作可定稿，但还没有可供 Runtime 验证的规则程序。",
+            "missing_capability": "generic_mechanic_program",
+            "static_review_allowed": True,
+            "runtime_executable": False,
+            "runtime_status": "NOT_COMPILED",
+            "requires_runtime_extension": "UNKNOWN",
+            "design_decision_required": "UNKNOWN",
+            "evidence": ["typed_mechanic_program is missing from this Draft revision"],
         })
     elif authoring_mechanic_program_status(draft) == "CURRENT":
-        for gap in draft.typed_mechanic_program.capability_gaps:
+        program = draft.typed_mechanic_program
+        for gap in program.capability_gaps:
             gaps.append({
                 "field_path": f"typed_mechanic_program.capability_gaps.{gap.gap_id}",
                 "rule_code": "RUNTIME_CAPABILITY_GAP",
@@ -12238,8 +19970,48 @@ def _authoring_runtime_gaps(draft: CombatAuthoringDraftV1) -> list[dict[str, str
                     f"{gap.intent}；Runtime 缺少 {gap.missing_primitive}，"
                     f"{gap.unrepresented_part} 尚未执行验证。"
                 ),
+                "gap_id": gap.gap_id,
+                "missing_capability": gap.missing_primitive,
+                "affected_mechanisms": list(gap.affected_mechanisms),
+                "feature_id": gap.feature_id,
+                "rule_id": gap.rule_id,
+                "represented_part": gap.represented_part,
+                "unrepresented_part": gap.unrepresented_part,
+                "affects_numeric_simulation": gap.affects_numeric_simulation,
+                "declared_human_input_required": gap.requires_human_input,
+                "recommended_extension": gap.recommended_extension,
+                "evidence": list(gap.evidence),
+                "static_review_allowed": True,
+                "runtime_executable": False,
+                "runtime_status": "RUNTIME_GAP",
+                "requires_runtime_extension": True,
+                "design_decision_required": "UNKNOWN",
             })
 
+        for rule in program.rules:
+            for operation in rule.operations:
+                bindings = [
+                    binding.feature_id
+                    for binding in program.feature_bindings
+                    if binding.rule_id == rule.rule_id
+                    and operation.operation_id in binding.operation_ids
+                ]
+                detail = record_only_operation_gap(
+                    operation,
+                    field_path=(
+                        f"typed_mechanic_program.rules.{rule.rule_id}."
+                        f"{operation.operation_id}"
+                    ),
+                    rule=rule,
+                    feature_ids=bindings,
+                )
+                if detail is not None:
+                    detail["rule_code"] = detail["gap_id"]
+                    detail["affected_mechanisms"] = bindings
+                    detail["runtime_status"] = "RUNTIME_GAP"
+                    gaps.append(detail)
+
+    typed_followup_paths: list[str] = []
     for slot, skill in draft.skills.items():
         mechanic = skill.typed_mechanic
         if mechanic is None or authoring_skill_mechanic_status(skill) != "CURRENT":
@@ -12248,20 +20020,150 @@ def _authoring_runtime_gaps(draft: CombatAuthoringDraftV1) -> list[dict[str, str
         groups.extend((mode.name, mode.actions) for mode in mechanic.modes)
         for group, actions in groups:
             for index, action in enumerate(actions):
+                field_path = f"skills.{slot}.{group}.actions[{index}]"
                 if action.machine_event is None:
+                    runtime_gap = getattr(action, "runtime_gap", None)
                     gaps.append({
-                        "field_path": f"skills.{slot}.{group}.actions[{index}]",
+                        "field_path": field_path,
                         "rule_code": "ACTION_RUNTIME_EVENT_GAP",
-                        "message": f"{skill.name or slot} 的“{action.trigger_text}”尚未绑定 Runtime 事件。",
+                        "message": (
+                            f"{skill.name or slot} 的“{action.trigger_text}”尚未绑定 Runtime 事件。"
+                        ),
+                        "missing_capability": "machine_event_binding",
+                        "missing_event_or_action": runtime_gap or action.trigger_text,
+                        "static_review_allowed": True,
+                        "runtime_executable": False,
+                        "runtime_status": "RUNTIME_GAP",
+                        "requires_runtime_extension": "UNKNOWN",
+                        "design_decision_required": "UNKNOWN",
+                        "evidence": [field_path],
                     })
+                if action.kind == "team_followup":
+                    typed_followup_paths.append(field_path)
+                    if not any(
+                        item.get("effect_type") == "followup"
+                        and "team_followup" in item.get("feature_ids", [])
+                        for item in gaps
+                    ):
+                        detail = record_only_effect_gap(
+                            "followup",
+                            field_path=field_path,
+                            operation_id="team_followup",
+                            event_type=action.machine_event,
+                            target=action.target,
+                            feature_ids=["team_followup"],
+                        )
+                        if detail is not None:
+                            detail.update({
+                                "rule_code": detail["gap_id"],
+                                "skill_slot": slot,
+                                "trigger_text": action.trigger_text,
+                                "affected_skill_paths": [field_path],
+                                "message": (
+                                    f"{skill.name or slot} 的 team_followup 目前只记录触发；"
+                                    "没有 Runtime 消费者执行后续动作或队友状态变化。"
+                                ),
+                                "runtime_status": "RUNTIME_GAP",
+                            })
+                            gaps.append(detail)
+
+    for item in gaps:
+        if item.get("effect_type") == "followup" and "team_followup" in item.get("feature_ids", []):
+            item["affected_skill_paths"] = typed_followup_paths
 
     if draft.mechanism_gap and not gaps:
         gaps.append({
             "field_path": "mechanism_gap",
             "rule_code": "LEGACY_RUNTIME_GAP_UNCLASSIFIED",
             "message": "历史草稿标记了待验证机制缺口，但没有保留可进一步分类的 Runtime 诊断。",
+            "missing_capability": "classified_runtime_diagnostic",
+            "static_review_allowed": True,
+            "runtime_executable": False,
+            "runtime_status": "RUNTIME_GAP",
+            "requires_runtime_extension": "UNKNOWN",
+            "design_decision_required": "UNKNOWN",
+            "evidence": ["mechanism_gap is set without a typed diagnostic"],
         })
     return gaps
+
+
+_AUTHORING_HISTORICAL_STATE_DECISION_PREFIX = "historical_state_source:"
+
+
+def _authoring_state_source_decision_key(source_index: int) -> str:
+    return f"{_AUTHORING_HISTORICAL_STATE_DECISION_PREFIX}{source_index}"
+
+
+def _mechanic_recovery_field_errors(error: Exception) -> list[dict[str, str]]:
+    if isinstance(error, CreativeIRValidationError):
+        return [{
+            "field_path": path,
+            "message": error.reason_code.replace("_", " "),
+        } for path in error.field_paths[:12]] or [{
+            "field_path": "typed_mechanics",
+            "message": error.reason_code.replace("_", " "),
+        }]
+    if isinstance(error, ValidationError):
+        return [{
+            "field_path": ".".join(str(part) for part in issue.get("loc", ())) or "response",
+            "message": str(issue.get("msg") or "字段不符合现有 Typed 契约"),
+        } for issue in error.errors(include_input=False, include_context=False, include_url=False)[:12]]
+    if isinstance(error, ValueError):
+        return [{"field_path": "response", "message": str(error)}]
+    return [{
+        "field_path": "provider_response",
+        "message": "模型调用或响应处理失败；原草稿未修改，可以继续手动编辑。",
+    }]
+
+
+def _authoring_typed_state_projection_by_id(draft: CombatAuthoringDraftV1) -> dict[str, str]:
+    if draft.typed_states is None:
+        return {}
+    projection = extract_authoring_draft(
+        {"states": [state.model_dump(mode="json") for state in draft.typed_states]},
+        draft.run_id,
+    ).states
+    return {
+        state.state_id: readable
+        for state, readable in zip(draft.typed_states, projection)
+    }
+
+
+def _authoring_unresolved_state_source_indexes(draft: CombatAuthoringDraftV1) -> list[int]:
+    """Find legacy state rows without a current human-confirmed Typed mapping."""
+    if draft.typed_states is None or authoring_states_binding_fingerprint(draft) != draft.typed_states_binding_fingerprint:
+        return []
+    projection_by_id = _authoring_typed_state_projection_by_id(draft)
+    typed_state_ids = set(projection_by_id)
+    resource_ids = {
+        item.resource_id
+        for item in concept_ir_from_payload(dict(draft.core_concept or {})).resources
+    } if draft.core_concept else set()
+    unresolved: list[int] = []
+    for source_index, readable in enumerate(draft.states):
+        decision = draft.approved_mechanic_decisions.get(
+            _authoring_state_source_decision_key(source_index),
+        )
+        if isinstance(decision, Mapping) and decision.get("status") == "APPLIED":
+            if (
+                decision.get("decision_type") == "HISTORICAL_STATE_SOURCE"
+                and decision.get("kind") == "resource"
+                and decision.get("source_text") == readable
+                and decision.get("resource_id") in resource_ids
+            ):
+                continue
+            if (
+                decision.get("decision_type") == "HISTORICAL_STATE_SOURCE"
+                and decision.get("kind") == "state"
+                and decision.get("state_id") in typed_state_ids
+                and decision.get("readable_projection") == readable
+                and projection_by_id.get(str(decision.get("state_id"))) == readable
+            ):
+                continue
+        if readable in projection_by_id.values():
+            continue
+        unresolved.append(source_index)
+    return unresolved
 
 
 def _authoring_finalization_issues(draft: CombatAuthoringDraftV1, *, reference_catalog: NumericReferenceCatalog | None = None) -> list[dict[str, str]]:
@@ -12347,6 +20249,13 @@ def _authoring_finalization_issues(draft: CombatAuthoringDraftV1, *, reference_c
             "rule_code": "TYPED_STATES_SOURCE_STALE",
             "message": "Typed State 与当前状态文字不一致；请先重新确认结构化状态定义。",
         })
+    elif draft.typed_states is not None:
+        for source_index in _authoring_unresolved_state_source_indexes(draft):
+            issues.append({
+                "field_path": f"states.{source_index}",
+                "rule_code": "NUMERIC_TARGET_DEFINITION_REQUIRED",
+                "message": "此历史状态来源仍保留为原文，尚未确认对应资源或 Typed State；可以先保留并稍后处理。",
+            })
     if draft.typed_mechanic_program is not None and authoring_mechanic_program_status(draft) != "CURRENT":
         issues.append({
             "field_path": "typed_mechanic_program",
@@ -12554,7 +20463,7 @@ def _manual_resume_stage_limit(run: Any, stage: str) -> int:
     Unknown interrupted calls keep the original cap. A resumed Stage B cannot
     reserve another automatic repair, and the total run budget still applies.
     """
-    if run.status == "FAILED" and stage == "skill_mechanics" and run.core_proposal is not None:
+    if run.status == "FAILED" and stage in {"skill_mechanics", "initial_numeric_design"} and run.core_proposal is not None:
         return _MAX_PROVIDER_CALLS_PER_STAGE + 1
     return _MAX_PROVIDER_CALLS_PER_STAGE
 
@@ -12565,10 +20474,31 @@ def _resume_stage(run: Any) -> str:
     if run.numeric_proposal is not None:
         return "compile"
     if run.skill_proposal is not None:
+        if (
+            _uses_integrated_numeric_design(run)
+            and _integrated_initial_numeric_audit(run.audits) is None
+        ):
+            return "initial_numeric_design"
         return "numeric_constellations"
     if run.core_proposal is not None:
         return "skill_mechanics"
     return "core_concept"
+
+
+def _integrated_initial_numeric_audit(audits: Any) -> Mapping[str, Any] | None:
+    """Find the exact successful Stage B value snapshot bound to a run."""
+
+    if not isinstance(audits, list):
+        return None
+    for audit in reversed(audits):
+        if (
+            isinstance(audit, Mapping)
+            and audit.get("stage") == "initial_numeric_design"
+            and audit.get("outcome") == "SUCCEEDED"
+            and isinstance(audit.get("proposal_payload"), Mapping)
+        ):
+            return audit
+    return None
 
 
 def _numeric_proposal_mapping_status(
@@ -12945,9 +20875,290 @@ def _pending_authoring_numeric_proposal(
     return None
 
 
+_V6_SKILL_TYPED_REVIEW_STATUSES = frozenset({
+    "PENDING", "MAPPED", "PRESENTATION_ONLY", "UNVERIFIED", "UNSUPPORTED",
+})
+_V6_SKILL_TYPED_REVIEW_ACCEPTABLE_STATUSES = frozenset({"MAPPED", "PRESENTATION_ONLY"})
+
+
+def _v6_skill_typed_reviews_equal(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    """Treat a repeated identical reviewer submission as idempotent."""
+    fields = (
+        "run_id", "proposal_id", "proposal_content_fingerprint", "draft_id",
+        "draft_revision", "source_fingerprint", "target_skill_id", "status",
+        "typed_mappings", "rationale",
+    )
+    return all(left.get(field) == right.get(field) for field in fields)
+
+
+def _v6_skill_revision_content_fingerprint(run_id: str, audit: Mapping[str, Any]) -> str:
+    """Bind review to the exact proposal snapshot and its source Draft version."""
+    return _content_sha256({
+        "run_id": run_id,
+        "proposal_id": audit.get("attempt_id"),
+        "target_skill_id": audit.get("target_slot"),
+        "draft_id": audit.get("revision_draft_id"),
+        "draft_revision": audit.get("expected_revision"),
+        "source_fingerprint": audit.get("revision_source_fingerprint"),
+        "before": audit.get("proposal_before_payload"),
+        "proposal_payload": audit.get("proposal_payload"),
+        "proposal_ir": audit.get("proposal_ir"),
+        "state_definitions": audit.get("proposal_state_definitions"),
+        "mechanic_program": audit.get("proposal_mechanic_program"),
+        "scope_conflicts": audit.get("scope_conflicts"),
+    })
+
+
+def _new_v6_skill_typed_review(run_id: str, audit: Mapping[str, Any]) -> dict[str, Any]:
+    """Create the persisted default review record for one exact proposal."""
+    return {
+        "run_id": run_id,
+        "proposal_id": audit.get("attempt_id"),
+        "proposal_content_fingerprint": _v6_skill_revision_content_fingerprint(run_id, audit),
+        "draft_id": audit.get("revision_draft_id"),
+        "draft_revision": audit.get("expected_revision"),
+        "source_fingerprint": audit.get("revision_source_fingerprint"),
+        "target_skill_id": audit.get("target_slot"),
+        "status": "PENDING",
+        "typed_mappings": [],
+        "rationale": "",
+        "reviewed_at": None,
+    }
+
+
+def _v6_typed_review_pointer_value(payload: Mapping[str, Any], pointer: str) -> Any | None:
+    """Resolve only executable Typed actions, modes, or state-conditioned damage."""
+    if not isinstance(pointer, str) or not pointer.startswith("/"):
+        return None
+    tokens = pointer[1:].split("/")
+    if tokens[0] == "typed_mechanic":
+        if len(tokens) < 4 or tokens[1] not in {"actions", "modes"}:
+            return None
+    elif tokens[0] == "proposal_ir":
+        # Reactive damage is part of the already-supported V6 source intent and
+        # is lowered into the same Generic Mechanic Program. Keep this narrow:
+        # no other proposal metadata is an executable mapping target.
+        if len(tokens) < 5 or tokens[1:3] != ["source_intent_ir", "reactive_damage"]:
+            return None
+    else:
+        return None
+    decoded: list[str] = []
+    for token in tokens:
+        if re.search(r"~(?![01])", token):
+            return None
+        decoded.append(token.replace("~1", "/").replace("~0", "~"))
+    current: Any = payload
+    for token in decoded:
+        if isinstance(current, Mapping) and token in current:
+            current = current[token]
+        elif isinstance(current, list) and token.isdigit() and str(int(token)) == token:
+            index = int(token)
+            if index >= len(current):
+                return None
+            current = current[index]
+        else:
+            return None
+    if isinstance(current, (Mapping, list)) or current is None:
+        return None
+    if decoded[-1] in {"name", "description", "trigger", "role_in_loop"}:
+        return None
+    return current
+
+
+def _build_v6_skill_typed_review(
+    *,
+    run_id: str,
+    audit: Mapping[str, Any],
+    record: Any,
+    status: Any,
+    typed_mappings: Any,
+    rationale: Any,
+    content_fingerprint: str,
+) -> dict[str, Any]:
+    """Validate review metadata; this records human judgement, not semantic inference."""
+    if not isinstance(status, str) or status not in _V6_SKILL_TYPED_REVIEW_STATUSES:
+        raise ValueError("文案与 Typed 审核状态无效。")
+    if not isinstance(rationale, str) or len(rationale) > 2000:
+        raise ValueError("审核依据必须是长度不超过 2000 字的文本。")
+    if not isinstance(typed_mappings, list) or len(typed_mappings) > 20:
+        raise ValueError("Typed 映射列表无效或超过 20 项。")
+
+    normalized_mappings: list[dict[str, Any]] = []
+    for item in typed_mappings:
+        if not isinstance(item, Mapping):
+            raise ValueError("每项 Typed 映射必须包含文案效果、结构化路径和依据。")
+        claim = item.get("claim")
+        evidence = item.get("evidence")
+        paths = item.get("typed_paths")
+        if (
+            not isinstance(claim, str) or not claim.strip() or len(claim) > 500
+            or not isinstance(evidence, str) or not evidence.strip() or len(evidence) > 1000
+            or not isinstance(paths, list) or not paths or len(paths) > 10
+            or any(not isinstance(path, str) for path in paths)
+        ):
+            raise ValueError("Typed 映射需要填写效果、至少一条 Typed 路径和核对依据。")
+        skill_payload = audit.get("proposal_payload")
+        typed_skill = skill_payload.get("typed_mechanic") if isinstance(skill_payload, Mapping) else None
+        proposal_ir = audit.get("proposal_ir")
+        reviewable_sources = {
+            "typed_mechanic": typed_skill,
+            "proposal_ir": proposal_ir,
+        }
+        if not isinstance(typed_skill, Mapping) and not isinstance(proposal_ir, Mapping):
+            raise ValueError("当前提案没有可供映射的 Typed 技能机制或 V6 Typed source intent。")
+        for typed_path in paths:
+            resolved = _v6_typed_review_pointer_value(
+                reviewable_sources, typed_path,
+            )
+            if resolved is None:
+                raise ValueError(f"Typed 路径不存在或不是可执行结构化动作：{typed_path}")
+        normalized_mappings.append({
+            "claim": claim.strip(),
+            "typed_paths": list(dict.fromkeys(paths)),
+            "evidence": evidence.strip(),
+        })
+
+    if status == "MAPPED" and not normalized_mappings:
+        raise ValueError("标记为 MAPPED 时，必须逐项填写文案效果及其 Typed 机制映射。")
+    if status in {"PRESENTATION_ONLY", "UNVERIFIED", "UNSUPPORTED"} and not rationale.strip():
+        raise ValueError("此审核状态必须说明判断依据或仍未解决的具体问题。")
+    if status == "PRESENTATION_ONLY" and normalized_mappings:
+        raise ValueError("PRESENTATION_ONLY 不应同时声明玩法机制映射。")
+
+    return {
+        "run_id": run_id,
+        "proposal_id": audit.get("attempt_id"),
+        "proposal_content_fingerprint": content_fingerprint,
+        "draft_id": record.draft_id,
+        "draft_revision": record.revision,
+        "source_fingerprint": record.source_fingerprint,
+        "target_skill_id": audit.get("target_slot"),
+        "status": status,
+        "typed_mappings": normalized_mappings,
+        "rationale": rationale.strip(),
+        "reviewed_at": datetime.now(timezone.utc).isoformat() if status != "PENDING" else None,
+    }
+
+
+def _v6_typed_review_binding_status(
+    run_id: str,
+    audit: Mapping[str, Any],
+    review: Mapping[str, Any],
+    authoring_draft: Mapping[str, Any] | None,
+) -> str:
+    fingerprint = _v6_skill_revision_content_fingerprint(run_id, audit)
+    if (
+        review.get("run_id") != run_id
+        or review.get("proposal_id") != audit.get("attempt_id")
+        or review.get("proposal_content_fingerprint") != fingerprint
+        or review.get("draft_id") != audit.get("revision_draft_id")
+        or review.get("draft_revision") != audit.get("expected_revision")
+        or review.get("source_fingerprint") != audit.get("revision_source_fingerprint")
+        or review.get("target_skill_id") != audit.get("target_slot")
+    ):
+        return "STALE"
+    if authoring_draft is None or (
+        authoring_draft.get("draft_id") != review.get("draft_id")
+        or authoring_draft.get("revision") != review.get("draft_revision")
+        or (
+            authoring_draft.get("source_fingerprint") is not None
+            and authoring_draft.get("source_fingerprint") != review.get("source_fingerprint")
+        )
+    ):
+        return "STALE"
+    return "CURRENT"
+
+
+def _project_v6_skill_typed_review(
+    run_id: str,
+    audit: Mapping[str, Any],
+    review: Mapping[str, Any] | None,
+    authoring_draft: Any,
+) -> dict[str, Any]:
+    projected = (
+        copy.deepcopy(dict(review))
+        if isinstance(review, Mapping)
+        else _new_v6_skill_typed_review(run_id, audit)
+    )
+    if isinstance(authoring_draft, Mapping):
+        current_draft = authoring_draft
+    elif authoring_draft is not None:
+        current_draft = {
+            "draft_id": getattr(authoring_draft, "draft_id", None),
+            "revision": getattr(authoring_draft, "revision", None),
+            "source_fingerprint": getattr(authoring_draft, "source_fingerprint", None),
+        }
+    else:
+        current_draft = None
+    projected["binding_status"] = _v6_typed_review_binding_status(
+        run_id, audit, projected, current_draft,
+    )
+    return projected
+
+
+def _require_current_v6_skill_typed_review(
+    run_id: str,
+    record: Any,
+    audit: Mapping[str, Any],
+) -> None:
+    review = audit.get("typed_text_review")
+    if not isinstance(review, Mapping):
+        raise ValueError("该提案尚无持久化文案与 Typed 审核；审核状态为 PENDING。")
+    draft_scope = {
+        "draft_id": record.draft_id,
+        "revision": record.revision,
+        "source_fingerprint": record.source_fingerprint,
+    }
+    if _v6_typed_review_binding_status(run_id, audit, review, draft_scope) != "CURRENT":
+        raise ValueError("审核结论绑定的提案内容或 Draft 版本已变化；必须重新审核。")
+    status = review.get("status")
+    if not isinstance(status, str) or status not in _V6_SKILL_TYPED_REVIEW_ACCEPTABLE_STATUSES:
+        messages = {
+            "PENDING": "该提案的文案与 Typed 机制尚未审核；草稿未修改。",
+            "UNVERIFIED": "该提案仍有未验证的玩法效果；草稿未修改。",
+            "UNSUPPORTED": "该提案包含当前 Typed/Runtime 不支持的玩法效果；草稿未修改。",
+        }
+        raise ValueError(messages.get(status, "该提案尚未通过文案与 Typed 审核；草稿未修改。"))
+    try:
+        _build_v6_skill_typed_review(
+            run_id=run_id,
+            audit=audit,
+            record=record,
+            status=status,
+            typed_mappings=review.get("typed_mappings", []),
+            rationale=review.get("rationale", ""),
+            content_fingerprint=review.get("proposal_content_fingerprint", ""),
+        )
+    except ValueError as error:
+        raise ValueError(f"已保存的文案与 Typed 审核记录无效：{error}") from None
+    if not isinstance(review.get("reviewed_at"), str) or not review.get("reviewed_at"):
+        raise ValueError("文案与 Typed 审核缺少时间记录；草稿未修改。")
+
+
+def _skill_revision_review_fields(audit: Mapping[str, Any]) -> dict[str, Any]:
+    if not audit.get("revision_draft_id"):
+        return {}
+    result = {
+        "draft_id": audit["revision_draft_id"],
+        "before": copy.deepcopy(audit.get("proposal_before_payload")),
+    }
+    if isinstance(audit.get("typed_text_review"), Mapping):
+        result["typed_text_review"] = copy.deepcopy(dict(audit["typed_text_review"]))
+    proposal_ir = audit.get("proposal_ir")
+    source_intent = proposal_ir.get("source_intent_ir") if isinstance(proposal_ir, Mapping) else None
+    reactive_damage = source_intent.get("reactive_damage") if isinstance(source_intent, Mapping) else None
+    if isinstance(reactive_damage, list) and reactive_damage:
+        result["typed_source_mechanics"] = {
+            "reactive_damage": copy.deepcopy(reactive_damage),
+        }
+    return result
+
+
 def _pending_authoring_skill_proposals(
     audits: Any,
     authoring_draft: Mapping[str, Any] | None = None,
+    *,
+    run_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Expose the latest durable, unapplied proposal for each skill slot."""
 
@@ -12975,16 +21186,30 @@ def _pending_authoring_skill_proposals(
             or not isinstance(expected_revision, int)
         ):
             continue
-        revision_matches = current_revision == expected_revision
-        latest_by_slot[slot] = {
+        draft_matches = not audit.get("revision_draft_id") or (
+            authoring_draft is not None and authoring_draft.get("draft_id") == audit["revision_draft_id"]
+        )
+        revision_matches = draft_matches and current_revision == expected_revision
+        projected = {
             "attempt_id": audit.get("attempt_id"),
             "slot": slot,
             "expected_revision": expected_revision,
             "current_draft_revision": current_revision,
             "skill": copy.deepcopy(dict(proposal)),
+            "scope_conflicts": copy.deepcopy(audit.get("scope_conflicts", []))
+            if isinstance(audit.get("scope_conflicts"), list) else [],
             "compatibility_status": "CURRENT" if revision_matches else "STALE",
             "status": "REVIEW_REQUIRED" if revision_matches else "STALE",
+            **_skill_revision_review_fields(audit),
         }
+        if isinstance(audit.get("revision_draft_id"), str):
+            projected["typed_text_review"] = _project_v6_skill_typed_review(
+                run_id or str(audit.get("run_id") or ""),
+                audit,
+                audit.get("typed_text_review") if isinstance(audit.get("typed_text_review"), Mapping) else None,
+                authoring_draft,
+            )
+        latest_by_slot[slot] = projected
     return list(latest_by_slot.values())
 
 
@@ -13928,12 +22153,637 @@ def _pending_authoring_name_proposals(
     return results
 
 
+def _authoring_bridge_run_payload(run: Any) -> dict[str, Any] | None:
+    bridge_scope = _authoring_bridge_scope(run)
+    if bridge_scope is None:
+        return None
+    result: dict[str, Any] = {
+        "schema_version": bridge_scope["schema_version"],
+        "source_draft_id": bridge_scope["draft_id"],
+        "source_revision": bridge_scope["revision"],
+        "source_content_fingerprint": bridge_scope["source_content_fingerprint"],
+        "numeric_target_catalog_digest": bridge_scope.get("numeric_target_catalog_digest"),
+        "allowed_skill_slots": list(bridge_scope["allowed_skill_slots"]),
+        "allowed_numeric_target_ids": [],
+        "preserved_numeric_target_ids": [],
+        "out_of_scope_numeric_targets": [],
+        "numeric_target_status": "PENDING",
+        "scope_enforced_at_acceptance": True,
+    }
+    if run.status != "SUCCEEDED":
+        return result
+    try:
+        concept = concept_ir_from_payload(run.core_proposal)
+        mechanics = mechanics_ir_from_payload(run.skill_proposal, concept=concept)
+        if not isinstance(concept, CombatSkillKitConceptIRV2) or not isinstance(mechanics, CombatSkillKitMechanicIRV2):
+            result["numeric_target_status"] = "UNSUPPORTED_CANDIDATE"
+            return result
+        owners_by_numeric_target = _authoring_bridge_numeric_target_owners(
+            concept,
+            mechanics,
+            current_skills=_authoring_bridge_current_skill_payloads(run),
+        )
+        allowed_slots = set(bridge_scope["allowed_skill_slots"])
+        scoped_numeric_ids = {
+            target_id
+            for target_id, owners in owners_by_numeric_target.items()
+            if owners and owners.issubset(allowed_slots)
+        }
+        preserved_numeric_ids = _authoring_bridge_preserved_numeric_ids(run, scoped_numeric_ids)
+        initial_audit = _integrated_initial_numeric_audit(run.audits)
+        initial_payload = initial_audit.get("proposal_payload") if isinstance(initial_audit, Mapping) else None
+        initial_ids = {
+            item.get("target_id") or item.get("authoring_id")
+            for item in initial_payload.get("values", [])
+            if isinstance(item, Mapping)
+        } if isinstance(initial_payload, Mapping) and isinstance(initial_payload.get("values"), list) else set()
+        _, _, _, current_draft_targets, current_target_out_of_scope = _integrated_numeric_target_inventory(
+            run, concept, mechanics,
+        )
+        covered_current_ids = set(current_draft_targets) & initial_ids
+        candidate_allowed_ids = scoped_numeric_ids - preserved_numeric_ids
+        result["allowed_numeric_target_ids"] = sorted(candidate_allowed_ids | covered_current_ids)
+        result["preserved_numeric_target_ids"] = sorted(preserved_numeric_ids)
+        result["out_of_scope_numeric_targets"] = [
+            {
+                "target_id": target_id,
+                "reason_code": (
+                    "SKILL_DEPENDENCY_OUTSIDE_SCOPE"
+                    if owners
+                    else "TARGET_OWNER_UNRESOLVED"
+                ),
+                "required_skill_slots": sorted(owners),
+                "missing_skill_slots": sorted(owners - allowed_slots),
+            }
+            for target_id, owners in sorted(owners_by_numeric_target.items())
+            if target_id not in scoped_numeric_ids
+        ] + current_target_out_of_scope
+        integrated = _integrated_numeric_design_payload(run)
+        if isinstance(integrated, Mapping):
+            result["numeric_coverage"] = copy.deepcopy(integrated.get("draft_target_coverage"))
+        result["numeric_target_status"] = "READY"
+    except (CreativeIRValidationError, ValidationError, TypeError, ValueError):
+        result["numeric_target_status"] = "INVALID_CANDIDATE"
+    return result
+
+
+_GENERATION_FAILURE_STAGE_LABELS = {
+    "core_concept": "核心玩法构思（Stage A）",
+    "skill_mechanics": "完整技能机制生成（Stage B）",
+    "initial_numeric_design": "技能初始数值设计",
+    "numeric_constellations": "数值校准与命座（Stage C）",
+    "compile": "确定性编译",
+    "mechanism_validation": "机制校验",
+    "human_review": "人工审核",
+}
+
+_GENERATION_FAILURE_RULE_MESSAGES = {
+    "FIELD_NOT_ALLOWED": "模型输出了当前阶段契约未定义的字段；需要保留有效语义并移除不支持的字段。",
+    "FREE_ACTIVATION_CONFLICT": "技能被设置为免费释放，但同时声明了冷却、充能或激活资源消耗。",
+    "ACTION_EVENT_UNSUPPORTED": "该动作、技能槽、模式与触发时机的组合没有当前契约支持的执行路径。",
+    "STATE_CONSUMPTION_PRECONDITION_REQUIRED": "状态消耗伤害缺少已声明且可触发的状态前置引用。",
+    "RESOURCE_DIRECTION_CONFLICT": "技能的资源获取或消耗方向与 Stage A 已确认的资源绑定冲突。",
+    "UNKNOWN_STATE": "状态动作引用了未声明的状态，或没有可验证的创建来源。",
+    "MECHANIC_ID_NAMESPACE_COLLISION": "State ID 与 Stage A Resource ID 重名；即使 namespace 不同，也必须为 State 使用独立 ID。",
+    "STATE_CREATION_PATH_REQUIRED": "该 State 已被条件效果读取，但没有受支持且先于触发事件的结构化创建来源；文字说明不算创建动作。",
+    "VALID_CONTENT_CHANGED": "自动修复改动了未授权字段或其他设计内容；为保护原设计，该修复结果已拒绝。",
+    "CONSTELLATION_REQUIRED": "命座提案缺少当前阶段要求的命座内容。",
+}
+
+_GENERATION_PROVIDER_FAILURE_MESSAGES = {
+    "PROVIDER_TIMEOUT": "模型服务响应超时；本次没有得到可用的阶段结果。",
+    "PROVIDER_RATE_LIMITED": "模型服务触发限流；本次没有得到可用的阶段结果。",
+    "PROVIDER_UNAVAILABLE": "模型服务暂不可用；本次没有得到可用的阶段结果。",
+    "PROVIDER_NETWORK_FAILURE": "无法确认模型服务是否收到完整请求；本次没有得到可用的阶段结果。",
+    "PROVIDER_AUTHENTICATION_FAILED": "模型服务认证失败；本次没有得到可用的阶段结果。",
+    "PROVIDER_CONTEXT_LIMIT": "请求超过模型服务的上下文限制；本次没有得到可用的阶段结果。",
+    "PROVIDER_REFUSAL": "模型服务拒绝了本次请求；本次没有得到可用的阶段结果。",
+    "PROVIDER_CONFIGURATION_INVALID": "当前模型配置无法完成本次请求。",
+    "PROVIDER_REQUEST_FAILED": "模型服务请求失败；详细上游信息未对浏览器公开。",
+    "OUTPUT_TRUNCATED": "模型响应达到输出长度上限，完整阶段结构未返回。",
+}
+
+_GENERATION_SAFE_FIELD_PATH = re.compile(r"^[A-Za-z0-9_.\[\]-]{1,240}$")
+_GENERATION_SKILL_FIELD = re.compile(
+    r"^skills\.(basic_attack|passive|e|q|support|r)(.*)$"
+)
+_GENERATION_MODE_INDEX = re.compile(r"\.modes\[(\d+)\]")
+_GENERATION_ACTION_INDEX = re.compile(r"\.actions\[(\d+)\]")
+_GENERATION_SKILL_LABELS = {
+    "basic_attack": "普通攻击",
+    "passive": "被动",
+    "e": "E 技能",
+    "q": "Q 技能",
+    "support": "Support 技能",
+    "r": "R 技能",
+}
+
+
+def _generation_failure_stage_label(stage: Any) -> str:
+    if isinstance(stage, str):
+        return _GENERATION_FAILURE_STAGE_LABELS.get(stage, "生成阶段")
+    return "生成阶段"
+
+
+def _generation_failure_field_label(field_path: str) -> str:
+    """Convert a trusted validator path into a readable skill/action label."""
+
+    match = _GENERATION_SKILL_FIELD.match(field_path)
+    if match is not None:
+        skill_slot, suffix = match.groups()
+        label = _GENERATION_SKILL_LABELS[skill_slot]
+        mode_match = _GENERATION_MODE_INDEX.search(suffix)
+        action_match = _GENERATION_ACTION_INDEX.search(suffix)
+        if mode_match is not None:
+            label += f" · 模式 {int(mode_match.group(1)) + 1}"
+        if action_match is not None:
+            label += f" · 第 {int(action_match.group(1)) + 1} 个动作"
+        if "activation_cost_mode" in suffix or field_path == "skills.support":
+            label += " · 释放契约"
+        elif "timing_intent" in suffix:
+            label += " · 触发时机"
+        elif "condition_state" in suffix:
+            label += " · 状态前置"
+        elif "resource_gain" in suffix:
+            label += " · Resource 获取"
+        elif "resource_spend" in suffix:
+            label += " · Resource 消耗"
+        elif "state_apply" in suffix:
+            label += " · State 施加"
+        elif "state_consume" in suffix:
+            label += " · State 消耗"
+        elif action_match is None and mode_match is None:
+            label += " · 技能机制"
+        else:
+            label += " · 动作字段"
+        return label
+    if field_path.startswith("constellations."):
+        return "对应命座机制"
+    if field_path.startswith("mechanic_program."):
+        return "结构化机制规则"
+    if field_path.startswith(("values.", "numeric_targets.", "growth_anchors")):
+        return "技能数值目标"
+    if field_path.startswith("states."):
+        return "状态定义"
+    return "当前阶段结构字段"
+
+
+def _generation_failure_issues(values: Any, *, source: str) -> list[dict[str, Any]]:
+    if not isinstance(values, list):
+        return []
+    issues: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for item in values[:16]:
+        if not isinstance(item, Mapping):
+            continue
+        field_path = item.get("field_path")
+        if not isinstance(field_path, str) or not _GENERATION_SAFE_FIELD_PATH.fullmatch(field_path):
+            continue
+        rule_code = item.get("rule_code")
+        rule_code = rule_code if isinstance(rule_code, str) and re.fullmatch(
+            r"[A-Z][A-Z0-9_]{1,95}", rule_code
+        ) else "UNKNOWN_FIELD_RULE"
+        identity = (source, field_path, rule_code)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        issues.append({
+            "source": source,
+            "field_path": field_path,
+            "label": _generation_failure_field_label(field_path),
+            "rule_code": rule_code,
+            "error_type": (
+                item.get("error_type")[:96]
+                if isinstance(item.get("error_type"), str)
+                else "UNKNOWN"
+            ),
+            "reason": _GENERATION_FAILURE_RULE_MESSAGES.get(
+                rule_code,
+                "该字段未通过当前阶段的严格结构或机制校验。",
+            ),
+            "expected_type": (
+                item.get("expected_type")[:160]
+                if isinstance(item.get("expected_type"), str)
+                else None
+            ),
+            "actual_type": (
+                item.get("actual_type")[:160]
+                if isinstance(item.get("actual_type"), str)
+                else None
+            ),
+        })
+    return issues
+
+
+def _generation_provider_usage(audits: Any) -> dict[str, Any]:
+    if not isinstance(audits, list):
+        return {
+            "calls": None,
+            "transport_attempts": None,
+            "transport_retries": None,
+            "input_tokens": None,
+            "output_tokens": None,
+            "total_tokens": None,
+            "usage_complete": False,
+        }
+
+    transport_budget = _provider_transport_budget_projection(audits)
+    token_usage = _provider_transport_token_usage(audits)
+    return {
+        "calls": transport_budget["logical_calls"],
+        "transport_attempts": transport_budget["used"],
+        "transport_retries": transport_budget["retries"],
+        "input_tokens": token_usage["input_tokens"],
+        "output_tokens": token_usage["output_tokens"],
+        "total_tokens": token_usage["total_tokens"],
+        "usage_complete": token_usage["complete"] and transport_budget["legacy_detail_complete"],
+    }
+
+
+def _generation_failure_category(
+    error: Mapping[str, Any],
+    details: Mapping[str, Any],
+    *,
+    stage: str,
+    field_errors: list[dict[str, Any]],
+) -> str:
+    code = error.get("code") if isinstance(error.get("code"), str) else ""
+    reason_code = error.get("reason_code") if isinstance(error.get("reason_code"), str) else ""
+    failure_category = details.get("failure_category")
+    provider_status = details.get("provider_http_status")
+
+    if code in {"COMBAT_SKILLKIT_DRAFT_REVISION_CONFLICT", "COMBAT_V6_CANDIDATE_CAS_CONFLICT"} or "CAS" in code:
+        return "CAS_CONFLICT"
+    if code in {"COMBAT_SKILLKIT_DATABASE_WRITE_FAILED", "PERSISTENCE_WRITE_FAILED"} or "DATABASE_WRITE" in reason_code:
+        return "DATABASE_WRITE_FAILED"
+    if reason_code == "PROVIDER_REQUEST_FAILED" and isinstance(provider_status, int):
+        return "PROVIDER_HTTP_ERROR"
+    if reason_code in _GENERATION_PROVIDER_FAILURE_MESSAGES:
+        return reason_code
+    if reason_code == "OUTPUT_TRUNCATED" or failure_category == "response_truncated":
+        return "OUTPUT_TRUNCATED"
+    if failure_category == "provider":
+        return "PROVIDER_HTTP_ERROR" if isinstance(provider_status, int) else "PROVIDER_ERROR"
+    if stage == "numeric_constellations":
+        return "NUMERIC_CALIBRATION_FAILED"
+    rule_codes = {item["rule_code"] for item in field_errors}
+    if rule_codes.intersection({
+        "FREE_ACTIVATION_CONFLICT",
+        "ACTION_EVENT_UNSUPPORTED",
+        "STATE_CONSUMPTION_PRECONDITION_REQUIRED",
+        "RESOURCE_DIRECTION_CONFLICT",
+        "UNKNOWN_STATE",
+        "MECHANIC_ID_NAMESPACE_COLLISION",
+        "STATE_CREATION_PATH_REQUIRED",
+    }):
+        return "MECHANISM_CONTRACT_INVALID"
+    if (
+        reason_code == "STAGE_RESPONSE_SCHEMA_INVALID"
+        or failure_category in {"schema_validation", "response_contract", "response_truncated", "provider_response"}
+    ):
+        return "OUTPUT_SCHEMA_INVALID"
+    if code.startswith("COMBAT_CANON") or stage == "canon":
+        return "CANON_VALIDATION_FAILED"
+    if stage in {"skill_mechanics", "initial_numeric_design", "numeric_constellations"}:
+        return "DESIGN_STAGE_FAILED"
+    return "UNKNOWN"
+
+
+def _generation_failure_summary(
+    run: Any,
+    *,
+    effective_status: str,
+    status_evidence: Mapping[str, Any],
+    resume_available: bool,
+) -> dict[str, Any] | None:
+    """Build a safe, user-facing failure explanation from persisted Run evidence."""
+
+    if effective_status not in {"FAILED", "INTERRUPTED_UNKNOWN"}:
+        return None
+    error = run.error if isinstance(run.error, Mapping) else {}
+    safe_error = _safe_stage_error(error) if error else None
+    details = safe_error.get("details", {}) if isinstance(safe_error, Mapping) else {}
+    details = details if isinstance(details, Mapping) else {}
+    stage = (
+        safe_error.get("stage")
+        if isinstance(safe_error, Mapping) and isinstance(safe_error.get("stage"), str)
+        else run.current_stage
+    )
+    stage = stage if isinstance(stage, str) else "unknown"
+    initial_issues = _generation_failure_issues(details.get("field_errors"), source="INITIAL_RESPONSE")
+    repair_error = details.get("repair_failure")
+    repair_error = repair_error if isinstance(repair_error, Mapping) else {}
+    repair_issues = _generation_failure_issues(
+        details.get("repair_field_errors") or repair_error.get("field_errors"),
+        source="AUTO_REPAIR",
+    )
+    error_code = safe_error.get("code") if isinstance(safe_error, Mapping) else None
+    reason_code = safe_error.get("reason_code") if isinstance(safe_error, Mapping) else None
+    response_contract = details.get("response_contract")
+    response_contract = response_contract if isinstance(response_contract, str) else None
+    source_context = run.character_context if isinstance(run.character_context, Mapping) else {}
+    draft_snapshot = source_context.get(_CURRENT_AUTHORING_DRAFT_SNAPSHOT_KEY)
+    draft_snapshot = draft_snapshot if isinstance(draft_snapshot, Mapping) else {}
+    draft_id = draft_snapshot.get("draft_id") if isinstance(draft_snapshot.get("draft_id"), str) else None
+    draft_revision = draft_snapshot.get("revision")
+    if isinstance(draft_revision, bool) or not isinstance(draft_revision, int):
+        draft_revision = None
+    if effective_status == "INTERRUPTED_UNKNOWN":
+        category = "TERMINAL_STATUS_UNKNOWN"
+        title = "任务状态未确认"
+        reason = (
+            "数据库状态与终态故障证据表明，任务未能确认写入最终状态；系统没有自动恢复或重新调用模型。"
+            if status_evidence.get("source") == "TERMINAL_WRITE_DIAGNOSTIC"
+            else "当前证据无法确认 Provider 请求是否完成；系统没有自动恢复或重新调用模型。"
+        )
+    else:
+        category = _generation_failure_category(error, details, stage=stage, field_errors=initial_issues + repair_issues)
+        title = "AI 方案生成失败"
+        all_issues = initial_issues + repair_issues
+        distinct_reasons = list(dict.fromkeys(item["reason"] for item in all_issues))
+        if category in _GENERATION_PROVIDER_FAILURE_MESSAGES:
+            reason = _GENERATION_PROVIDER_FAILURE_MESSAGES[category]
+        elif category == "PROVIDER_HTTP_ERROR":
+            reason = (
+                f"模型服务返回 HTTP {details['provider_http_status']}；上游错误正文未公开。"
+                if isinstance(details.get("provider_http_status"), int)
+                else "模型服务请求失败；上游错误正文未公开。"
+            )
+        elif category == "CAS_CONFLICT":
+            reason = "草稿修订已变化；本次操作没有覆盖更新后的草稿。"
+        elif category == "DATABASE_WRITE_FAILED":
+            reason = "生成结果未能安全写入任务记录；请先核对 SQLite 与 Run 状态。"
+        elif distinct_reasons:
+            priority_rules = {
+                "FREE_ACTIVATION_CONFLICT",
+                "ACTION_EVENT_UNSUPPORTED",
+                "STATE_CONSUMPTION_PRECONDITION_REQUIRED",
+                "RESOURCE_DIRECTION_CONFLICT",
+                "UNKNOWN_STATE",
+                "STATE_CREATION_PATH_REQUIRED",
+            }
+            ordered_issues = sorted(
+                all_issues,
+                key=lambda item: item["rule_code"] not in priority_rules,
+            )
+            visible_causes = [
+                f"{item['label']}：{item['reason']}"
+                for item in ordered_issues[:2]
+            ]
+            extra_cause_count = max(0, len(ordered_issues) - len(visible_causes))
+            reason = "；".join(visible_causes)
+            if extra_cause_count:
+                reason += f"；另有 {extra_cause_count} 项字段问题列在下方"
+            if details.get("automatic_repair_status") == "FAILED":
+                reason += "；自动修复后仍有未解决问题"
+        else:
+            reason = "生成未完成，当前保存的诊断无法进一步确认具体原因。"
+
+    stage_status = run.stage_status if isinstance(run.stage_status, Mapping) else {}
+    stage_order = (
+        "core_concept", "skill_mechanics", "initial_numeric_design",
+        "numeric_constellations", "compile", "mechanism_validation", "human_review",
+    )
+    last_successful_stage = next(
+        (item for item in reversed(stage_order) if stage_status.get(item) == "SUCCEEDED"),
+        None,
+    )
+    has_skill_candidate = isinstance(run.skill_proposal, Mapping)
+    has_numeric_candidate = isinstance(run.numeric_proposal, Mapping)
+    has_final_candidate = isinstance(run.final_kit, Mapping)
+    has_core_concept = isinstance(run.core_proposal, Mapping)
+    acceptance_recorded = any(
+        isinstance(item, Mapping)
+        and item.get("stage") == "v6_candidate_acceptance"
+        and item.get("outcome") == "SUCCEEDED"
+        for item in (run.audits if isinstance(run.audits, list) else [])
+    )
+    candidate_status = (
+        "SKILL_CANDIDATE_AVAILABLE" if has_skill_candidate or has_final_candidate
+        else "NUMERIC_CANDIDATE_AVAILABLE" if has_numeric_candidate
+        else "CORE_CONCEPT_ONLY" if has_core_concept
+        else "NO_CANDIDATE"
+    )
+    draft_write_status = "ACCEPTANCE_RECORDED" if acceptance_recorded else "NOT_WRITTEN"
+    if effective_status == "INTERRUPTED_UNKNOWN":
+        draft_write_status = "UNKNOWN"
+    last_successful_label = _generation_failure_stage_label(last_successful_stage) if last_successful_stage else None
+    stage_labels = [
+        _generation_failure_stage_label(item)
+        for item in stage_order
+        if stage_status.get(item) == "NOT_STARTED"
+    ]
+    if effective_status == "INTERRUPTED_UNKNOWN":
+        next_action = {
+            "kind": "CHECK_STATUS",
+            "text": "先重新读取 Run 与状态证据；在结果确认前不要重试。",
+            "provider_call_may_occur": False,
+        }
+    elif category == "CAS_CONFLICT":
+        next_action = {
+            "kind": "CHECK_CURRENT_DRAFT",
+            "text": "先读取最新 Draft revision，再由用户决定是否重新检查影响；本操作不应重发模型请求。",
+            "provider_call_may_occur": False,
+        }
+    elif category == "DATABASE_WRITE_FAILED":
+        next_action = {
+            "kind": "CHECK_PERSISTENCE_STATE",
+            "text": "先核对 SQLite、Run 与 Draft 的持久状态；确认前不要继续或重新生成。",
+            "provider_call_may_occur": False,
+        }
+    elif category == "PROVIDER_TIMEOUT" or reason_code == "PROVIDER_NETWORK_FAILURE" or details.get("provider_call_status") == "UNKNOWN":
+        next_action = {
+            "kind": "CHECK_PROVIDER_STATUS",
+            "text": "Provider 调用结果可能尚未确认；先核对该 attempt 是否结束与用量，再决定是否继续或创建新 Run。",
+            "provider_call_may_occur": False,
+        }
+    elif resume_available:
+        provider_stage = stage in _STAGED_PROVIDER_PHASES
+        next_action = {
+            "kind": "EXPLICIT_RESUME",
+            "text": (
+                "Run 已明确失败。后端允许用户显式继续当前阶段一次；这会发起新的模型请求，可能产生新的用量。"
+                if provider_stage
+                else "Run 已明确失败。后端允许用户显式继续确定性阶段；不会发起模型请求。"
+            ),
+            "provider_call_may_occur": provider_stage,
+        }
+    else:
+        next_action = {
+            "kind": "REVIEW_BEFORE_NEW_RUN",
+            "text": "当前 Run 不能继续；修订设计要求后可由用户发起新一轮生成，可能产生新的模型用量。",
+            "provider_call_may_occur": True,
+        }
+
+    usage = _generation_provider_usage(run.audits)
+    repair_status = details.get("automatic_repair_status")
+    if repair_status not in {"SUCCEEDED", "FAILED", "NOT_ATTEMPTED", "SKIPPED"}:
+        repair_status = "UNKNOWN" if details.get("automatic_repair_attempts") else "NOT_ATTEMPTED"
+    repair_attempts = details.get("automatic_repair_attempts")
+    if isinstance(repair_attempts, bool) or not isinstance(repair_attempts, int) or repair_attempts < 0:
+        repair_attempts = None
+    repair_summary = {
+        "status": repair_status,
+        "attempts": repair_attempts,
+        "remaining_issues": repair_issues,
+        "text": (
+            f"自动修复尝试 {repair_attempts} 次，但结果仍未通过严格校验。"
+            if repair_status == "FAILED" and repair_attempts is not None
+            else "自动修复未能确认结果。" if repair_status == "FAILED"
+            else "自动修复已通过当前校验。" if repair_status == "SUCCEEDED"
+            else "没有执行自动修复。" if repair_status == "NOT_ATTEMPTED"
+            else "自动修复状态未记录。"
+        ),
+    }
+
+    all_issues = initial_issues + repair_issues
+    diagnostic_reference = details.get("diagnostic_reference")
+    if not isinstance(diagnostic_reference, str):
+        terminal_diagnostic = status_evidence.get("terminal_failure_diagnostic")
+        diagnostic_reference = (
+            terminal_diagnostic.get("diagnostic_reference")
+            if isinstance(terminal_diagnostic, Mapping)
+            else None
+        )
+    technical_details = {
+        "run_id": run.run_id if isinstance(run.run_id, str) else "unknown",
+        "provider": run.provider if isinstance(run.provider, str) else "unknown",
+        "model": run.model if isinstance(run.model, str) else "unknown",
+        "stage": stage,
+        "error_code": error_code,
+        "reason_code": reason_code,
+        "response_contract": response_contract,
+        "provider_http_status": (
+            details.get("provider_http_status")
+            if isinstance(details.get("provider_http_status"), int)
+            and not isinstance(details.get("provider_http_status"), bool)
+            else None
+        ),
+        "provider_call_status": details.get("provider_call_status")
+        if isinstance(details.get("provider_call_status"), str)
+        else None,
+        "diagnostic_reference": diagnostic_reference if isinstance(diagnostic_reference, str) else None,
+        "field_errors": initial_issues,
+        "repair_field_errors": repair_issues,
+        "status_evidence": {
+            key: status_evidence[key]
+            for key in ("source", "confidence", "diagnostic_status", "persisted_status", "effective_status")
+            if key in status_evidence
+        },
+        "provider_usage": usage,
+        "artifact_status": details.get("diagnostic_artifact_status")
+        if isinstance(details.get("diagnostic_artifact_status"), str)
+        else None,
+    }
+    impact_summary = (
+        "核心玩法构思仅保留在 Generation Run；本次没有可审核的完整技能候选，也没有将生成内容写入 Draft 或 Canon。"
+        if candidate_status == "CORE_CONCEPT_ONLY"
+        else "本次生成阶段没有直接写入 Draft 或 Canon；候选与当前作品保持分离。"
+        if draft_write_status == "NOT_WRITTEN"
+        else "已有采纳审计；请以所列 Draft 修订与审计范围核对写入结果。"
+        if draft_write_status == "ACCEPTANCE_RECORDED"
+        else "任务状态未确认；Draft 写入影响暂时不能据此判定。"
+    )
+    issue_lines = [
+        f"- {item['label']}：{item['reason']} [{item['field_path']} / {item['rule_code']}]"
+        for item in all_issues[:10]
+    ]
+    copy_lines = [
+        "Combat Designer 失败诊断摘要",
+        f"Run ID: {technical_details['run_id']}",
+        f"状态: {effective_status}",
+        f"失败阶段: {_generation_failure_stage_label(stage)}",
+        f"类别: {category}",
+        f"原因: {reason}",
+        f"影响: {impact_summary}",
+        f"自动修复: {repair_summary['text']}",
+        f"下一步: {next_action['text']}",
+        f"Provider / Model: {technical_details['provider']} / {technical_details['model']}",
+    ]
+    if draft_id:
+        copy_lines.append(f"Draft: {draft_id} · revision {draft_revision if draft_revision is not None else 'unknown'}")
+    if error_code:
+        copy_lines.append(f"错误码: {error_code} · {reason_code or 'unknown'}")
+    if usage["calls"] is not None:
+        token_text = (
+            f" · {usage['total_tokens']} tokens"
+            if usage["total_tokens"] is not None
+            else " · token 用量未知"
+        )
+        copy_lines.append(
+            f"模型调用记录: {usage['calls']} 次 · 传输重试 {usage['transport_retries']}{token_text}"
+        )
+    copy_lines.extend(issue_lines)
+
+    return {
+        "schema_version": "combat-generation-failure-summary/1",
+        "status": effective_status,
+        "category": category,
+        "title": title,
+        "stage": stage,
+        "stage_label": _generation_failure_stage_label(stage),
+        "reason": reason,
+        "progress_text": (
+            f"{_generation_failure_stage_label(stage)}失败 · {repair_summary['text']}"
+            if effective_status == "FAILED"
+            else "任务状态未确认 · 不会自动恢复或重试"
+        ),
+        "affected_fields": initial_issues,
+        "repair": repair_summary,
+        "impact": {
+            "candidate_status": candidate_status,
+            "draft_write_status": draft_write_status,
+            "draft_id": draft_id,
+            "draft_revision": draft_revision,
+            "canon_write_status": "NOT_PUBLISHED" if draft_write_status != "UNKNOWN" else "UNKNOWN",
+            "last_successful_stage": last_successful_stage,
+            "last_successful_stage_label": last_successful_label,
+            "not_started_stages": stage_labels,
+            "text": impact_summary,
+        },
+        "next_action": next_action,
+        "provider_usage": usage,
+        "diagnostics": technical_details,
+        "copy_text": "\n".join(copy_lines)[:6000],
+    }
+
+
+def _generation_run_resume_available(run: Any) -> bool:
+    return (
+        run.pipeline_version in {3, 4, _STAGED_PIPELINE_VERSION, _V6_PIPELINE_VERSION}
+        and not _is_v6_stage_b_only_run(run)
+        and not _is_design_first_run(run)
+        and run.status in {"FAILED", "INTERRUPTED_UNKNOWN", "CANCELLED"}
+        and run.resume_count < 1
+        and (
+            run.pipeline_version < _AUTO_REPAIR_PIPELINE_VERSION
+            or run.current_stage not in _STAGED_PROVIDER_PHASES
+            or (
+                _provider_attempt_count(run.audits) < _MAX_PROVIDER_CALLS_PER_RUN
+                and _provider_attempt_count(run.audits, stage=run.current_stage)
+                < _manual_resume_stage_limit(run, run.current_stage)
+            )
+        )
+    )
+
+
 def _generation_run_payload(
     run: Any,
     *,
     diagnostic_artifact_status: str | None = None,
     authoring_draft: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
+    status_projection = _generation_run_status_projection(run)
+    resume_available = _generation_run_resume_available(run)
+    generation_base_kit = None
+    if run.final_kit is not None:
+        generation_base_kit = copy.deepcopy(run.base_kit)
+        if isinstance(generation_base_kit, dict):
+            # The growth-curve snapshot is compiler input, not part of the
+            # user-facing SkillKit comparison.
+            generation_base_kit.pop("_numeric_growth_curve_snapshot", None)
+        else:
+            generation_base_kit = None
     error = copy.deepcopy(run.error)
     if isinstance(error, Mapping) and diagnostic_artifact_status is not None:
         details = error.get("details")
@@ -13943,9 +22793,42 @@ def _generation_run_payload(
             error["details"] = updated_details
         elif error.get("stage") == "numeric_constellations":
             error["details"] = {"diagnostic_artifact_status": diagnostic_artifact_status}
-    return {
+    run_context = run.character_context if isinstance(run.character_context, Mapping) else {}
+    draft_snapshot = run_context.get(_CURRENT_AUTHORING_DRAFT_SNAPSHOT_KEY)
+    input_authoring_draft = None
+    if isinstance(draft_snapshot, Mapping):
+        draft_id = draft_snapshot.get("draft_id")
+        draft_revision = draft_snapshot.get("revision")
+        if isinstance(draft_id, str) and isinstance(draft_revision, int) and not isinstance(draft_revision, bool):
+            input_authoring_draft = {"draft_id": draft_id, "revision": draft_revision}
+            bridge_scope = _authoring_bridge_scope(run)
+            if bridge_scope is not None:
+                numeric_values = draft_snapshot.get("numeric_values")
+                input_authoring_draft["numeric_values"] = (
+                    copy.deepcopy(numeric_values) if isinstance(numeric_values, list) else []
+                )
+                numeric_target_coverage = draft_snapshot.get("numeric_target_coverage")
+                if isinstance(numeric_target_coverage, Mapping):
+                    input_authoring_draft["numeric_target_coverage"] = copy.deepcopy(dict(numeric_target_coverage))
+                draft_content = draft_snapshot.get("content")
+                saved_skills = draft_content.get("skills") if isinstance(draft_content, Mapping) else None
+                input_authoring_draft["skills"] = (
+                    {
+                        slot: copy.deepcopy(saved_skills[slot])
+                        for slot in bridge_scope["allowed_skill_slots"]
+                        if isinstance(saved_skills, Mapping) and slot in saved_skills
+                    }
+                )
+    payload = {
         "schema_version": "combat-skillkit-generation-run/2.0",
         "pipeline_version": run.pipeline_version,
+        "revision": run.revision,
+        "generation_contract": (
+            _V6_UNIFIED_GENERATION_CONTRACT if _is_v6_unified_run(run) else None
+        ),
+        "generation_mode": "design_first" if _is_design_first_run(run) else "runtime",
+        "input_authoring_draft": input_authoring_draft,
+        "authoring_bridge": _authoring_bridge_run_payload(run),
         "workflow_mode": (
             "product_workbench_vnext"
             if _PRODUCT_WORKBENCH_SCOPE in run.scope
@@ -13957,46 +22840,1779 @@ def _generation_run_payload(
         "source_fingerprint": run.source_fingerprint,
         "provider": run.provider,
         "model": run.model,
-        "status": run.status,
+        "status": status_projection["effective_status"],
         "current_stage": run.current_stage,
-        "stage_status": dict(run.stage_status),
+        "stage_status": status_projection["stage_status"],
         "core_proposal": copy.deepcopy(run.core_proposal),
         "skill_proposal": copy.deepcopy(run.skill_proposal),
         "numeric_proposal": copy.deepcopy(run.numeric_proposal),
-        "authoring_skill_proposals": _pending_authoring_skill_proposals(run.audits, authoring_draft),
+        "integrated_numeric_design": _integrated_numeric_design_payload(run),
+        "authoring_skill_proposals": _pending_authoring_skill_proposals(
+            run.audits, authoring_draft, run_id=run.run_id,
+        ),
         "authoring_numeric_proposal": _pending_authoring_numeric_proposal(run.audits, authoring_draft),
+        "authoring_mechanic_recovery_proposal": next((
+            copy.deepcopy(item["recovery_proposal"])
+            for item in reversed(run.audits)
+            if isinstance(item, Mapping) and item.get("stage") == "authoring_mechanic_recovery"
+            and item.get("outcome") == "SUCCEEDED"
+            and isinstance(item.get("recovery_proposal"), Mapping)
+        ), None),
         "authoring_constellation_modifications": _pending_constellation_modifications(run.audits, authoring_draft),
         "authoring_name_proposals": _pending_authoring_name_proposals(run.audits, authoring_draft),
         "recent_authoring_change": _recent_authoring_change(run.audits),
         "final_kit": copy.deepcopy(run.final_kit),
+        "generation_base_kit": generation_base_kit,
         "error": _safe_stage_error(error),
-        "audits": [_safe_stage_details(item) for item in run.audits],
+        "audits": [_safe_generation_audit(item) for item in run.audits],
+        "provider_transport_budget": _provider_transport_budget_projection(run.audits),
         "cancel_requested": run.cancel_requested,
-        "resume_available": (
-            run.pipeline_version in {3, _STAGED_PIPELINE_VERSION}
-            and run.status in {"FAILED", "INTERRUPTED_UNKNOWN", "CANCELLED"}
-            and run.resume_count < 1
-            and (
-                run.pipeline_version < _AUTO_REPAIR_PIPELINE_VERSION
-                or run.current_stage not in _STAGED_PROVIDER_PHASES
-                or (
-                    _provider_attempt_count(run.audits) < _MAX_PROVIDER_CALLS_PER_RUN
-                    and _provider_attempt_count(run.audits, stage=run.current_stage)
-                    < _manual_resume_stage_limit(run, run.current_stage)
-                )
-            )
-        ),
+        "resume_available": resume_available,
         "resume_count": run.resume_count,
         "max_provider_calls": (
-            _MAX_PROVIDER_CALLS_PER_STAGE * 2
+            (
+                1
+                if any(
+                    item.get("stage") == "core_concept"
+                    and item.get("attempt_kind") == "REUSED_CORE_CONCEPT"
+                    for item in run.audits
+                )
+                or (
+                    _is_explicit_full_redesign_run(run)
+                    and run.stage_status.get("core_concept") == "NOT_STARTED"
+                )
+                else 2
+            )
+            if _is_design_first_run(run)
+            else _MAX_PROVIDER_CALLS_PER_RUN
+            if _is_v6_unified_run(run)
+            else _MAX_PROVIDER_CALLS_PER_STAGE * 2
             if _PRODUCT_WORKBENCH_SCOPE in run.scope
             else _MAX_PROVIDER_CALLS_PER_RUN
             if run.pipeline_version >= _AUTO_REPAIR_PIPELINE_VERSION
             else 3 if run.pipeline_version == 3 else 2
         ),
-        "manual_resume_call_limit": 1,
+        "manual_resume_call_limit": 0 if _is_design_first_run(run) else 1,
         "created_at": run.created_at,
         "updated_at": run.updated_at,
+    }
+    if _is_v6_stage_b_only_run(run):
+        payload.update({
+            "stop_after_stage": "skill_mechanics",
+            "max_provider_calls": (
+                _V6_STAGE_B_PRO_EXPERIMENT_MAX_TRANSPORT_ATTEMPTS
+                if _is_v6_stage_b_pro_experiment_run(run)
+                else _MAX_PROVIDER_CALLS_PER_STAGE
+            ),
+            "manual_resume_call_limit": 0,
+        })
+    if _is_v6_stage_b_pro_experiment_run(run):
+        reuse_audit = next((
+            item for item in run.audits
+            if item.get("stage") == "core_concept"
+            and item.get("attempt_kind") == "REUSED_CORE_CONCEPT"
+        ), {})
+        payload.update({
+            "stage_b_model_experiment": DEEPSEEK_V4_PRO_MODEL_ID,
+            "comparison_run_id": reuse_audit.get("comparison_run_id"),
+            "stage_b_experiment_provenance": {
+                key: reuse_audit.get(key)
+                for key in (
+                    "source_run_id",
+                    "source_run_revision",
+                    "source_provider",
+                    "source_model",
+                    "source_digest",
+                    "source_character_fingerprint",
+                    "source_context_digest",
+                    "target_provider",
+                    "target_model",
+                    "comparison_run_id",
+                    "comparison_run_revision",
+                    "comparison_core_digest",
+                )
+            },
+        })
+    payload.update({
+        "persisted_status": status_projection["persisted_status"],
+        "effective_status": status_projection["effective_status"],
+        "persisted_stage_status": status_projection["persisted_stage_status"],
+        "status_evidence": status_projection["status_evidence"],
+    })
+    return payload
+
+
+def _v6_skill_revision_record(unit: Any, run: Any, draft_id: str | None = None) -> Any | None:
+    """Bind an auxiliary proposal to the Draft that actually accepted this V6 Run."""
+    if not _is_v6_unified_run(run) or run.status != "SUCCEEDED":
+        return None
+    acceptance = next((
+        item for item in reversed(run.audits)
+        if isinstance(item, Mapping) and item.get("stage") == "v6_candidate_acceptance"
+        and item.get("outcome") == "SUCCEEDED"
+    ), None)
+    bound_id = acceptance.get("draft_id") if acceptance is not None else None
+    if not isinstance(bound_id, str) or (draft_id is not None and draft_id != bound_id):
+        return None
+    try:
+        record = unit.combat_skillkit_drafts.get(bound_id)
+    except PersistenceRecordNotFoundError:
+        return None
+    if record.character_id != run.character_id or record.schema_version != "combat_authoring_draft_v1":
+        return None
+    return record
+
+
+def _v6_candidate_review_context(
+    unit: Any,
+    run: Any,
+) -> tuple[CombatAuthoringDraftV1, dict[str, Any]]:
+    """Load immutable V6 candidate snapshots and the exact Draft revision they target."""
+
+    if _is_design_first_run(run):
+        raise WebApplicationError(
+            "COMBAT_V6_DESIGN_FIRST_REVIEW_ONLY",
+            "Design-first 策划文本必须先由用户审核；它不是可采纳的 Typed SkillKit 候选。",
+            status_code=409,
+            stage="v6_candidate_review",
+            retryable=False,
+        )
+    if _is_v6_stage_b_only_run(run):
+        raise WebApplicationError(
+            "COMBAT_V6_STAGE_B_REVIEW_ONLY",
+            "该候选仅用于技能机制审核。完整采纳需要通过数值与编译阶段的方案。",
+            status_code=409,
+            stage="v6_candidate_review",
+            retryable=False,
+        )
+    if any(item.get("stage") == "v6_candidate_review" and item.get("outcome") == "REJECTED" for item in run.audits):
+        raise _conflict_error("该 V6 候选已明确拒绝；原候选和审计仍保留，不能直接采纳。")
+    if not _is_v6_unified_run(run) or run.status != "SUCCEEDED":
+        raise WebApplicationError(
+            "COMBAT_V6_CANDIDATE_UNAVAILABLE",
+            "只有完整成功的 V6 联合候选可以进入采纳审核。",
+            status_code=409,
+            stage="v6_candidate_review",
+            retryable=False,
+        )
+    try:
+        concept = concept_ir_from_payload(run.core_proposal)
+        mechanics = mechanics_ir_from_payload(run.skill_proposal, concept=concept)
+    except (CreativeIRValidationError, ValidationError, TypeError, ValueError):
+        raise WebApplicationError(
+            "COMBAT_V6_CANDIDATE_INVALID",
+            "Generation Run 中的 Stage A/B 候选无法通过当前创作契约校验；草稿未修改。",
+            status_code=409,
+            stage="v6_candidate_review",
+            retryable=False,
+        ) from None
+
+    candidate = extract_authoring_draft(
+        run.skill_proposal,
+        run.run_id,
+        core_concept=run.core_proposal,
+        base_kit=run.base_kit,
+    )
+    candidate.creative_brief = run.brief
+    candidate = _bind_authoring_stage_b_snapshot(candidate, mechanics)
+
+    initial_audit = _integrated_initial_numeric_audit(run.audits)
+    if initial_audit is None:
+        raise WebApplicationError(
+            "COMBAT_V6_NUMERIC_CANDIDATE_UNAVAILABLE",
+            "V6 Run 缺少通过验证的 Stage B 初始数值；不能采纳候选。",
+            status_code=409,
+            stage="v6_candidate_review",
+            retryable=False,
+        )
+    try:
+        initial = CombatAuthoringNumericProposalIRV2.model_validate(
+            initial_audit["proposal_payload"]
+        )
+    except (ValidationError, KeyError, TypeError):
+        raise WebApplicationError(
+            "COMBAT_V6_NUMERIC_CANDIDATE_INVALID",
+            "Stage B 初始数值快照无法通过结构校验；草稿未修改。",
+            status_code=409,
+            stage="v6_candidate_review",
+            retryable=False,
+        ) from None
+
+    calibration_audit = next((
+        audit for audit in reversed(run.audits)
+        if isinstance(audit, Mapping)
+        and audit.get("stage") == "numeric_constellations"
+        and audit.get("outcome") == "SUCCEEDED"
+        and isinstance(audit.get("calibrated_proposal_payload"), Mapping)
+    ), None)
+    calibrated = None
+    if calibration_audit is not None:
+        try:
+            calibrated = CombatAuthoringNumericProposalIRV2.model_validate(
+                calibration_audit["calibrated_proposal_payload"]
+            )
+        except (ValidationError, TypeError):
+            raise WebApplicationError(
+                "COMBAT_V6_CALIBRATION_CANDIDATE_INVALID",
+                "Stage C 校准快照无法通过结构校验；草稿未修改。",
+                status_code=409,
+                stage="v6_candidate_review",
+                retryable=False,
+            ) from None
+
+    targets, candidate_target_ids, _, draft_targets_by_id, _ = _integrated_numeric_target_inventory(
+        run, concept, mechanics,
+    )
+    all_target_by_id = {item.key: item for item in targets}
+    initial_by_id = {
+        item.target_id or item.authoring_id: item
+        for item in initial.values
+    }
+    initial_ids = set(initial_by_id)
+    if (
+        not candidate_target_ids.issubset(initial_ids)
+        or not initial_ids.issubset(set(all_target_by_id))
+        or len(initial_by_id) != len(initial.values)
+        or any(
+            initial_by_id[target_id].target_fingerprint != draft_targets_by_id[target_id].get("source_fingerprint")
+            or initial_by_id[target_id].unit != draft_targets_by_id[target_id].get("unit")
+            for target_id in initial_ids & set(draft_targets_by_id)
+        )
+    ):
+        raise WebApplicationError(
+            "COMBAT_V6_NUMERIC_TARGET_BINDING_INVALID",
+            "Stage B 数值目标与同一 Run 的机制目标目录不一致；草稿未修改。",
+            status_code=409,
+            stage="v6_candidate_review",
+            retryable=False,
+        )
+    calibrated_by_id = ({
+        item.target_id or item.authoring_id: item
+        for item in calibrated.values
+    } if calibrated is not None else {})
+    if calibrated is not None and (
+        not candidate_target_ids.issubset(set(calibrated_by_id))
+        or not set(calibrated_by_id).issubset(initial_ids)
+        or len(calibrated_by_id) != len(calibrated.values)
+        or any(
+            calibrated_by_id[target_id].target_fingerprint != draft_targets_by_id[target_id].get("source_fingerprint")
+            or calibrated_by_id[target_id].unit != draft_targets_by_id[target_id].get("unit")
+            for target_id in set(calibrated_by_id) & set(draft_targets_by_id)
+        )
+        or [item.model_dump(mode="json") for item in calibrated.constellations]
+        != [item.model_dump(mode="json") for item in initial.constellations]
+    ):
+        raise WebApplicationError(
+            "COMBAT_V6_CALIBRATION_BINDING_INVALID",
+            "Stage C 与 Stage B 的目标或命座不一致；校准候选未应用。",
+            status_code=409,
+            stage="v6_candidate_review",
+            retryable=False,
+        )
+
+    target_by_id = {target_id: all_target_by_id[target_id] for target_id in initial_ids}
+
+    input_snapshot = _generation_run_payload(run).get("input_authoring_draft")
+    bridge_payload = _authoring_bridge_run_payload(run)
+    if bridge_payload is not None and (
+        not isinstance(input_snapshot, Mapping)
+        or input_snapshot.get("draft_id") != bridge_payload["source_draft_id"]
+        or input_snapshot.get("revision") != bridge_payload["source_revision"]
+        or bridge_payload["numeric_target_status"] != "READY"
+    ):
+        raise WebApplicationError(
+            "COMBAT_V6_AUTHORING_BRIDGE_INVALID",
+            "历史草稿桥接候选与其绑定修订或目标目录不一致；没有修改 Draft。",
+            status_code=409,
+            stage="v6_candidate_review",
+            retryable=False,
+        )
+    last_acceptance = next((
+        item for item in reversed(run.audits)
+        if isinstance(item, Mapping)
+        and item.get("stage") == "v6_candidate_acceptance"
+        and item.get("outcome") == "SUCCEEDED"
+    ), None)
+    if isinstance(last_acceptance, Mapping):
+        target_draft_id = last_acceptance.get("draft_id")
+        authorized_revision = last_acceptance.get("to_revision")
+        source_kind = "accepted_candidate"
+    elif isinstance(input_snapshot, Mapping):
+        target_draft_id = input_snapshot.get("draft_id")
+        authorized_revision = input_snapshot.get("revision")
+        source_kind = "input_snapshot"
+    else:
+        target_draft_id = None
+        authorized_revision = None
+        source_kind = "new_draft"
+
+    draft_record = None
+    existing_draft_ids: list[str] = []
+    if isinstance(target_draft_id, str):
+        try:
+            draft_record = unit.combat_skillkit_drafts.get(target_draft_id)
+        except PersistenceRecordNotFoundError:
+            pass
+        if draft_record is not None and draft_record.schema_version != "combat_authoring_draft_v1":
+            draft_record = None
+    else:
+        existing_draft_ids = [
+            item.draft_id for item in unit.combat_skillkit_drafts.list_for_character(run.character_id)
+            if item.schema_version == "combat_authoring_draft_v1"
+        ]
+
+    numeric_audits = _authoring_numeric_audit_history(unit, draft_record, run)
+
+    context = {
+        "draft_record": draft_record,
+        "target_draft_id": target_draft_id,
+        "authorized_revision": authorized_revision,
+        "source_kind": source_kind,
+        "existing_draft_ids": existing_draft_ids,
+        "input_snapshot": input_snapshot,
+        "last_acceptance": last_acceptance,
+        "candidate_mechanics": mechanics,
+        "candidate_concept": concept,
+        "initial_numeric": initial,
+        "calibrated_numeric": calibrated,
+        "targets": target_by_id,
+        "initial_by_id": initial_by_id,
+        "calibrated_by_id": calibrated_by_id,
+        "candidate_target_ids": candidate_target_ids,
+        "draft_target_ids": initial_ids & set(draft_targets_by_id),
+        "draft_targets_by_id": draft_targets_by_id,
+        "authoring_bridge": bridge_payload,
+        "numeric_audits": numeric_audits,
+    }
+    return candidate, context
+
+
+def _authoring_numeric_audit_history(
+    unit: Any,
+    draft_record: Any | None,
+    current_run: Any | None = None,
+) -> list[Any]:
+    """Read the Draft-linked audit first, then the current candidate Run audit."""
+    audits: list[Any] = []
+    draft_run_id = (
+        draft_record.payload.get("run_id")
+        if draft_record is not None and isinstance(draft_record.payload, Mapping)
+        else None
+    )
+    linked_run = None
+    if isinstance(draft_run_id, str) and draft_run_id:
+        if current_run is not None and current_run.run_id == draft_run_id:
+            linked_run = current_run
+        else:
+            try:
+                linked_run = unit.combat_skillkit_generation_runs.get(draft_run_id)
+            except PersistenceRecordNotFoundError:
+                linked_run = None
+        if (
+            linked_run is not None
+            and linked_run.character_id == draft_record.character_id
+            and linked_run.source_fingerprint == draft_record.source_fingerprint
+        ):
+            audits.extend(linked_run.audits)
+
+    if (
+        current_run is not None
+        and (linked_run is None or current_run.run_id != linked_run.run_id)
+        and draft_record is not None
+        and current_run.character_id == draft_record.character_id
+        and current_run.source_fingerprint == draft_record.source_fingerprint
+    ):
+        audits.extend(current_run.audits)
+    elif current_run is not None and draft_record is None:
+        audits.extend(current_run.audits)
+    return audits
+
+
+def _v6_candidate_action_references(
+    mechanics: CombatSkillKitMechanicIRV2,
+) -> dict[tuple[str, str], set[str]]:
+    references: dict[tuple[str, str], set[str]] = {}
+    for slot, skill in mechanics.skills.items():
+        actions = [*skill.actions, *(action for mode in skill.modes for action in mode.actions)]
+        for action in actions:
+            reference_id = getattr(action, "reference_id", None)
+            if not isinstance(reference_id, str):
+                continue
+            if action.kind in {"resource_gain", "resource_spend"}:
+                references.setdefault(("resource", reference_id), set()).add(slot)
+            elif action.kind in {"state_apply", "state_consume", "state_clear"}:
+                references.setdefault(("state", reference_id), set()).add(slot)
+    return references
+
+
+def _authoring_bridge_numeric_target_ids(
+    allowed_skill_slots: list[str],
+    concept: CombatSkillKitConceptIRV2,
+    mechanics: CombatSkillKitMechanicIRV2,
+    *,
+    current_skills: Mapping[str, Any] | None = None,
+) -> set[str]:
+    """Expose only targets whose owning skill set is wholly inside the bridge scope."""
+
+    allowed = set(allowed_skill_slots)
+    owners_by_target = _authoring_bridge_numeric_target_owners(
+        concept,
+        mechanics,
+        current_skills=current_skills,
+    )
+    return {
+        target_id
+        for target_id, owners in owners_by_target.items()
+        if owners and owners.issubset(allowed)
+    }
+
+
+def _authoring_bridge_numeric_target_owners(
+    concept: CombatSkillKitConceptIRV2,
+    mechanics: CombatSkillKitMechanicIRV2,
+    *,
+    current_skills: Mapping[str, Any] | None = None,
+) -> dict[str, set[str]]:
+    """Resolve each numeric target to the skills that own its source mechanic."""
+
+    references = _v6_candidate_action_references(mechanics)
+    if current_skills is not None:
+        for slot, payload in current_skills.items():
+            if slot not in ALL_SKILL_SLOTS:
+                continue
+            skill = AuthoringDraftSkill.model_validate(payload)
+            if authoring_skill_mechanic_status(skill) != "CURRENT":
+                continue
+            for reference in _v6_typed_skill_references(skill):
+                references.setdefault(reference, set()).add(slot)
+    owners_by_target: dict[str, set[str]] = {}
+    for target in build_numeric_targets(concept, mechanics):
+        path = target.field_path.split(".")
+        if len(path) >= 2 and path[0] == "skills" and path[1] in ALL_SKILL_SLOTS:
+            owners = {path[1]}
+        elif len(path) >= 2 and path[0] == "resources":
+            owners = references.get(("resource", path[1]), set())
+        elif len(path) >= 2 and path[0] == "states":
+            owners = references.get(("state", path[1]), set())
+        else:
+            # Global mechanic-program parameters have no reliable skill owner.
+            # Keep their candidate values review-only in the bridge.
+            owners = set()
+        owners_by_target[target.key] = owners
+    return owners_by_target
+
+
+def _v6_numeric_issue_identity(issue: Mapping[str, Any]) -> str:
+    """Identify the complete numeric diagnostic, including source and scope."""
+    return _content_sha256(dict(issue))
+
+
+def _v6_numeric_issue_is_selected(
+    issue: Mapping[str, Any],
+    *,
+    selection: Mapping[str, Any],
+    current: CombatAuthoringDraftV1 | None,
+    merged: CombatAuthoringDraftV1,
+    context: Mapping[str, Any],
+    catalogs: list[NumericReferenceCatalog],
+) -> bool:
+    selected_numeric = set(selection["numeric_target_ids"])
+    selected_constellations = set(selection["constellation_ids"])
+    selected_slots = set(selection["skill_slots"])
+    target_ids = {
+        item for item in (issue.get("target_id"),)
+        if isinstance(item, str) and item
+    }
+    authoring_id = issue.get("authoring_id")
+    for draft in (current, merged):
+        if draft is None or draft.numeric is None:
+            continue
+        target_ids.update(
+            entry.target_id
+            for entry in draft.numeric.values
+            if entry.authoring_id == authoring_id and entry.target_id
+        )
+    initial_entry = context["initial_by_id"].get(issue.get("target_id"))
+    if initial_entry is not None and initial_entry.authoring_id == authoring_id:
+        target_ids.add(issue["target_id"])
+    if target_ids & selected_numeric:
+        return True
+
+    paths = [issue.get("field_path"), issue.get("source_path")]
+    paths.extend(
+        target.get("field_path")
+        for catalog in catalogs
+        for target_id, target in catalog.targets.items()
+        if target_id in target_ids and isinstance(target.get("field_path"), str)
+    )
+    paths.extend(
+        target.field_path
+        for target_id, target in context["targets"].items()
+        if target_id in target_ids
+    )
+
+    constellation_ids = set()
+    for path in paths:
+        if not isinstance(path, str):
+            continue
+        indexed_constellation = re.search(r"numeric\.constellations\[(\d+)\]", path)
+        named_constellation = re.search(r"constellations\.(C[1-6])(?:\.|$)", path)
+        if indexed_constellation:
+            index = int(indexed_constellation.group(1))
+            if 0 <= index < 6:
+                constellation_ids.add(f"C{index + 1}")
+        elif named_constellation:
+            constellation_ids.add(named_constellation.group(1))
+        slot_match = re.match(r"skills\.([a-z_]+)(?:\.|$)", path)
+        if slot_match and slot_match.group(1) in ALL_SKILL_SLOTS:
+            if slot_match.group(1) in selected_slots:
+                return True
+
+    for value in (authoring_id, *target_ids):
+        if isinstance(value, str):
+            match = re.match(r"^c([1-6])_", value)
+            if match:
+                constellation_ids.add(f"C{match.group(1)}")
+            match = re.match(r"^constellation_c([1-6])_", value)
+            if match:
+                constellation_ids.add(f"C{match.group(1)}")
+    if constellation_ids & selected_constellations:
+        return True
+
+    candidate_references = _v6_candidate_action_references(context["candidate_mechanics"])
+    current_references: dict[tuple[str, str], set[str]] = {}
+    if current is not None:
+        for slot, skill in current.skills.items():
+            for reference in _v6_typed_skill_references(skill):
+                current_references.setdefault(reference, set()).add(slot)
+    for path in paths:
+        if not isinstance(path, str):
+            continue
+        parts = path.split(".")
+        if len(parts) < 2 or parts[0] not in {"resources", "states"}:
+            continue
+        kind = "resource" if parts[0] == "resources" else "state"
+        owners = candidate_references.get((kind, parts[1]), set())
+        owners = owners | current_references.get((kind, parts[1]), set())
+        if owners & selected_slots:
+            return True
+    return False
+
+
+def _v6_validate_partial_numeric_merge(
+    current: CombatAuthoringDraftV1 | None,
+    merged: CombatAuthoringDraftV1,
+    *,
+    run: Any,
+    context: Mapping[str, Any],
+    selection: Mapping[str, Any],
+) -> tuple[CombatAuthoringNumericIRV1 | None, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Block new or selected numeric errors while exposing unrelated old ones."""
+    if merged.numeric is None:
+        return None, [], []
+
+    audits = list(context.get("numeric_audits", run.audits))
+    merged_catalog = build_authoring_numeric_catalog(merged, audits)
+    resolved, merged_errors = merged_catalog.resolve(merged.numeric)
+    if current is None or current.numeric is None:
+        baseline_errors: list[dict[str, Any]] = []
+        baseline_catalog = build_authoring_numeric_catalog(current or merged, audits)
+    else:
+        baseline_catalog = build_authoring_numeric_catalog(current, audits)
+        _, baseline_errors = baseline_catalog.resolve(current.numeric)
+    baseline_by_identity = {
+        _v6_numeric_issue_identity(issue): issue
+        for issue in baseline_errors
+    }
+
+    blockers: list[dict[str, Any]] = []
+    known_issues: list[dict[str, Any]] = []
+    baseline_values = {
+        item.authoring_id: item
+        for item in (current.numeric.values if current is not None and current.numeric is not None else [])
+    }
+    merged_values = {item.authoring_id: item for item in merged.numeric.values}
+    resolved_values = {item.authoring_id: item for item in resolved.values}
+    known_authoring_ids: set[str] = set()
+
+    for issue in merged_errors:
+        is_existing = _v6_numeric_issue_identity(issue) in baseline_by_identity
+        is_affected = _v6_numeric_issue_is_selected(
+            issue,
+            selection=selection,
+            current=current,
+            merged=merged,
+            context=context,
+            catalogs=[baseline_catalog, merged_catalog],
+        )
+        authoring_id = issue.get("authoring_id")
+        saved = baseline_values.get(authoring_id) if isinstance(authoring_id, str) else None
+        decision_context = _decision_numeric_issue_context(
+            merged,
+            audits,
+            issue,
+            parameter_label=saved.label if saved is not None else None,
+        )
+        decision_source_changed = bool(decision_context and decision_context.get("decision_status") in {
+            "SOURCE_MISSING",
+            "SOURCE_MISMATCH",
+        })
+        if selection["mode"] == "PARTIAL" and is_existing and not is_affected and not decision_source_changed:
+            if isinstance(authoring_id, str):
+                known_authoring_ids.add(authoring_id)
+            known_issues.append({
+                "issue_id": _v6_numeric_issue_identity(issue),
+                "authoring_id": authoring_id,
+                "parameter_label": saved.label if saved is not None else None,
+                "target_id": issue.get("target_id"),
+                "field_path": issue.get("field_path"),
+                "source_path": issue.get("source_path"),
+                "unit": issue.get("unit"),
+                "rule_code": issue.get("rule_code"),
+                "message": decision_context.get("message") if decision_context else issue.get("message"),
+            })
+            continue
+        blockers.append({
+            "code": issue.get("rule_code", "V6_NUMERIC_TARGET_INVALID"),
+            "message": decision_context.get("message") if decision_context else issue.get("message", "数值目标不能绑定到当前技能机制。"),
+            "target_id": issue.get("target_id"),
+            "field_path": issue.get("field_path"),
+            "source_path": issue.get("source_path"),
+            "authoring_id": issue.get("authoring_id"),
+            "unit": issue.get("unit"),
+        })
+
+    for authoring_id in known_authoring_ids:
+        if merged_values.get(authoring_id) == baseline_values.get(authoring_id):
+            resolved_values[authoring_id] = baseline_values[authoring_id]
+    resolved = resolved.model_copy(update={"values": list(resolved_values.values())})
+    return resolved, blockers, known_issues
+
+
+def _v6_typed_skill_reference_actions(
+    skill: Any,
+    *,
+    skill_slot: str | None = None,
+) -> list[dict[str, Any]]:
+    """Index typed Resource/State reads and writes with their exact action paths."""
+    mechanic = getattr(skill, "typed_mechanic", None)
+    if mechanic is None:
+        return []
+    rows: list[dict[str, Any]] = []
+    groups = [(None, None, mechanic.actions)]
+    groups.extend(
+        (mode_index, mode.name, mode.actions)
+        for mode_index, mode in enumerate(mechanic.modes)
+    )
+    for mode_index, mode_name, actions in groups:
+        for action_index, action in enumerate(actions):
+            namespace = None
+            reference_id = getattr(action, "reference_id", None)
+            relationship = None
+            if action.kind in {"resource_gain", "resource_spend"}:
+                namespace = "resource"
+                relationship = "producer" if action.kind == "resource_gain" else "consumer"
+            elif action.kind in {"state_apply", "state_consume", "state_clear"}:
+                namespace = "state"
+                relationship = "producer" if action.kind == "state_apply" else "consumer"
+            elif action.kind == "damage":
+                namespace = "state"
+                reference_id = getattr(action, "condition_state_id", None)
+                relationship = "condition" if reference_id else None
+            if namespace is None or not isinstance(reference_id, str):
+                continue
+            field_prefix = f"skills.{skill_slot}." if skill_slot else ""
+            field_path = (
+                f"{field_prefix}actions[{action_index}]"
+                if mode_index is None
+                else f"{field_prefix}modes[{mode_index}].actions[{action_index}]"
+            )
+            rows.append({
+                "namespace": namespace,
+                "reference_id": reference_id,
+                "mode_name": mode_name,
+                "action_index": action_index,
+                "field_path": field_path,
+                "kind": action.kind,
+                "relationship": relationship,
+                "action": action.model_dump(mode="json"),
+            })
+    return rows
+
+
+def _v6_typed_skill_references(skill: Any) -> set[tuple[str, str]]:
+    """Return typed references, including State conditions read by Damage."""
+    references = set()
+    for row in _v6_typed_skill_reference_actions(skill):
+        references.add((row["namespace"], row["reference_id"]))
+    return references
+
+
+def _v6_skill_reference_label(
+    draft: CombatAuthoringDraftV1,
+    namespace: str,
+    reference_id: str,
+) -> str:
+    if namespace == "state":
+        for state in draft.typed_states or []:
+            if state.state_id == reference_id and state.name.strip():
+                return state.name
+        return "共享状态"
+    try:
+        concept = concept_ir_from_payload(draft.core_concept or {})
+    except (ValidationError, CreativeIRValidationError, TypeError, AttributeError):
+        return "共享资源"
+    for resource in concept.resources:
+        if resource.resource_id == reference_id:
+            return resource.name
+    return "共享资源"
+
+
+def _v6_authoring_skill_revision_dependency_context(
+    draft: CombatAuthoringDraftV1,
+    target_slot: str,
+) -> dict[str, Any]:
+    """Describe only verified typed references shared with other skill slots."""
+    target = draft.skills.get(target_slot)
+    if target is None or authoring_skill_mechanic_status(target) != "CURRENT":
+        return {
+            "status": "UNVERIFIED",
+            "protected_dependencies": [],
+            "existing_state_ids": [],
+            "unverified_skill_slots": [],
+        }
+
+    target_rows = _v6_typed_skill_reference_actions(target, skill_slot=target_slot)
+    other_rows: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    unverified_slots: list[str] = []
+    for other_slot, skill in draft.skills.items():
+        if other_slot == target_slot:
+            continue
+        if authoring_skill_mechanic_status(skill) != "CURRENT":
+            unverified_slots.append(other_slot)
+        if skill.typed_mechanic is None:
+            continue
+        for row in _v6_typed_skill_reference_actions(skill, skill_slot=other_slot):
+            key = (row["namespace"], row["reference_id"])
+            other_rows.setdefault(key, []).append({
+                "slot": other_slot,
+                "evidence_status": authoring_skill_mechanic_status(skill),
+                **row,
+            })
+
+    target_by_reference: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for row in target_rows:
+        key = (row["namespace"], row["reference_id"])
+        target_by_reference.setdefault(key, []).append(row)
+
+    dependencies = []
+    for namespace, reference_id in sorted(set(target_by_reference) & set(other_rows)):
+        target_actions = target_by_reference[(namespace, reference_id)]
+        dependent_actions = other_rows[(namespace, reference_id)]
+        dependencies.append({
+            "namespace": namespace,
+            "reference_id": reference_id,
+            "reference_label": _v6_skill_reference_label(draft, namespace, reference_id),
+            "target_slot": target_slot,
+            "target_actions": target_actions,
+            "dependent_skill_slots": sorted({item["slot"] for item in dependent_actions}),
+            "dependent_skill_actions": dependent_actions,
+            "preservation_rule": (
+                "单技能修订不得删除、替换或更改目标槽中与此共享引用绑定的动作；"
+                "需要改变共享关系时必须转入联合设计审核。"
+            ),
+        })
+
+    return {
+        "status": "VERIFIED" if not unverified_slots else "PARTIAL",
+        "protected_dependencies": dependencies,
+        "existing_state_ids": sorted(
+            state.state_id for state in draft.typed_states or []
+        ),
+        "unverified_skill_slots": sorted(unverified_slots),
+        "unverified_rule": (
+            "只对当前 Draft 中仍有效的 Typed 机制建立依赖；纯文本或过期结构不推断。"
+        ),
+    }
+
+
+def _v6_skill_shared_dependency_conflicts(
+    before: CombatAuthoringDraftV1,
+    target_slot: str,
+    revised_skill: AuthoringDraftSkill,
+) -> list[dict[str, Any]]:
+    """Report target-action changes that would alter another skill's typed dependency."""
+    old_skill = before.skills.get(target_slot)
+    if old_skill is None:
+        return []
+    dependency_context = _v6_authoring_skill_revision_dependency_context(before, target_slot)
+    conflicts = []
+    for dependency in dependency_context["protected_dependencies"]:
+        key = (dependency["namespace"], dependency["reference_id"])
+        before_actions = [
+            row for row in _v6_typed_skill_reference_actions(old_skill, skill_slot=target_slot)
+            if (row["namespace"], row["reference_id"]) == key
+        ]
+        after_actions = [
+            row for row in _v6_typed_skill_reference_actions(revised_skill, skill_slot=target_slot)
+            if (row["namespace"], row["reference_id"]) == key
+        ]
+        before_signature = [(row["mode_name"], row["action"]) for row in before_actions]
+        after_signature = [(row["mode_name"], row["action"]) for row in after_actions]
+        if before_signature == after_signature:
+            continue
+        dependent_slots = dependency["dependent_skill_slots"]
+        dependent_labels = "、".join(
+            COMBAT_SKILLKIT_SLOT_LABELS.get(item, item)
+            for item in dependent_slots
+        )
+        namespace_label = "状态" if dependency["namespace"] == "state" else "资源"
+        target_label = COMBAT_SKILLKIT_SLOT_LABELS.get(target_slot, target_slot)
+        reference_label = dependency["reference_label"]
+        message = (
+            f"{target_label} 修订更改了与{dependent_labels}共用的{namespace_label}「{reference_label}」动作；"
+            "相关技能仍引用它。此提案不能单独采纳，请改用联合设计审核。"
+        )
+        conflicts.append({
+            "code": "SINGLE_SKILL_SHARED_DEPENDENCY_CHANGED",
+            "namespace": dependency["namespace"],
+            "reference_id": dependency["reference_id"],
+            "reference_label": reference_label,
+            "target_slot": target_slot,
+            "dependent_skill_slots": dependent_slots,
+            "target_actions_before": [
+                {"kind": row["kind"], "field_path": row["field_path"]}
+                for row in before_actions
+            ],
+            "target_actions_after": [
+                {"kind": row["kind"], "field_path": row["field_path"]}
+                for row in after_actions
+            ],
+            "message": message,
+        })
+    return conflicts
+
+
+def _v6_candidate_selection_plan(
+    run: Any,
+    candidate: CombatAuthoringDraftV1,
+    context: Mapping[str, Any],
+    raw_selection: Mapping[str, Any],
+    expected_draft_revision: Any,
+) -> dict[str, Any]:
+    mode = raw_selection.get("mode")
+    if mode not in {"FULL", "PARTIAL"}:
+        raise _request_error("selection.mode 必须是 FULL 或 PARTIAL。")
+
+    def selected_strings(key: str, allowed: set[str]) -> list[str]:
+        value = raw_selection.get(key, [])
+        if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+            raise _request_error(f"selection.{key} 必须是字符串列表。")
+        if len(value) != len(set(value)) or set(value) - allowed:
+            raise _request_error(f"selection.{key} 包含重复或不支持的目标。")
+        return list(value)
+
+    slots = selected_strings("skill_slots", set(ALL_SKILL_SLOTS))
+    constellation_ids = selected_strings(
+        "constellation_ids", {f"C{index}" for index in range(1, 7)}
+    )
+    numeric_target_ids = selected_strings("numeric_target_ids", set(context["targets"]))
+    default_source = raw_selection.get("numeric_source_default")
+    if default_source not in {"INITIAL", "CALIBRATED"}:
+        raise _request_error("selection.numeric_source_default 必须明确选择 INITIAL 或 CALIBRATED。")
+    overrides = raw_selection.get("numeric_source_overrides", {})
+    if not isinstance(overrides, Mapping):
+        raise _request_error("selection.numeric_source_overrides 必须是目标 ID 到来源的映射。")
+    if any(
+        not isinstance(key, str)
+        or key not in context["targets"]
+        or value not in {"INITIAL", "CALIBRATED"}
+        for key, value in overrides.items()
+    ):
+        raise _request_error("数值来源覆盖包含未知目标或无效来源。")
+    numeric_value_overrides = raw_selection.get("numeric_value_overrides", {})
+    if not isinstance(numeric_value_overrides, Mapping):
+        raise _request_error("selection.numeric_value_overrides 必须是目标 ID 到数值字符串的映射。")
+    if any(
+        not isinstance(key, str)
+        or key not in context["targets"]
+        or not isinstance(value, (str, int, float, Decimal))
+        or isinstance(value, bool)
+        for key, value in numeric_value_overrides.items()
+    ):
+        raise _request_error("数值编辑包含未知目标或无效数值。")
+
+    include_core = raw_selection.get("include_core_concept", False)
+    include_states = raw_selection.get("include_states", False)
+    if not isinstance(include_core, bool) or not isinstance(include_states, bool):
+        raise _request_error("include_core_concept 和 include_states 必须是布尔值。")
+
+    if mode == "FULL":
+        slots = list(ALL_SKILL_SLOTS)
+        constellation_ids = [f"C{index}" for index in range(1, 7)]
+        numeric_target_ids = list(context["targets"])
+        include_core = True
+        include_states = True
+    elif not any((slots, constellation_ids, numeric_target_ids, include_core, include_states)):
+        raise _request_error("局部采纳至少要选择一个技能、命座、数值或机制区段。")
+
+    selected_ids = set(numeric_target_ids)
+    source_map = {
+        target_id: overrides.get(target_id, default_source)
+        for target_id in numeric_target_ids
+    }
+    unused_overrides = set(overrides) - selected_ids
+    if unused_overrides:
+        raise _request_error("数值来源覆盖只能用于本次选中的目标。")
+    unused_value_overrides = set(numeric_value_overrides) - selected_ids
+    if unused_value_overrides:
+        raise _request_error("数值编辑只能用于本次选中的 Numeric Target。")
+
+    blockers: list[dict[str, Any]] = []
+    dependencies: list[dict[str, Any]] = []
+    draft_record = context.get("draft_record")
+    authorized_revision = context.get("authorized_revision")
+    stale = False
+    if draft_record is not None:
+        if draft_record.revision != authorized_revision:
+            stale = True
+        if isinstance(expected_draft_revision, bool) or not isinstance(expected_draft_revision, int):
+            stale = True
+        elif expected_draft_revision != draft_record.revision:
+            stale = True
+    elif context.get("target_draft_id") is not None:
+        stale = True
+    elif context.get("existing_draft_ids"):
+        blockers.append({
+            "code": "V6_SOURCE_DRAFT_REQUIRED",
+            "message": "当前角色已有 Authoring Draft，但本次 Run 未绑定该作品；请从明确选择的 Draft 重新生成，不能猜测目标作品。",
+            "existing_draft_ids": context["existing_draft_ids"],
+        })
+    elif expected_draft_revision is not None:
+        stale = True
+
+    if stale:
+        blockers.insert(0, {
+            "code": "V6_CANDIDATE_STALE",
+            "message": "候选来源修订与当前 Draft 不一致；候选和 Run 审计仍保留，本次没有覆盖当前作品。",
+            "required_slots": [],
+        })
+
+    selected_slot_set = set(slots)
+    references = _v6_candidate_action_references(context["candidate_mechanics"])
+    bridge = context.get("authoring_bridge")
+    if isinstance(bridge, Mapping):
+        allowed_slots = set(bridge.get("allowed_skill_slots", []))
+        allowed_numeric_ids = set(bridge.get("allowed_numeric_target_ids", []))
+        preserved_numeric_ids = set(bridge.get("preserved_numeric_target_ids", []))
+        if mode != "PARTIAL":
+            blockers.append({
+                "code": "V6_AUTHORING_BRIDGE_REQUIRES_PARTIAL_ACCEPTANCE",
+                "message": "历史草稿补全只能按明确选择的技能范围采纳，不能应用完整技能组。",
+                "required_slots": sorted(allowed_slots),
+            })
+        out_of_scope_slots = selected_slot_set - allowed_slots
+        if out_of_scope_slots:
+            blockers.append({
+                "code": "V6_AUTHORING_BRIDGE_SCOPE_EXCEEDED",
+                "message": f"本次历史补全未授权修改技能：{', '.join(sorted(out_of_scope_slots))}。",
+                "required_slots": sorted(allowed_slots),
+            })
+        out_of_scope_targets = set(numeric_target_ids) - allowed_numeric_ids
+        if out_of_scope_targets:
+            blockers.append({
+                "code": "V6_AUTHORING_BRIDGE_NUMERIC_SCOPE_EXCEEDED",
+                "message": (
+                    "所选数值包含当前 Draft 已有值或授权范围外目标；历史已确认数值不会被覆盖。"
+                ),
+                "required_fields": sorted(out_of_scope_targets),
+                "required_slots": sorted(allowed_slots),
+            })
+        preserved_overrides = set(numeric_value_overrides) & preserved_numeric_ids
+        if preserved_overrides:
+            blockers.append({
+                "code": "V6_AUTHORING_BRIDGE_PRESERVE_EXISTING_NUMERIC",
+                "message": "当前 Draft 已有的数值不可由历史补全候选覆盖。",
+                "required_fields": sorted(preserved_overrides),
+            })
+        if constellation_ids:
+            blockers.append({
+                "code": "V6_AUTHORING_BRIDGE_CONSTELLATIONS_OUT_OF_SCOPE",
+                "message": "历史技能补全不包含 C1–C6；命座候选保持在 Run 中，不会写入 Draft。",
+            })
+        if include_core:
+            blockers.append({
+                "code": "V6_AUTHORING_BRIDGE_CORE_OUT_OF_SCOPE",
+                "message": "历史技能补全不会替换角色核心概念或资源目录。当前机制依赖新资源定义时，必须另行设计后再审核。",
+            })
+        candidate_states_by_id = {
+            item.state_id: item.model_dump(mode="json")
+            for item in context["candidate_mechanics"].states
+        }
+        current_states_by_id: dict[str, dict[str, Any]] = {}
+        current_has_unverified_states = False
+        if draft_record is not None:
+            try:
+                current_for_bridge = CombatAuthoringDraftV1.model_validate(draft_record.payload)
+            except ValidationError:
+                current_has_unverified_states = True
+            else:
+                states_are_bound = (
+                    current_for_bridge.typed_states is not None
+                    and authoring_states_binding_fingerprint(current_for_bridge)
+                    == current_for_bridge.typed_states_binding_fingerprint
+                )
+                if states_are_bound:
+                    current_states_by_id = {
+                        item.state_id: item.model_dump(mode="json")
+                        for item in current_for_bridge.typed_states or []
+                    }
+                elif current_for_bridge.states:
+                    current_has_unverified_states = True
+        if include_states and current_has_unverified_states:
+            blockers.append({
+                "code": "V6_AUTHORING_BRIDGE_CURRENT_STATES_UNVERIFIED",
+                "message": "当前 Draft 含未绑定的历史状态文本；无法安全替换状态目录。请先恢复状态来源。",
+            })
+        for state_id, candidate_state in candidate_states_by_id.items():
+            if current_states_by_id.get(state_id) == candidate_state:
+                continue
+            owners = references.get(("state", state_id), set())
+            if owners - selected_slot_set:
+                blockers.append({
+                    "code": "V6_AUTHORING_BRIDGE_STATE_SCOPE_DEPENDENCY",
+                    "message": f"新状态 {state_id} 同时服务于未选择的技能 {', '.join(sorted(owners - selected_slot_set))}。",
+                    "reference_id": state_id,
+                    "required_slots": sorted(owners),
+                })
+    for (reference_kind, reference_id), owners in references.items():
+        selected_owners = owners & selected_slot_set
+        if not selected_owners:
+            continue
+        required_slots = sorted(owners)
+        missing_slots = sorted(owners - selected_slot_set)
+        dependency = {
+            "kind": reference_kind,
+            "reference_id": reference_id,
+            "selected_slots": sorted(selected_owners),
+            "required_slots": required_slots,
+        }
+        dependencies.append(dependency)
+        if missing_slots:
+            blockers.append({
+                "code": "V6_SHARED_MECHANIC_DEPENDENCY",
+                "message": f"{reference_kind} {reference_id} 同时被 {', '.join(required_slots)} 使用；不能只替换其中一项。",
+                "reference_id": reference_id,
+                "required_slots": required_slots,
+            })
+
+    current = (
+        CombatAuthoringDraftV1.model_validate(draft_record.payload)
+        if draft_record is not None else None
+    )
+    if current is not None:
+        current_resource_by_id: dict[str, dict[str, Any]] = {}
+        try:
+            if current.core_concept:
+                current_resource_by_id = {
+                    item.resource_id: item.model_dump(mode="json")
+                    for item in concept_ir_from_payload(current.core_concept).resources
+                }
+        except (CreativeIRValidationError, ValidationError, TypeError, ValueError):
+            current_resource_by_id = {}
+        candidate_resource_by_id = {
+            item.resource_id: item.model_dump(mode="json")
+            for item in context["candidate_concept"].resources
+        }
+        selected_resource_ids = {
+            reference_id for (kind, reference_id), owners in references.items()
+            if kind == "resource" and owners & selected_slot_set
+        }
+        for reference_id in sorted(selected_resource_ids):
+            current_resource = current_resource_by_id.get(reference_id)
+            candidate_resource = candidate_resource_by_id.get(reference_id)
+            if candidate_resource is None:
+                blockers.append({
+                    "code": "V6_RESOURCE_DEFINITION_MISSING",
+                    "message": f"候选没有为所选技能引用的资源 {reference_id} 提供定义。",
+                    "reference_id": reference_id,
+                    "required_fields": ["core_concept"],
+                    "required_slots": [],
+                })
+            elif current_resource != candidate_resource and not include_core:
+                blockers.append({
+                    "code": "V6_CORE_RESOURCE_NOT_SELECTED",
+                    "message": f"所选技能引用的资源 {reference_id} 与当前 Draft 定义不同；需要明确接受 Stage A 资源定义。",
+                    "reference_id": reference_id,
+                    "required_fields": ["core_concept"],
+                    "required_slots": [],
+                })
+
+        current_state_by_id = {
+            item.state_id: item.model_dump(mode="json")
+            for item in current.typed_states or []
+        } if (
+            current.typed_states is not None
+            and authoring_states_binding_fingerprint(current) == current.typed_states_binding_fingerprint
+        ) else {}
+        selected_state_ids = {
+            reference_id for (kind, reference_id), owners in references.items()
+            if kind == "state" and owners & selected_slot_set
+        }
+        candidate_state_by_id = {
+            item.state_id: item.model_dump(mode="json")
+            for item in context["candidate_mechanics"].states
+        }
+        if (
+            mode != "FULL"
+            and (selected_slot_set or include_states)
+            and current.approved_mechanic_decisions
+        ):
+            decided_state_ids: set[str] = set()
+            has_unscoped_decision = False
+            for decision in current.approved_mechanic_decisions.values():
+                state_id = decision.get("state_id") if isinstance(decision, Mapping) else None
+                if isinstance(state_id, str) and state_id:
+                    decided_state_ids.add(state_id)
+                else:
+                    has_unscoped_decision = True
+            changed_decided_states = sorted(
+                state_id
+                for state_id in decided_state_ids
+                if include_states
+                and current_state_by_id.get(state_id) != candidate_state_by_id.get(state_id)
+            )
+            if has_unscoped_decision or changed_decided_states:
+                impact = (
+                    f"涉及已确认来源状态：{', '.join(changed_decided_states)}。"
+                    if changed_decided_states
+                    else "当前审核决定没有可核对的技能或状态来源。"
+                )
+                required_decision_fields = [
+                    f"states.{state_id}" for state_id in changed_decided_states
+                ]
+                if has_unscoped_decision:
+                    required_decision_fields.append("approved_mechanic_decisions")
+                blockers.append({
+                    "code": "V6_EXISTING_MECHANIC_DECISIONS_REQUIRE_REVIEW",
+                    "message": (
+                        f"{impact}局部采纳无法证明这些决定仍适用；请先复核相关来源，再重新检查候选。"
+                    ),
+                    "required_fields": required_decision_fields,
+                    "required_slots": sorted(selected_slot_set),
+                })
+        for reference_id in sorted(selected_state_ids):
+            current_state = current_state_by_id.get(reference_id)
+            candidate_state = candidate_state_by_id.get(reference_id)
+            if candidate_state is None:
+                blockers.append({
+                    "code": "V6_STATE_DEFINITION_MISSING",
+                    "message": f"候选没有为所选技能引用的状态 {reference_id} 提供定义。",
+                    "reference_id": reference_id,
+                    "required_fields": ["states"],
+                    "required_slots": [],
+                })
+            elif current_state != candidate_state and not include_states:
+                blockers.append({
+                    "code": "V6_STATE_DEFINITION_NOT_SELECTED",
+                    "message": f"所选技能引用的状态 {reference_id} 与当前 Draft 定义不同；需要明确接受候选 Typed State 定义。",
+                    "reference_id": reference_id,
+                    "required_fields": ["states"],
+                    "required_slots": [],
+                })
+
+        if include_core:
+            changed_resources = {
+                resource_id
+                for resource_id in set(current_resource_by_id) | set(candidate_resource_by_id)
+                if current_resource_by_id.get(resource_id) != candidate_resource_by_id.get(resource_id)
+            }
+            for reference_id in sorted(changed_resources):
+                for slot, skill in current.skills.items():
+                    if slot in selected_slot_set or skill.typed_mechanic is None:
+                        continue
+                    if ("resource", reference_id) in _v6_typed_skill_references(skill):
+                        blockers.append({
+                            "code": "V6_UNSELECTED_SKILL_USES_CHANGED_RESOURCE",
+                            "message": f"保留中的 {slot} 技能仍引用将被更改的资源 {reference_id}。",
+                            "reference_id": reference_id,
+                            "required_slots": [slot, *sorted(selected_slot_set)],
+                        })
+
+        if include_states:
+            changed_states = {
+                state_id
+                for state_id in set(current_state_by_id) | set(candidate_state_by_id)
+                if current_state_by_id.get(state_id) != candidate_state_by_id.get(state_id)
+            }
+            for reference_id in sorted(changed_states):
+                for slot, skill in current.skills.items():
+                    if slot in selected_slot_set:
+                        continue
+                    if ("state", reference_id) in _v6_typed_skill_references(skill):
+                        blockers.append({
+                            "code": "V6_UNSELECTED_SKILL_USES_CHANGED_STATE",
+                            "message": f"保留中的 {slot} 技能仍引用将被更改的状态 {reference_id}。",
+                            "reference_id": reference_id,
+                            "required_slots": [slot, *sorted(selected_slot_set)],
+                        })
+
+    initial_by_id: Mapping[str, Any] = context["initial_by_id"]
+    calibrated_by_id: Mapping[str, Any] = context["calibrated_by_id"]
+    calibration_changes = {
+        item.target_id: item
+        for item in (context["calibrated_numeric"].design_basis.calibration_changes
+                     if context["calibrated_numeric"] is not None else [])
+    }
+    selected_numeric_values: list[dict[str, Any]] = []
+    for target_id in numeric_target_ids:
+        initial_entry = initial_by_id[target_id]
+        selected_source = source_map[target_id]
+        entry = initial_entry
+        if selected_source == "CALIBRATED":
+            calibrated_entry = calibrated_by_id.get(target_id)
+            if calibrated_entry is None:
+                blockers.append({
+                    "code": "V6_CALIBRATION_UNAVAILABLE",
+                    "message": f"数值目标 {target_id} 没有可验证的 Stage C 校准值。",
+                    "target_id": target_id,
+                })
+            else:
+                entry = calibrated_entry
+                if calibrated_entry.value != initial_entry.value:
+                    target = context["targets"][target_id]
+                    change = calibration_changes.get(target_id)
+                    if (
+                        target.calibration_role != "BALANCE"
+                        or change is None
+                        or change.before != initial_entry.value
+                        or change.after != calibrated_entry.value
+                        or not change.reason.strip()
+                    ):
+                        blockers.append({
+                            "code": "V6_CALIBRATION_CHANGE_NOT_VERIFIED",
+                            "message": f"目标 {target_id} 的 Stage C 变化缺少有效的平衡校准证据；机制决定型数值不能通过校准应用。",
+                            "target_id": target_id,
+                        })
+        if target_id in numeric_value_overrides:
+            raw_value = numeric_value_overrides[target_id]
+            try:
+                edited_value = Decimal(str(raw_value))
+            except (InvalidOperation, ValueError):
+                raise _request_error(f"Numeric Target {target_id} 的编辑值不是有效数值。") from None
+            if not edited_value.is_finite() or edited_value < 0:
+                raise _request_error(f"Numeric Target {target_id} 必须是有限且非负的数值。")
+            if context["targets"][target_id].unit == "charges" and edited_value != edited_value.to_integral_value():
+                raise _request_error(f"Numeric Target {target_id} 使用 charges 单位，必须为整数。")
+            try:
+                entry = AuthoringNumericEntry.model_validate({
+                    **entry.model_dump(mode="python"),
+                    "value": edited_value,
+                })
+            except ValidationError:
+                raise _request_error(
+                    f"Numeric Target {target_id} 超出当前数值 Schema 的精度或范围；草稿未修改。"
+                ) from None
+        selected_numeric_values.append(entry.model_copy(update={
+            "target_fingerprint": (
+                entry.target_fingerprint
+                if target_id in context.get("draft_target_ids", set())
+                else None
+            ),
+        }).model_dump(mode="json"))
+
+    initial_constellations = {
+        item.id: item for item in context["initial_numeric"].constellations
+    }
+    if set(initial_constellations) != {f"C{index}" for index in range(1, 7)}:
+        blockers.append({
+            "code": "V6_CONSTELLATION_SET_INCOMPLETE",
+            "message": "候选必须包含完整 C1–C6 才能安全接受命座。",
+        })
+    selected_constellations = [
+        initial_constellations[item].model_dump(mode="json")
+        for item in constellation_ids
+        if item in initial_constellations
+    ]
+    for item in selected_constellations:
+        if item.get("mechanic_modifiers") or item.get("q_mode_overrides") or item.get("axis_followup"):
+            if mode != "FULL" and selected_slot_set != set(ALL_SKILL_SLOTS):
+                dependencies.append({
+                    "kind": "constellation_mechanic",
+                    "reference_id": item["id"],
+                    "selected_slots": sorted(selected_slot_set),
+                    "required_slots": list(ALL_SKILL_SLOTS),
+                })
+                blockers.append({
+                    "code": "V6_CONSTELLATION_SKILL_DEPENDENCY_UNKNOWN",
+                    "message": f"{item['id']} 含结构化技能机制修改，当前无法证明其与未选技能独立。",
+                    "reference_id": item["id"],
+                    "required_slots": list(ALL_SKILL_SLOTS),
+                })
+
+    selection = {
+        "mode": mode,
+        "skill_slots": slots,
+        "constellation_ids": constellation_ids,
+        "numeric_target_ids": numeric_target_ids,
+        "numeric_source_default": default_source,
+        "numeric_source_overrides": dict(overrides),
+        "numeric_value_overrides": {
+            target_id: format(Decimal(str(value)), "f")
+            for target_id, value in numeric_value_overrides.items()
+        },
+        "include_core_concept": include_core,
+        "include_states": include_states,
+    }
+    public_plan: dict[str, Any] = {
+        "draft_state": "STALE" if stale else "CURRENT" if draft_record is not None else "NEW",
+        "target_draft": {
+            "draft_id": draft_record.draft_id if draft_record is not None else None,
+            "revision": draft_record.revision if draft_record is not None else None,
+            "will_create": draft_record is None and not context.get("existing_draft_ids"),
+            "source": context["source_kind"],
+        },
+        "selection": selection,
+        "replaces": (
+            ["完整技能组", "核心玩法构思", "资源与 Typed State", "全部初始数值/所选 Stage C 校准", "C1–C6"]
+            if mode == "FULL" else [
+                *[f"技能 {slot}" for slot in slots],
+                *(["核心玩法构思"] if include_core else []),
+                *(["Typed State 定义"] if include_states else []),
+                *[f"数值目标 {target_id}" for target_id in numeric_target_ids],
+                *[f"命座 {item}" for item in constellation_ids],
+            ]
+        ),
+        "preserves": (
+            ["草稿 ID", "创作 brief", "现有成长设置", "Runtime/Canon 状态"]
+            if mode == "FULL" else [
+                *[f"未选技能 {slot}" for slot in ALL_SKILL_SLOTS if slot not in slots],
+                *[f"未选命座 {f'C{index}'}" for index in range(1, 7) if f"C{index}" not in constellation_ids],
+                *[f"未选数值目标 {target_id}" for target_id in context["targets"] if target_id not in selected_ids],
+                "未选核心构思、状态、成长设置与审核决定",
+            ]
+        ),
+        "dependencies": dependencies,
+        "numeric_sources": source_map,
+        "blockers": blockers,
+        "known_issues": [],
+        "invalidated_mechanic_decisions": [],
+        "warnings": [
+            "Runtime 机制验证尚未执行；保存只更新 Authoring Draft，不发布 Canon，也不代表创作定稿。",
+        ],
+        "_selected_numeric_values": selected_numeric_values,
+        "_selected_constellations": selected_constellations,
+    }
+
+    if not blockers and not stale and not context.get("existing_draft_ids"):
+        merged = _merge_v6_candidate_selection(draft_record, candidate, public_plan, run)
+        if merged.numeric is not None:
+            resolved_numeric, numeric_blockers, known_issues = _v6_validate_partial_numeric_merge(
+                current,
+                merged,
+                run=run,
+                context=context,
+                selection=selection,
+            )
+            blockers.extend(numeric_blockers)
+            public_plan["known_issues"] = known_issues
+            public_plan["_resolved_numeric"] = resolved_numeric
+            if known_issues:
+                public_plan["warnings"].append(
+                    f"当前草稿保留 {len(known_issues)} 项与本次选择无关的既有数值问题；它们不阻断本次保存，但仍阻断定稿。"
+                )
+            for item in merged.numeric.constellations:
+                if constellation_mechanic_binding_fingerprint(item) is not None and constellation_mechanic_status(item) != "CURRENT":
+                    blockers.append({
+                        "code": "V6_CONSTELLATION_MECHANIC_BINDING_INVALID",
+                        "message": f"命座 {item.id} 的结构化效果与可读内容不一致。",
+                        "reference_id": item.id,
+                    })
+        invalidated_decisions = public_plan.get("_invalidated_mechanic_decisions", [])
+        public_plan["invalidated_mechanic_decisions"] = invalidated_decisions
+        if invalidated_decisions:
+            identifiers = sorted({item["decision_id"] for item in invalidated_decisions})
+            public_plan["warnings"].append(
+                "完整采纳会使已批准机制决定的来源发生变化；这些规则不会应用，需按新机制重新审核："
+                + "、".join(identifiers)
+                + "。"
+            )
+    public_plan["blockers"] = blockers
+    return public_plan
+
+
+def _merge_v6_candidate_selection(
+    current_record: Any | None,
+    candidate: CombatAuthoringDraftV1,
+    plan: Mapping[str, Any],
+    run: Any,
+) -> CombatAuthoringDraftV1:
+    """Merge only the explicitly selected V6 fields into an existing Draft."""
+
+    selection = plan["selection"]
+    full = selection["mode"] == "FULL"
+    current = (
+        CombatAuthoringDraftV1.model_validate(current_record.payload)
+        if current_record is not None else None
+    )
+    merged = (
+        current.model_copy(deep=True)
+        if current is not None
+        else candidate.model_copy(deep=True)
+    )
+    merged.run_id = current.run_id if current is not None else run.run_id
+    if current is not None:
+        merged.source_artifact_id = current.source_artifact_id
+
+    if selection["include_core_concept"]:
+        merged.combat_identity = copy.deepcopy(candidate.combat_identity)
+        merged.core_concept = copy.deepcopy(candidate.core_concept)
+        if full:
+            merged.mechanism_notes = copy.deepcopy(candidate.mechanism_notes)
+            merged.mechanism_gap = candidate.mechanism_gap
+
+    selected_slots = set(selection["skill_slots"])
+    for slot in selected_slots:
+        if slot in candidate.skills:
+            merged.skills[slot] = candidate.skills[slot]
+        if slot == "r":
+            merged.r_status = candidate.r_status
+
+    if selection["include_states"]:
+        merged.states = copy.deepcopy(candidate.states)
+        merged.typed_states = copy.deepcopy(candidate.typed_states)
+        merged.typed_states_binding_fingerprint = candidate.typed_states_binding_fingerprint
+
+    if full:
+        merged.typed_mechanic_program = copy.deepcopy(candidate.typed_mechanic_program)
+        merged.typed_mechanic_source_fingerprint = candidate.typed_mechanic_source_fingerprint
+        merged.standard_growth_curve = copy.deepcopy(
+            current.standard_growth_curve if current is not None else candidate.standard_growth_curve
+        )
+        merged.skill_growth_curves = {}
+        merged.stage_c_proposal = None
+
+    selected_numeric = {
+        item["authoring_id"]: AuthoringNumericEntry.model_validate(item)
+        for item in plan.get("_selected_numeric_values", [])
+    }
+    if full:
+        values = list(selected_numeric.values())
+        constellations = [
+            AuthoringConstellation.model_validate(item)
+            for item in plan.get("_selected_constellations", [])
+        ]
+        rotations = list(candidate.numeric.rotations if candidate.numeric is not None else [])
+    else:
+        existing = {
+            item.authoring_id: item
+            for item in (current.numeric.values if current is not None and current.numeric is not None else [])
+        }
+        existing.update(selected_numeric)
+        values = list(existing.values())
+        existing_constellations = {
+            item.id: item
+            for item in (current.numeric.constellations if current is not None and current.numeric is not None else [])
+        }
+        existing_constellations.update({
+            item["id"]: AuthoringConstellation.model_validate(item)
+            for item in plan.get("_selected_constellations", [])
+        })
+        constellations = list(existing_constellations.values())
+        rotations = list(current.numeric.rotations if current is not None and current.numeric is not None else [])
+
+    if full or selected_numeric or plan.get("_selected_constellations") or (current is not None and current.numeric is not None):
+        merged.numeric = CombatAuthoringNumericIRV1(
+            values=values,
+            constellations=constellations,
+            rotations=rotations,
+        )
+    if full:
+        merged.approved_mechanic_decisions, invalidated = reconcile_applied_decisions(merged)
+        if isinstance(plan, dict):
+            plan["_invalidated_mechanic_decisions"] = invalidated
+    return merged
+
+
+def _integrated_numeric_draft_coverage_payload(
+    run: Any,
+    initial_payload: Mapping[str, Any],
+    calibrated_payload: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    bridge_scope = _authoring_bridge_scope(run)
+    if bridge_scope is None:
+        return None
+    context = run.character_context if isinstance(run.character_context, Mapping) else {}
+    snapshot = context.get(_CURRENT_AUTHORING_DRAFT_SNAPSHOT_KEY)
+    coverage_snapshot = snapshot.get("numeric_target_coverage") if isinstance(snapshot, Mapping) else None
+    if not isinstance(coverage_snapshot, Mapping):
+        return {
+            "status": "UNKNOWN",
+            "required_target_count": 0,
+            "already_bound_count": 0,
+            "missing_target_count": 0,
+            "stage_b_covered_count": 0,
+            "stage_c_covered_count": 0,
+            "targets": [],
+            "uncovered_targets": [],
+            "blocking_catalog_gaps": [],
+        }
+
+    try:
+        concept = concept_ir_from_payload(run.core_proposal)
+        mechanics = mechanics_ir_from_payload(run.skill_proposal, concept=concept)
+        if not isinstance(concept, CombatSkillKitConceptIRV2) or not isinstance(mechanics, CombatSkillKitMechanicIRV2):
+            raise ValueError("unsupported V6 candidate")
+        _, _, _, included_draft_targets, out_of_scope = _integrated_numeric_target_inventory(run, concept, mechanics)
+    except (CreativeIRValidationError, ValidationError, TypeError, ValueError):
+        included_draft_targets = {}
+        out_of_scope = []
+
+    initial_values = initial_payload.get("values")
+    initial_by_id = {
+        item.get("target_id") or item.get("authoring_id"): item
+        for item in initial_values or []
+        if isinstance(item, Mapping)
+    } if isinstance(initial_values, list) else {}
+    calibrated_values = calibrated_payload.get("values") if isinstance(calibrated_payload, Mapping) else None
+    calibrated_by_id = {
+        item.get("target_id") or item.get("authoring_id"): item
+        for item in calibrated_values or []
+        if isinstance(item, Mapping)
+    } if isinstance(calibrated_values, list) else {}
+    out_of_scope_by_id = {
+        item.get("target_id"): item
+        for item in out_of_scope
+        if isinstance(item.get("target_id"), str)
+    }
+    snapshot_targets = coverage_snapshot.get("targets")
+    snapshot_targets = snapshot_targets if isinstance(snapshot_targets, list) else []
+    target_rows: list[dict[str, Any]] = []
+    stage_b_covered: set[str] = set()
+    stage_c_covered: set[str] = set()
+    uncovered: list[dict[str, Any]] = []
+    required_missing_ids = set(coverage_snapshot.get("missing_target_ids", []))
+    blocked_ids = set(coverage_snapshot.get("blocked_target_ids", []))
+
+    for target in snapshot_targets:
+        if not isinstance(target, Mapping) or not isinstance(target.get("target_id"), str):
+            continue
+        target_id = target["target_id"]
+        draft_status = target.get("draft_target_status")
+        initial_entry = initial_by_id.get(target_id)
+        calibrated_entry = calibrated_by_id.get(target_id)
+        source_fingerprint = target.get("source_fingerprint")
+        identity_matches = bool(
+            initial_entry is not None
+            and initial_entry.get("target_id") == target_id
+            and initial_entry.get("authoring_id") == target_id
+            and initial_entry.get("unit") == target.get("unit")
+            and initial_entry.get("target_fingerprint") == source_fingerprint
+            and target_id in included_draft_targets
+        )
+        initial_status = "BOUND" if draft_status == "BOUND" else "BLOCKED" if draft_status == "INVALID_SAVED_VALUE" else "MISSING"
+        calibration_status = "PRESERVED" if draft_status == "BOUND" else "NOT_APPLICABLE" if draft_status == "INVALID_SAVED_VALUE" else "NOT_AVAILABLE"
+        coverage_status = "ALREADY_BOUND" if draft_status == "BOUND" else "BLOCKED_EXISTING_VALUE" if draft_status == "INVALID_SAVED_VALUE" else "NOT_COVERED"
+
+        if draft_status == "INVALID_SAVED_VALUE":
+            uncovered.append({
+                "target_id": target_id,
+                "reason_code": "INVALID_EXISTING_NUMERIC_BINDING",
+                "field_path": target.get("field_path"),
+                "owner_skill_slots": target.get("owner_skill_slots", []),
+                "binding_issue": copy.deepcopy(target.get("binding_issue")),
+            })
+        elif draft_status == "MISSING":
+            if target_id in blocked_ids:
+                coverage_status = "BLOCKED_EXISTING_VALUE"
+                initial_status = "BLOCKED"
+                calibration_status = "NOT_APPLICABLE"
+                uncovered.append({
+                    "target_id": target_id,
+                    "reason_code": "INVALID_EXISTING_NUMERIC_BINDING",
+                    "field_path": target.get("field_path"),
+                    "owner_skill_slots": target.get("owner_skill_slots", []),
+                })
+            elif target_id in out_of_scope_by_id:
+                issue = out_of_scope_by_id[target_id]
+                coverage_status = issue.get("reason_code", "OUT_OF_SCOPE")
+                initial_status = "OUT_OF_SCOPE"
+                uncovered.append({
+                    "target_id": target_id,
+                    "reason_code": issue.get("reason_code", "OUT_OF_SCOPE"),
+                    "field_path": target.get("field_path"),
+                    "owner_skill_slots": target.get("owner_skill_slots", []),
+                    "missing_skill_slots": copy.deepcopy(issue.get("missing_skill_slots", [])),
+                })
+            elif not identity_matches:
+                coverage_status = "STAGE_B_NOT_PROPOSED"
+                initial_status = "NOT_PROPOSED"
+                uncovered.append({
+                    "target_id": target_id,
+                    "reason_code": "STAGE_B_VALUE_MISSING",
+                    "field_path": target.get("field_path"),
+                    "owner_skill_slots": target.get("owner_skill_slots", []),
+                })
+            else:
+                stage_b_covered.add(target_id)
+                initial_status = "PROPOSED"
+                coverage_status = "INITIAL_PROPOSED"
+                if (
+                    calibrated_entry is not None
+                    and calibrated_entry.get("target_id") == target_id
+                    and calibrated_entry.get("authoring_id") == target_id
+                    and calibrated_entry.get("unit") == target.get("unit")
+                    and calibrated_entry.get("target_fingerprint") == source_fingerprint
+                ):
+                    stage_c_covered.add(target_id)
+                    calibration_status = "PROPOSED"
+                    coverage_status = "INITIAL_AND_CALIBRATED"
+                else:
+                    calibration_status = "NOT_PROPOSED"
+
+        target_rows.append({
+            "target_id": target_id,
+            "field_path": target.get("field_path"),
+            "purpose": target.get("purpose"),
+            "unit": target.get("unit"),
+            "kind": target.get("kind"),
+            "skill_slot": target.get("skill_slot") or target.get("growth_skill_slot"),
+            "constellation_id": target.get("constellation_id"),
+            "owner_skill_slots": copy.deepcopy(target.get("owner_skill_slots", [])),
+            "source_fingerprint": source_fingerprint,
+            "draft_value": target.get("draft_value"),
+            "stage_b_value": initial_entry.get("value") if identity_matches and initial_entry else None,
+            "stage_c_value": calibrated_entry.get("value") if target_id in stage_c_covered and calibrated_entry else None,
+            "calibration_role": target.get("calibration_role"),
+            "initial_status": initial_status,
+            "calibration_status": calibration_status,
+            "coverage_status": coverage_status,
+        })
+
+    missing_count = len(required_missing_ids)
+    initial_count = len(stage_b_covered)
+    status = (
+        "NO_MISSING_TARGETS"
+        if missing_count == 0
+        else "INITIAL_COMPLETE"
+        if initial_count == missing_count and not uncovered
+        else "PARTIAL"
+    )
+    return {
+        "schema_version": "authoring_numeric_target_coverage/1",
+        "source_draft_id": bridge_scope["draft_id"],
+        "source_revision": bridge_scope["revision"],
+        "catalog_digest": coverage_snapshot.get("catalog_digest"),
+        "status": status,
+        "required_target_count": len(coverage_snapshot.get("required_target_ids", [])),
+        "already_bound_count": len(coverage_snapshot.get("resolved_target_ids", [])),
+        "missing_target_count": missing_count,
+        "stage_b_covered_count": initial_count,
+        "stage_c_covered_count": len(stage_c_covered),
+        "required_target_ids": list(coverage_snapshot.get("required_target_ids", [])),
+        "missing_target_ids": list(coverage_snapshot.get("missing_target_ids", [])),
+        "blocked_target_ids": list(coverage_snapshot.get("blocked_target_ids", [])),
+        "targets": target_rows,
+        "uncovered_targets": uncovered,
+        "blocking_catalog_gaps": copy.deepcopy(coverage_snapshot.get("blocking_catalog_gaps", [])),
+    }
+
+
+def _integrated_numeric_design_payload(run: Any) -> dict[str, Any] | None:
+    """Expose a bounded review projection without leaking raw audit internals."""
+
+    if not _uses_integrated_numeric_design(run):
+        return None
+    initial_audit = _integrated_initial_numeric_audit(run.audits)
+    if initial_audit is None:
+        return None
+    initial = initial_audit.get("proposal_payload")
+    if not isinstance(initial, Mapping):
+        return None
+    calibration_audit = next((
+        audit for audit in reversed(run.audits)
+        if isinstance(audit, Mapping)
+        and audit.get("stage") == "numeric_constellations"
+        and audit.get("outcome") == "SUCCEEDED"
+        and isinstance(audit.get("calibrated_proposal_payload"), Mapping)
+    ), None)
+    calibrated = (
+        calibration_audit.get("calibrated_proposal_payload")
+        if isinstance(calibration_audit, Mapping) else None
+    )
+    fingerprints = {
+        key: initial_audit.get(key)
+        for key in (
+            "source_fingerprint",
+            "brief_fingerprint",
+            "concept_fingerprint",
+            "mechanic_fingerprint",
+            "numeric_target_directory_fingerprint",
+            "draft_numeric_target_catalog_fingerprint",
+            "design_fingerprint",
+        )
+        if isinstance(initial_audit.get(key), str)
+    }
+    draft_target_coverage = _integrated_numeric_draft_coverage_payload(
+        run,
+        initial,
+        calibrated if isinstance(calibrated, Mapping) else None,
+    )
+    # Review metadata is derived from the same immutable IR and target builder
+    # used by generation/acceptance. It does not create a second Numeric catalog.
+    candidate_targets = []
+    target_metadata_issue = None
+    try:
+        concept = concept_ir_from_payload(run.core_proposal)
+        mechanics = mechanics_ir_from_payload(run.skill_proposal, concept=concept)
+        action_metadata = {}
+        for slot, skill in mechanics.skills.items():
+            groups = [("main", None, skill.actions)]
+            groups.extend((stable_mechanic_group_id(mode), mode.name, mode.actions) for mode in skill.modes)
+            for group_id, mode_name, actions in groups:
+                for index, action in enumerate(actions):
+                    action_metadata[numeric_action_target_id(slot, group_id, action)] = {
+                        "skill_slot": slot, "mode_name": mode_name,
+                        "action_index": index, "action_kind": action.kind,
+                        "trigger_text": action.trigger_text,
+                        "reference_id": getattr(action, "reference_id", None),
+                    }
+        for target in build_numeric_targets(concept, mechanics):
+            candidate_targets.append({
+                **target.as_prompt_value(default_growth_curve_id=None, include_calibration_role=True),
+                "skill_slot": target.skill_slot,
+                "mode_name": target.mode_name,
+                **action_metadata.get(target.key, {}),
+            })
+    except (CreativeIRValidationError, ValidationError, TypeError, ValueError) as error:
+        # Old or incomplete artifacts stay readable, with an explicit metadata
+        # gap instead of a fabricated label or a write during GET recovery.
+        target_metadata_issue = type(error).__name__
+    return {
+        "schema_version": "integrated_skill_numeric_design/1",
+        "status": "CALIBRATED" if isinstance(calibrated, Mapping) else "INITIAL_DESIGN_READY",
+        "initial": {
+            "source_stage": "stage_b",
+            "calibration_status": "INITIAL",
+            "proposal": copy.deepcopy(dict(initial)),
+        },
+        "calibrated": ({
+            "source_stage": "stage_c",
+            "calibration_status": "CALIBRATED",
+            "proposal": copy.deepcopy(dict(calibrated)),
+        } if isinstance(calibrated, Mapping) else None),
+        "calibration_changes": (
+            copy.deepcopy(calibration_audit.get("calibration_changes", []))
+            if isinstance(calibration_audit, Mapping) else []
+        ),
+        "mechanism_adjustment_suggestions": (
+            copy.deepcopy(calibration_audit.get("mechanism_adjustment_suggestions", []))
+            if isinstance(calibration_audit, Mapping) else []
+        ),
+        "fingerprints": fingerprints,
+        "draft_target_coverage": draft_target_coverage,
+        "candidate_targets": candidate_targets,
+        "target_metadata_issue": target_metadata_issue,
     }
 
 
@@ -14060,7 +24676,7 @@ def _recent_authoring_change(audits: Any) -> dict[str, Any] | None:
             or not isinstance(audit.get("applied_draft_revision"), int)
         ):
             continue
-        return {
+        change = {
             "stage": audit["stage"],
             "target_slot": audit.get("target_slot"),
             "target_authoring_id": audit.get("target_authoring_id"),
@@ -14073,6 +24689,11 @@ def _recent_authoring_change(audits: Any) -> dict[str, Any] | None:
             else None,
             "after": copy.deepcopy(dict(audit["proposal_payload"])),
         }
+        if audit.get("stage") == "authoring_skill" and isinstance(audit.get("typed_text_review"), Mapping):
+            # Keep the exact review decision visible as read-only history after
+            # the proposal leaves the pending-review projection.
+            change["typed_text_review"] = copy.deepcopy(dict(audit["typed_text_review"]))
+        return change
     return None
 
 
@@ -14086,6 +24707,81 @@ def _safe_stage_error(value: Any) -> dict[str, Any] | None:
         "message": _bounded_text(value.get("message"), 512),
         "details": _safe_stage_details(value.get("details", {})),
     }
+
+
+def _version_design_first_plan(
+    draft_payload: dict[str, Any],
+    proposed_plan: Mapping[str, Any] | None,
+    *,
+    next_revision: int,
+    versioned_at: str,
+    current_plan: Any = ...,
+    current_history: Any = ...,
+) -> None:
+    """Version prose-plan edits in the same payload that the Draft CAS saves.
+
+    The Run's original Markdown remains immutable. A plan version changes when
+    its source or either Markdown body changes; ordinary Draft edits leave its
+    saved revision and history untouched.
+    """
+
+    previous_raw = (
+        draft_payload.get("design_first_plan") if current_plan is ... else current_plan
+    )
+    history_raw = (
+        draft_payload.get("design_first_plan_history", [])
+        if current_history is ... else current_history
+    )
+    if not isinstance(history_raw, list):
+        raise ValueError("Design-first plan history must be a list")
+    for item in history_raw:
+        CombatAuthoringSavedDesignPlanV1.model_validate(item)
+
+    if proposed_plan is None:
+        draft_payload["design_first_plan"] = copy.deepcopy(previous_raw)
+        draft_payload["design_first_plan_history"] = copy.deepcopy(history_raw)
+        return
+
+    proposed = CombatAuthoringSavedDesignPlanV1.model_validate(proposed_plan)
+    previous = (
+        CombatAuthoringSavedDesignPlanV1.model_validate(previous_raw)
+        if previous_raw is not None else None
+    )
+    if previous is not None:
+        same_version = all((
+            previous.schema_version == proposed.schema_version,
+            previous.source_run_id == proposed.source_run_id,
+            previous.source_fingerprint == proposed.source_fingerprint,
+            previous.original_markdown == proposed.original_markdown,
+            previous.reviewed_markdown == proposed.reviewed_markdown,
+            previous.engineering_status == proposed.engineering_status,
+        ))
+        if same_version:
+            draft_payload["design_first_plan"] = copy.deepcopy(dict(previous_raw))
+            draft_payload["design_first_plan_history"] = copy.deepcopy(history_raw)
+            return
+
+        previous_payload = previous.model_dump(mode="json")
+        history_raw = [*history_raw, previous_payload]
+        proposed = proposed.model_copy(update={"saved_at": versioned_at})
+
+    proposed = proposed.model_copy(update={"draft_revision": next_revision})
+    draft_payload["design_first_plan"] = proposed.model_dump(mode="json")
+    draft_payload["design_first_plan_history"] = copy.deepcopy(history_raw)
+
+
+def _safe_generation_audit(value: Any) -> dict[str, Any]:
+    """Project Run audit fields, exposing only the user's own reject feedback."""
+
+    result = _safe_stage_details(value)
+    if (
+        isinstance(value, Mapping)
+        and value.get("stage") == "design_first_review"
+        and value.get("outcome") == "REJECTED"
+        and isinstance(value.get("user_feedback"), str)
+    ):
+        result["user_feedback"] = value["user_feedback"][:2000]
+    return result
 
 
 def _safe_stage_details(value: Any) -> dict[str, Any]:
@@ -14131,15 +24827,38 @@ def _safe_stage_details(value: Any) -> dict[str, Any]:
         "contract_version", "validation_result", "final_status", "repair_reason",
         "automatic_repair_reason", "automatic_repair_attempts", "cancelled_before_next_call",
         "repair_field_errors", "repair_exception_type", "failure_code",
-        "repair_failure", "diagnostic_reference",
+        "repair_failure", "repair_scope_status", "repair_scope_violations", "diagnostic_reference",
+        "provider_transport_budget", "schema_version", "limit", "used", "remaining",
+        "logical_calls", "reservation_count",
+        "reserved", "dispatched", "responses_received", "state_unknown", "blocked",
+        "retries", "legacy_detail_complete", "legacy_reserved_attempts",
+        "legacy_response_count", "legacy_unknown_count", "legacy_retry_count",
+        "legacy_detail_complete", "attempts", "blocked_attempts",
+        "transport_attempt_id", "logical_invocation_id", "logical_attempt_index",
+        "reserved_at", "dispatched_at", "completed_at", "http_status",
+        "input_tokens", "output_tokens", "total_tokens", "state",
+        "partial_semantic_diagnostics", "diagnostic_source", "diagnostic_completeness",
+        "validated_skill_slots", "skipped_skill_slots", "state_definitions_status",
+        "generic_program_status", "incomplete_reasons", "status", "source",
+        "draft_id", "from_revision", "to_revision", "candidate_fingerprint", "saved_as_new",
+        "selection", "numeric_sources", "dependencies", "mode", "skill_slots",
+        "constellation_ids", "numeric_target_ids", "numeric_source_default",
+        "numeric_source_overrides", "numeric_value_overrides", "include_core_concept", "include_states",
+        "kind", "reference_id", "selected_slots", "required_slots", "required_fields",
         "source_path", "target_path", "semantic_basis", "operation", "rule",
         "diagnostic_artifact_id", "diagnostic_artifact_status",
         "diagnostic_artifact_expires_at", "diagnostic_artifact_stage",
         "diagnostic_artifact_truncated", "offline_replay_status",
         "offline_replay_reason_code", "offline_replay_provider_call_status",
-        "normalization_operations", "source_artifact_id", "source_digest",
+        "normalization_operations", "normalization_source_response_artifact", "source_artifact_id", "source_digest",
         "base_digest", "working_artifact_id", "repair_artifact_id",
-        "repair_digest", "repair_revision", "repair_source",
+        "repair_digest", "repair_revision", "repair_source", "source_run_id", "source_run_revision",
+        "source_provider", "source_model", "source_character_fingerprint", "source_context_digest",
+        "target_provider", "target_model", "stage_b_model_experiment",
+        "comparison_run_id", "comparison_run_revision", "comparison_core_digest",
+        "source_provider", "source_model", "source_character_fingerprint", "source_context_digest",
+        "target_provider", "target_model", "stage_b_model_experiment",
+        "comparison_run_id", "comparison_run_revision", "comparison_core_digest",
     }
     result: dict[str, Any] = {}
     for key in allowed:
@@ -14151,7 +24870,15 @@ def _safe_stage_details(value: Any) -> dict[str, Any]:
         elif isinstance(item, (int, float, bool)) or item is None:
             result[key] = item
         elif isinstance(item, Mapping):
-            result[key] = _safe_stage_details(item)
+            if key in {"numeric_source_overrides", "numeric_value_overrides"}:
+                result[key] = {
+                    target_id[:160]: value[:64] if isinstance(value, str) else value
+                    for target_id, value in list(item.items())[:80]
+                    if isinstance(target_id, str)
+                    and (isinstance(value, (str, int, float, bool)) or value is None)
+                }
+            else:
+                result[key] = _safe_stage_details(item)
         elif isinstance(item, list):
             result[key] = [
                 element[:256] if isinstance(element, str)
@@ -14405,6 +25132,12 @@ def simulate_combat_skillkits(
     used_damage_ids: set[str] = set()
     used_reactions: set[tuple[str, str, str]] = set()
     damage_action_sources: dict[str, str] = {}
+    damage_applications: dict[int, DamageApplicationV1] = {}
+    legacy_damage_intents: dict[DamageApplicationKey, DamageIntentV1] = {}
+    legacy_actors = {
+        kit.character_id for kit in original_kits
+        if kit.mechanic_program is None and kit.execution_backend == "legacy"
+    }
     output: list[dict[str, Any]] = []
     blockers = 0
     assumptions: list[str] = []
@@ -14425,6 +25158,18 @@ def simulate_combat_skillkits(
             output.append(_event_result(index, event, "REJECTED", "事件时间必须是单调递增的非负整数毫秒。"))
             blockers += 1
             continue
+        if event.get("damage_application") is not None:
+            try:
+                if event.get("kind") not in {"use_skill", "direct_hit", "support_switch"}:
+                    raise ValueError("unsupported damage application event")
+                damage_applications[index] = DamageApplicationV1.model_validate(event["damage_application"])
+            except ValueError:
+                output.append({
+                    **_event_result(index, event, "REJECTED", "伤害应用需要有效的动作和本次应用标识。"),
+                    "reason_code": "MECHANIC_DAMAGE_APPLICATION_INVALID",
+                })
+                blockers += 1
+                continue
         time_ms = event_time
         _restore_charges(time_ms, charges, charge_recovery, charge_maxima)
         expired_states = _expire_states(time_ms, states)
@@ -14456,6 +25201,21 @@ def simulate_combat_skillkits(
                 result = {"outcome": "REJECTED", "reason": "支援条不足。", "support_meter": meter}
             else:
                 support_slot = support
+                application = damage_applications.get(index) if incoming in legacy_actors else None
+                selected_damage_id = application.damage_action_id if application else None
+                if selected_damage_id is not None:
+                    action_ids = {
+                        effect.effect_id for effect in support_slot.effects
+                        if effect.event == "legal_support_switch" and effect.operation == "deal_damage"
+                    }
+                    binding_error = _legacy_damage_selection_error(application, action_ids)
+                    if binding_error:
+                        output.append({
+                            **_event_result(index, event, "REJECTED", "Support 伤害动作或回执与本次切入不匹配。"),
+                            "reason_code": binding_error,
+                        })
+                        blockers += 1
+                        continue
                 support_action_id = event.get("source_action_id") or f"support_{index}_{incoming}"
                 damage_id = event.get("cause_damage_id") or f"damage_{index}"
                 if support_action_id in actions or damage_id in used_damage_ids:
@@ -14501,6 +25261,8 @@ def simulate_combat_skillkits(
                 triggered_effects = []
                 for effect in support_slot.effects:
                     if effect.event == "legal_support_switch" and effect.operation == "deal_damage":
+                        if selected_damage_id is not None and effect.effect_id != selected_damage_id:
+                            continue
                         amount = _scaled_value(support_slot, effect.details.get("multiplier_key"), support_level)
                         if amount is not None:
                             damage.append({"effect_id": effect.effect_id, "amount_percent_atk": amount, "source_skill_id": effect.source.source_skill_id, "owner_actor_id": incoming, "actor_id": incoming, "source_action_id": support_action_id, "cause_damage_id": damage_id, "target_id": event.get("target_id")})
@@ -14635,6 +25397,7 @@ def simulate_combat_skillkits(
                 event, index, active, by_character, actions, states,
                 used_effects, used_resource_awards, used_transitions, used_damage_ids, meter, meter_cap,
                 level_map, constellation_map, resources, resource_caps,
+                damage_application=damage_applications.get(index),
             )
             if result.get("outcome") == "ACCEPTED":
                 damage_action_sources[result["cause_damage_id"]] = result["source_action_id"]
@@ -14740,6 +25503,24 @@ def simulate_combat_skillkits(
         else:
             result = {"outcome": "REJECTED", "reason": "不支持的事件类型；没有创建隐式事件。"}
             blockers += 1
+        if result.get("outcome") == "ACCEPTED" and kind in {"direct_hit", "support_switch"}:
+            source_id = result.get("source_action_id") or result.get("support_action_id")
+            action = actions.get(source_id)
+            if action and action["actor_id"] in legacy_actors:
+                intent, reason = _legacy_damage_intent(
+                    event, result, index, source_id, action, damage_applications.get(index),
+                )
+                if intent is not None:
+                    previous = legacy_damage_intents.get(intent.application_key)
+                    if previous is None:
+                        legacy_damage_intents[intent.application_key] = intent
+                        result["damage_intent_id"] = intent.intent_id
+                    elif intent.matches_replay(previous):
+                        result["damage_intent_id"] = previous.intent_id
+                    else:
+                        reason = "MECHANIC_DAMAGE_APPLICATION_CONFLICT"
+                if reason:
+                    result["damage_intent_rejection"] = reason
         event_result = {"index": index, "at_ms": time_ms, "kind": kind, **result, "support_meter": round(meter, 3)}
         if expired_states:
             event_result["expired_states"] = expired_states
@@ -14772,7 +25553,7 @@ def simulate_combat_skillkits(
             for item in output
             if isinstance(item, dict) and isinstance(item.get("index"), int)
         }
-        generic_events = _generic_events_from_simulation(events, event_results_by_index, actions)
+        generic_events = _generic_events_from_simulation(events, event_results_by_index, actions, damage_applications)
         _attach_generic_resource_deltas(generic_events, original_kits)
         if len(generic_events) > 300:
             simulation["generic_mechanic"] = {
@@ -14896,6 +25677,15 @@ def simulate_combat_skillkits(
                 ),
                 "traces_by_actor": traces,
             }
+    simulation["damage_intents"] = sorted(
+        [intent.model_dump(mode="json") for intent in legacy_damage_intents.values()]
+        + [
+            intent
+            for trace in simulation.get("generic_mechanic", {}).get("traces_by_actor", {}).values()
+            for intent in trace.get("damage_intents", [])
+        ],
+        key=lambda item: (item["at_ms"], item["sequence"], item["source_event_id"], item["intent_id"]),
+    )
     scenario = {
         "events": copy.deepcopy(events), "team_rules": copy.deepcopy(team_rules),
         "initial_active_actor_id": initial_active_actor_id, "initial_support_meter": initial_support_meter,
@@ -14951,6 +25741,53 @@ def _attach_generic_resource_deltas(events, kits):
     """Adapt declared slot resource actions once into the authoritative generic ledger."""
     by_id = {kit.character_id: kit for kit in kits if kit.mechanic_program is not None}
     consumed = set()
+
+    def source_matches(rule, event, *, require_exact_conditions):
+        if rule.actor_scope == "other":
+            return False
+        conditions = [binding.expression for binding in rule.conditions]
+        slot_conditions = [item for item in conditions if item.operator == "skill_slot"]
+        mode_conditions = [item for item in conditions if item.operator == "skill_mode"]
+        if any(item.expected_skill_slot != event.source.skill_slot for item in slot_conditions):
+            return False
+        if any(item.expected_mode_id != event.source.skill_mode_id for item in mode_conditions):
+            return False
+        if any(
+            item.actor_scope == "other"
+            for item in [*slot_conditions, *mode_conditions]
+        ):
+            return False
+        if not require_exact_conditions:
+            return True
+        return (
+            rule.actor_scope == "owner"
+            and len(slot_conditions) == 1
+            and slot_conditions[0].actor_scope == "owner"
+            and len(mode_conditions) <= 1
+            and all(item.operator in {"skill_slot", "skill_mode"} for item in conditions)
+        )
+
+    def program_owns_resource_action(kit, event, resource_id, operation, amount):
+        direction = "gain" if operation == "gain" else "spend"
+        for rule in kit.mechanic_program.rules:
+            if rule.event_type != event.event_type or not source_matches(
+                rule, event, require_exact_conditions=True
+            ):
+                continue
+            for mechanic_operation in rule.operations:
+                parameter_id = mechanic_operation.amount_parameter_id
+                if (
+                    mechanic_operation.operation == "resource_delta"
+                    and mechanic_operation.resource_id == resource_id
+                    and mechanic_operation.direction == direction
+                    and parameter_id is not None
+                    and Decimal(str(kit.mechanic_program.parameters[parameter_id])) == Decimal(str(amount))
+                    and kit.mechanic_program.parameter_units[parameter_id] == "resource_units"
+                    and parameter_id not in kit.mechanic_program.parameter_level_scaling
+                ):
+                    return True
+        return False
+
     for event in events:
         kit = by_id.get(event.source.actor_id)
         if kit is None or event.source.skill_slot not in kit.skills:
@@ -14965,23 +25802,151 @@ def _attach_generic_resource_deltas(events, kits):
             if rule.get("trigger") != trigger or rule.get("operation") not in {"gain", "spend", "cost"}:
                 continue
             resource = rule.get("resource_id")
+            amount = rule.get("amount")
+            if isinstance(amount, bool) or not isinstance(amount, (int, float)) or not math.isfinite(amount) or amount < 0:
+                raise _request_error("技能资源变化必须为有限非负数值。")
+            if program_owns_resource_action(kit, event, resource, rule["operation"], amount):
+                continue
+            conflict = any(
+                operation.resource_id == resource
+                and operation.operation in {"resource_delta", "resource_set"}
+                and source_matches(program_rule, event, require_exact_conditions=False)
+                for program_rule in kit.mechanic_program.rules
+                if program_rule.event_type == event.event_type
+                for operation in program_rule.operations
+            )
+            if conflict:
+                raise _request_error("同一事件的同一资源存在双重结算声明，请选择唯一资源动作来源。")
             key = (event.source.actor_id, event.source.source_action_id, resource, rule["operation"])
             if key in consumed:
                 continue
             consumed.add(key)
             if resource not in {item.resource_id for item in kit.mechanic_program.resources}:
                 raise _request_error("技能资源必须在通用机制资源表中声明，不能使用第二套账本。")
-            amount = rule.get("amount")
-            if isinstance(amount, bool) or not isinstance(amount, (int, float)) or not math.isfinite(amount) or amount < 0:
-                raise _request_error("技能资源变化必须为有限非负数值。")
-            conflict = any(op.resource_id == resource and op.operation in {"resource_delta", "resource_set"} for program_rule in kit.mechanic_program.rules if program_rule.event_type == event.event_type for op in program_rule.operations)
-            if conflict:
-                raise _request_error("同一事件的同一资源存在双重结算声明，请选择唯一资源动作来源。")
             deltas[resource] = deltas.get(resource, 0) + (amount if rule["operation"] == "gain" else -amount)
         event.resource_deltas = {key: Decimal(str(value)) for key, value in deltas.items()}
 
 
-def _generic_events_from_simulation(events, result_by_index, actions) -> list[MechanicEventV1]:
+def _simulation_damage_application(event, action_id, explicit) -> DamageApplicationV1 | None:
+    if explicit is not None:
+        return explicit
+    # A legacy caller can identify an occurrence by its existing input ID. A
+    # script's generated damage_<index> is never used to invent another segment.
+    for identifier in (event.get("cause_damage_id"), event.get("event_id"), action_id):
+        if isinstance(identifier, str) and 0 < len(identifier) <= 200:
+            return DamageApplicationV1(application_id=identifier)
+    return None
+
+
+def _legacy_damage_selection_error(application: DamageApplicationV1, action_ids: set[str]) -> str | None:
+    if application.damage_action_id not in action_ids:
+        return "MECHANIC_DAMAGE_ACTION_UNKNOWN"
+    if application.expected_receipt_id is not None:
+        return "MECHANIC_SPEND_RECEIPT_ID_MISMATCH"
+    return None
+
+
+def _legacy_damage_intent(event, result, index, source_id, action, explicit):
+    """Project only an actually calculated, uniquely sourced legacy direct row."""
+    application = _simulation_damage_application(event, source_id, explicit)
+    requested = application.damage_action_id if application else None
+    if application and application.expected_receipt_id is not None:
+        return None, "MECHANIC_SPEND_RECEIPT_ID_MISMATCH"
+    skill = action["skill"]
+    support = event.get("kind") == "support_switch"
+    trigger = "legal_support_switch" if support else "direct_hit"
+    definitions = [
+        effect for effect in skill.effects
+        if effect.event == trigger and effect.operation == "deal_damage"
+    ]
+    damage_rows = [
+        row for row in result.get("damage", [])
+        if row.get("source_action_id") == source_id and not row.get("derived")
+    ]
+    matches = [
+        (row, effect) for row in damage_rows for effect in definitions
+        if row.get("effect_id") == effect.effect_id and (requested is None or requested == effect.effect_id)
+    ]
+    if len(matches) > 1:
+        return None, "MECHANIC_DAMAGE_ACTION_AMBIGUOUS"
+    if matches:
+        row, effect = matches[0]
+        damage_action_id = effect.effect_id
+        unit = "percent_atk" if effect.unit in {None, "percent_atk", "ATK_PERCENT"} else effect.unit
+        key = effect.details.get("multiplier_key")
+        source_skill_id = effect.source.source_skill_id
+        owner_actor_id = effect.source.owner_actor_id or action["actor_id"]
+        target_id = effect.details.get("numeric_value_key") if effect.details.get("numeric_value_key") == key else None
+        source_path = f"skills.{action['skill_id']}.effects.{damage_action_id}.amount"
+        if effect.target in {"all_enemies", "team"}:
+            return None, "MECHANIC_DAMAGE_TARGET_UNBOUND"
+    else:
+        # Very old SkillKits may store a single explicit direct multiplier on
+        # the slot itself. An aggregated multi-hit preview has no such binding.
+        damage_action_id = f"{action['skill_id']}-direct"
+        key = skill.source_details.get("multiplier_key")
+        if definitions or not isinstance(key, str) or requested not in (None, damage_action_id):
+            if requested is not None:
+                return None, "MECHANIC_DAMAGE_ACTION_UNKNOWN"
+            return None, "MECHANIC_DAMAGE_ACTION_UNBOUND" if damage_rows else None
+        row = next((row for row in damage_rows if row.get("effect_id") == damage_action_id), None)
+        if row is None:
+            return None, None
+        unit = "percent_atk"
+        source_skill_id = action["skill_id"]
+        owner_actor_id = action["actor_id"]
+        target_id = None
+        source_path = f"skills.{action['skill_id']}.source_details.multiplier_key"
+    if unit not in {"percent_atk", "flat"}:
+        return None, "MECHANIC_DAMAGE_UNIT_UNSUPPORTED"
+    amount = row.get("amount_percent_atk")
+    original = _scaled_value(skill, key, 1) if isinstance(key, str) else amount
+    if isinstance(key, str):
+        source_path = f"skills.{action['skill_id']}.level_scaling.{key}"
+    if any(
+        isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0
+        for value in (amount, original)
+    ):
+        return None, "MECHANIC_DAMAGE_AMOUNT_INVALID"
+    recipient = row.get("target_id")
+    if not isinstance(recipient, str) or not recipient:
+        return None, "MECHANIC_DAMAGE_TARGET_UNBOUND"
+    try:
+        mechanic_event = MechanicEventV1(
+            event_id=f"sim:{index}:{'support_switch' if support else 'direct_hit'}",
+            event_type="support_switch" if support else "direct_hit",
+            at_ms=event["at_ms"],
+            sequence=index * 2,
+            source={
+                "actor_id": action["actor_id"], "skill_slot": action["skill_id"],
+                "skill_mode_id": action["mode"], "skill_execution_id": source_id,
+                "source_action_id": source_id, "target_id": recipient,
+            },
+            damage_application=application,
+            provenance_status="simulator_accepted",
+        )
+    except ValidationError:
+        # The legacy preview accepts broader clocks and source IDs. These are
+        # insufficient as bounded intent evidence, while still valid previews.
+        return None, "MECHANIC_DAMAGE_APPLICATION_INVALID"
+    return make_damage_intent(
+        mechanic_event,
+        owner_actor_id=owner_actor_id,
+        damage_action_id=damage_action_id,
+        target_id=recipient,
+        base=DamageNumericSourceV1(
+            target_id=target_id, source_path=source_path, unit=unit,
+            original_value=Decimal(str(original)), effective_value=Decimal(str(amount)),
+        ),
+        scaling=None,
+        unit=unit,
+        source_skill_id=source_skill_id,
+    ), None
+
+
+def _generic_events_from_simulation(
+    events, result_by_index, actions, damage_applications: dict[int, DamageApplicationV1] | None = None,
+) -> list[MechanicEventV1]:
     """Translate only events accepted by the existing simulator into the IR."""
 
     generic_events: list[MechanicEventV1] = []
@@ -14992,7 +25957,7 @@ def _generic_events_from_simulation(events, result_by_index, actions) -> list[Me
         if not isinstance(result, dict) or result.get("outcome") not in {"ACCEPTED", "EXPERIMENTAL", "SCENARIO_INPUT"}:
             continue
         kind = event.get("kind")
-        source_action_id = result.get("source_action_id") or event.get("source_action_id")
+        source_action_id = result.get("source_action_id") or result.get("support_action_id") or event.get("source_action_id")
         action = actions.get(source_action_id) if isinstance(source_action_id, str) else None
         actor_id = result.get("actor_id") or (action.get("actor_id") if isinstance(action, dict) else event.get("actor_id"))
         skill_slot = result.get("source_skill_id") or (action.get("skill_id") if isinstance(action, dict) else None)
@@ -15007,6 +25972,7 @@ def _generic_events_from_simulation(events, result_by_index, actions) -> list[Me
             "actor_id": actor_id if isinstance(actor_id, str) else None,
             "skill_slot": skill_slot if skill_slot in ALL_SKILL_SLOTS else None,
             "skill_mode_id": mode_id if isinstance(mode_id, str) else None,
+            "skill_execution_id": source_action_id if isinstance(source_action_id, str) else None,
             "source_action_id": source_action_id if isinstance(source_action_id, str) else None,
             "target_id": target_id if isinstance(target_id, str) else None,
             "cause_event_id": f"sim:{index}",
@@ -15042,6 +26008,10 @@ def _generic_events_from_simulation(events, result_by_index, actions) -> list[Me
             event_type=event_type,
             at_ms=int(event.get("at_ms", 0)),
             source=source,
+            damage_application=(
+                _simulation_damage_application(event, source_action_id, (damage_applications or {}).get(index))
+                if event_type in {"skill_used", "direct_hit", "support_switch"} else None
+            ),
             parameters=parameters,
             replacement_target_id=(
                 event.get("replacement_target_id")
@@ -15104,6 +26074,7 @@ def _resolve_direct_hit(
     event, index, active, by_character, actions, states, used_effects,
     used_resource_awards, used_transitions, used_damage_ids, meter, meter_cap,
     level_map, constellation_map, resources, resource_caps,
+    *, damage_application: DamageApplicationV1 | None = None,
 ):
     action_id = event.get("source_action_id")
     action = actions.get(action_id)
@@ -15122,6 +26093,20 @@ def _resolve_direct_hit(
     if damage_id in used_damage_ids:
         return {"outcome": "REJECTED", "reason": "cause_damage_id 重复，拒绝重复结算。"}, meter
     skill = action["skill"]
+    direct_effects = [
+        effect for effect in skill.effects if effect.event == "direct_hit" and effect.operation == "deal_damage"
+    ]
+    selected_damage_id = None
+    if damage_application and kit.mechanic_program is None and kit.execution_backend == "legacy":
+        selected_damage_id = damage_application.damage_action_id
+    if selected_damage_id is not None:
+        action_ids = {effect.effect_id for effect in direct_effects}
+        if not direct_effects and isinstance(skill.source_details.get("multiplier_key"), str):
+            action_ids.add(f"{action['skill_id']}-direct")
+        binding_error = _legacy_damage_selection_error(damage_application, action_ids)
+        if binding_error:
+            return {"outcome": "REJECTED", "reason": "伤害动作或回执与本次技能不匹配。", "reason_code": binding_error}, meter
+        direct_effects = [effect for effect in direct_effects if effect.effect_id == selected_damage_id]
     resource_rules = list(skill.resource_rules)
     mode_name = action.get("mode")
     if mode_name in skill.modes:
@@ -15141,9 +26126,7 @@ def _resolve_direct_hit(
     target_id = event.get("target_id", action.get("target_id"))
     multiplier = _skill_direct_multiplier(skill, action["skill_id"], action["skill_level"])
     damage: list[dict[str, Any]] = []
-    for effect in skill.effects:
-        if effect.event != "direct_hit" or effect.operation != "deal_damage":
-            continue
+    for effect in direct_effects:
         dedupe_key = (action_id, effect.effect_id)
         if effect.once_per_action and dedupe_key in used_effects:
             continue
@@ -15152,7 +26135,7 @@ def _resolve_direct_hit(
         amount = _scaled_value(skill, key, action["skill_level"]) if isinstance(key, str) else effect.amount
         if amount is not None:
             damage.append({"effect_id": effect.effect_id, "amount_percent_atk": amount, "source_skill_id": effect.source.source_skill_id, "source_action_id": action_id, "cause_damage_id": damage_id, "target_id": target_id})
-    if multiplier is not None and not damage:
+    if multiplier is not None and not damage and selected_damage_id in (None, f"{action['skill_id']}-direct"):
         damage.append({"effect_id": f"{action['skill_id']}-direct", "amount_percent_atk": multiplier, "source_skill_id": action["skill_id"], "source_action_id": action_id, "cause_damage_id": damage_id, "target_id": target_id})
     meter_before = meter
     meter_gained = 0.0
@@ -15926,7 +26909,18 @@ def _missing_ai_generation_fields(
                 and rule.get("amount") >= 0
                 for rule in skill.resource_rules
             )
-            if skill.cooldown_seconds is None and skill.charges is None and not has_resource_cost:
+            has_generic_receipt_cost = _has_generic_activation_resource_receipt(kit, slot)
+            explicitly_free = (
+                isinstance(skill.source_details, Mapping)
+                and skill.source_details.get("activation_cost_mode") == "FREE"
+            )
+            if (
+                skill.cooldown_seconds is None
+                and skill.charges is None
+                and not has_resource_cost
+                and not has_generic_receipt_cost
+                and not explicitly_free
+            ):
                 missing.append(f"{path}.activation_cost")
 
     if full_skillkit_requested or "combat_identity" in scope:
@@ -15965,6 +26959,31 @@ def _missing_ai_generation_fields(
             missing.append("skills.*.level_scaling")
 
     return missing
+
+
+def _has_generic_activation_resource_receipt(kit: CombatSkillKitV2, slot: str) -> bool:
+    """Recognize an explicit Generic Program spend as an activation cost.
+
+    V6 receipt-based spends are committed on ``skill_used`` and intentionally do
+    not create a duplicate legacy ``resource_rules`` entry. Keep this check
+    constrained to one owner slot's actual receipt producer.
+    """
+
+    program = kit.mechanic_program
+    if program is None:
+        return False
+    return any(
+        rule.actor_scope == "owner"
+        and rule.event_type == "skill_used"
+        and any(
+            binding.expression.operator == "skill_slot"
+            and binding.expression.actor_scope == "owner"
+            and binding.expression.expected_skill_slot == slot
+            for binding in rule.conditions
+        )
+        and any(operation.operation == "resource_spend_receipt" for operation in rule.operations)
+        for rule in program.rules
+    )
 
 
 def _apply_design_scope(current: dict[str, Any], generated: dict[str, Any], scope: list[str]) -> dict[str, Any]:
@@ -16218,6 +27237,8 @@ def _model_failure_reason_code(
         return error.reason_code
     if isinstance(error, ModelOutputTruncatedError):
         return "OUTPUT_TRUNCATED"
+    if isinstance(error, ModelCallBudgetExhaustedError):
+        return error.reason_code
     if isinstance(error, ModelAuthenticationError):
         return "PROVIDER_AUTHENTICATION_FAILED"
     if isinstance(error, ModelTimeoutError):
@@ -16248,6 +27269,7 @@ def _model_failure_message(error: BaseException) -> str:
         (ModelContextLimitError, "请求超出模型上下文限制；没有生成技能组。"),
         (ModelRefusalError, "模型拒绝了本次请求；没有生成技能组。"),
         (ModelConfigurationError, "当前模型配置无法执行本次结构化生成。"),
+        (ModelCallBudgetExhaustedError, "本次生成已用完 Provider 传输预算；未再发送请求。"),
     )
     for error_type, message in messages:
         if isinstance(error, error_type):
@@ -16266,6 +27288,10 @@ def _provider_call_status(audit, attempt) -> str:
 
 
 _SAFE_VALIDATION_RULES: dict[str, tuple[str, str]] = {
+    "an unmapped skill action requires an explicit Runtime gap": (
+        "ACTION_TIMING_OR_RUNTIME_GAP_REQUIRED",
+        "动作需要合法的 timing_intent，或保留原动作并明确说明 runtime_gap。",
+    ),
     "damage, heal, and shield actions require a unit": (
         "ACTION_MAGNITUDE_UNIT_REQUIRED",
         "伤害、治疗或护盾动作必须声明数值单位。",
@@ -16305,6 +27331,10 @@ _SAFE_VALIDATION_RULES: dict[str, tuple[str, str]] = {
     "FREE activation cannot also declare cooldown, charges, or an on_use cost": (
         "FREE_ACTIVATION_CONFLICT",
         "技能声明为无消耗，但同时包含冷却、充能或使用时资源消耗。",
+    ),
+    "FREE activation cannot also declare cooldown, charges, or an activation resource cost": (
+        "FREE_ACTIVATION_CONFLICT",
+        "技能声明为无消耗，但同时包含冷却、充能或激活时资源消耗。",
     ),
     "non-growth mechanic parameters cannot declare a skill slot": (
         "NON_GROWTH_PARAMETER_SLOT_FORBIDDEN",
@@ -16433,8 +27463,14 @@ def _safe_validation_field_errors(
     )[:32]
     result: list[dict[str, Any]] = []
     for item in validation_errors:
+        location = tuple(item.get("loc", ())[:12])
+        if (
+            isinstance(response_payload, Mapping)
+            and response_payload.get("schema_version") == COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1
+        ):
+            location = _wire_action_location(response_payload, location, from_pydantic=True)
         parts: list[str] = []
-        for part in item.get("loc", ())[:12]:
+        for part in location:
             if isinstance(part, int) and not isinstance(part, bool) and part >= 0:
                 if parts:
                     parts[-1] = f"{parts[-1]}[{part}]"
@@ -16449,7 +27485,6 @@ def _safe_validation_field_errors(
                 continue
             parts.append(part)
         field_path = ".".join(parts) or "$"
-        location = tuple(item.get("loc", ())[:12])
         error_type = item.get("type")
         if not isinstance(error_type, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", error_type):
             error_type = "validation_error"
@@ -16503,6 +27538,10 @@ def _safe_validation_field_errors(
             expected_type = "包含合法锚点与目标引用的曲线对象"
         field_error_path = field_path[:256]
         actual_location = location
+        if rule_code == "ACTION_TIMING_OR_RUNTIME_GAP_REQUIRED":
+            field_error_path = f"{field_path}.timing_intent"[:256]
+            actual_location = (*location, "timing_intent")
+            expected_type = "合法的 timing_intent，或附有原因的 Runtime GAP"
         if rule_code == "EVENT_BOUND_STATE_EXIT_REQUIRED" and re.fullmatch(r"states\[\d+\]", field_path):
             field_error_path = f"{field_path}.expires_on_intent"[:256]
             actual_location = (*location, "expires_on_intent")
@@ -16650,6 +27689,27 @@ def _safe_value_at_path(value: Any, location: tuple[Any, ...]) -> Any:
         else:
             return None
     return current
+
+
+def _wire_action_location(
+    value: Any,
+    location: tuple[Any, ...],
+    *,
+    from_pydantic: bool = False,
+) -> tuple[Any, ...]:
+    """Remove the selected Pydantic action kind, which isn't a JSON key."""
+    for index, part in enumerate(location[:-2]):
+        if part == "actions" and isinstance(location[index + 1], int):
+            action_path = location[:index + 2]
+            action = _safe_value_at_path(value, action_path)
+            branch = location[index + 2]
+            if (
+                isinstance(action, Mapping)
+                and branch == action.get("kind")
+                and (from_pydantic or branch not in action)
+            ):
+                return (*action_path, *location[index + 3:])
+    return location
 
 
 def _safe_shared_binding_validation_errors(
@@ -17183,7 +28243,7 @@ def _stage_b_intent_field_repair_feedback(
         if not isinstance(error, Mapping) or not isinstance(error.get("field_path"), str):
             continue
         path = error["field_path"]
-        parts = _parse_safe_field_path(path)
+        parts = _wire_action_location(candidate, _parse_safe_field_path(path))
         slot = parts[1] if len(parts) > 1 and parts[0] == "skills" and isinstance(parts[1], str) else None
         action: Mapping[str, Any] | None = None
         mode = False
@@ -17204,12 +28264,9 @@ def _stage_b_intent_field_repair_feedback(
                 except (KeyError, IndexError, TypeError):
                     action = None
         kind = action.get("kind") if action is not None else None
-        options = [
-            row for row in contract["combinations"]
-            if kind in row["kind"] and slot in row["slots"]
-            and not (row["mode"] == "main" and mode)
-            and not (row["mode"] == "required" and not mode)
-        ]
+        options = _stage_b_intent_timing_options(contract, slot, kind, in_mode=mode)
+        if error.get("rule_code") == "Q_AXIS_PREREQUISITES_MISSING":
+            options = [row for row in options if row["consumer"] != "q_axis_mode"]
         item: dict[str, Any] = {
             "field_path": path,
             "actual_value": _bounded_diff_value(_safe_value_at_path(candidate, parts)),
@@ -17218,15 +28275,214 @@ def _stage_b_intent_field_repair_feedback(
             "violated_rule": error.get("validation_message", error.get("message")),
             "allowed_timing_combinations": options,
             "fixed_resource_bindings": contract["resource_bindings"] if kind in {"resource_gain", "resource_spend"} else [],
-            "namespace_rule": "resource 对象只引用 Resource；state 和 condition_state 只引用 State。",
+            "namespace_rule": "resource 对象只引用 Resource；state 和 condition_state 只引用 State；Resource ID 与 State ID 的字符串必须互不重复。",
         }
+        if error.get("rule_code") == "FIELD_NOT_ALLOWED":
+            item["allowed_fields"] = _stage_b_intent_object_fields(candidate, parts[:-1])
+            if action is not None:
+                item["field_guidance"] = (
+                    "动作是扁平对象。动作表现用 detail，跨动作设计说明用 mechanism_notes。"
+                    "空备注可省略；不要丢弃或重写非空未知内容以通过校验。"
+                )
+        if _is_q_main_axis_timing(parts, action):
+            item["timing_guidance"] = Q_AXIS_TIMING_GUIDANCE
+        if error.get("rule_code") == "Q_AXIS_PREREQUISITES_MISSING":
+            item["timing_guidance"] = (
+                Q_AXIS_TIMING_GUIDANCE
+                + "本候选缺少排轴启动或所需时窗。定点 Repair 中保留原动作，将此 timing_intent 置为 null，"
+                "用 runtime_gap 写明独立时序和缺少的能力；不能改成 direct_hit 或添造前置机制。"
+            )
+        if error.get("rule_code") == "STATE_CREATION_ORDER_INVALID":
+            item["timing_guidance"] = (
+                "只可引用在条件求值前已存在且仍有效的 State。同样的 direct_hit 不能同时负责创建和读取。"
+                "不得删减实际触发来源、改用无条件伤害或虚构提前创建。无法等价绑定时保留设计和能力缺口。"
+            )
+        skill_node = skills.get(slot) if isinstance(slot, str) else None
+        if error.get("rule_code") == "FREE_ACTIVATION_CONFLICT" and isinstance(skill_node, Mapping):
+            activation_resource_paths: list[str] = []
+            candidate_actions = skill_node.get("actions")
+            for action_index, candidate_action in enumerate(
+                candidate_actions if isinstance(candidate_actions, list) else []
+            ):
+                if (
+                    isinstance(candidate_action, Mapping)
+                    and candidate_action.get("kind") == "resource_spend"
+                    and candidate_action.get("timing_intent") == "activation"
+                ):
+                    activation_resource_paths.append(
+                        f"skills.{slot}.actions[{action_index}].timing_intent"
+                    )
+            candidate_modes = skill_node.get("modes")
+            for mode_index, candidate_mode in enumerate(
+                candidate_modes if isinstance(candidate_modes, list) else []
+            ):
+                if not isinstance(candidate_mode, Mapping):
+                    continue
+                for action_index, candidate_action in enumerate(candidate_mode.get("actions", [])):
+                    if (
+                        isinstance(candidate_action, Mapping)
+                        and candidate_action.get("kind") == "resource_spend"
+                        and candidate_action.get("timing_intent") == "activation"
+                    ):
+                        activation_resource_paths.append(
+                            f"skills.{slot}.modes[{mode_index}].actions[{action_index}].timing_intent"
+                        )
+            item["activation_cost_evidence"] = {
+                "field_path": f"skills.{slot}.activation_cost_mode",
+                "declared_mode": skill_node.get("activation_cost_mode"),
+                "numeric_fields": skill_node.get("numeric_fields", []),
+                "activation_resource_spend_paths": activation_resource_paths,
+                "mode_meanings": {
+                    "FREE": "明确没有冷却、充能或激活时资源消耗",
+                    "COOLDOWN": "使用冷却目标控制再次释放",
+                    "CHARGES": "使用充能次数控制释放次数",
+                    "RESOURCE": "在激活时消耗指定 Resource",
+                },
+                "repair_guidance": (
+                    "保留明确声明的冷却、充能和激活时资源消耗证据，并让模式与之相符；"
+                    "不得删除有效数值目标或资源动作来保留 FREE。若现有证据互相矛盾且无法判定设计意图，保留说明并安全失败。"
+                ),
+            }
+        if error.get("rule_code") in {
+            "ACTION_EVENT_UNSUPPORTED",
+            "STATE_CONSUMPTION_PRECONDITION_REQUIRED",
+            "STATE_CONSUMPTION_PATH_REQUIRED",
+            "STATE_CREATION_PATH_REQUIRED",
+        }:
+            item["state_resource_boundary"] = (
+                "resource_spend 消耗的是 Resource；state_consumed 需要真实 State 引用及契约要求的状态创建/消费路径。"
+                "不得把资源改名为 State 或为了补字段虚构状态。若资源数量缩放效果无法由现有结构表达，应保留意图并报告能力缺口。"
+            )
+            if error.get("rule_code") == "ACTION_EVENT_UNSUPPORTED" and mode:
+                item["mode_constraint"] = (
+                    "当前动作位于 SkillMode 中；只能选择 mechanic_contract 明确允许用于该技能槽和模式的位置，"
+                    "不能把仅允许在主 actions 的 state_consumed 伤害留在模式 actions。"
+                )
         if error.get("rule_code") in {"RESOURCE_ID_USED_AS_STATE", "STATE_ID_USED_AS_RESOURCE", "MECHANIC_ID_NAMESPACE_COLLISION"}:
             item["reference_options"] = {
                 "resources": [row["resource_id"] for row in contract["resource_bindings"]],
                 "states": [state.get("state", {}).get("id") for state in candidate.get("states", []) if isinstance(state, Mapping) and isinstance(state.get("state"), Mapping)],
             }
+            if error.get("rule_code") == "MECHANIC_ID_NAMESPACE_COLLISION":
+                reference = _safe_value_at_path(candidate, parts)
+                state_id = (
+                    reference.get("id")
+                    if isinstance(reference, Mapping) and reference.get("namespace") == "state"
+                    else reference
+                )
+                if isinstance(state_id, str):
+                    item["related_state_reference_paths"] = [
+                        _stage_b_display_field_path(path)
+                        for path in _stage_b_state_reference_id_paths(candidate, state_id)
+                    ]
+                    item["namespace_rename_guidance"] = (
+                        "若该命名冲突可通过同一 State 的 ID 变更修复，只一致修改 related_state_reference_paths 中的 State id；"
+                        "不要修改 namespace、Stage A Resource、动作或 mechanism_notes。"
+                    )
+        if error.get("rule_code") == "STATE_CREATION_PATH_REQUIRED":
+            state_reference = _safe_value_at_path(candidate, parts)
+            state_id = (
+                state_reference.get("id")
+                if isinstance(state_reference, Mapping) and state_reference.get("namespace") == "state"
+                else state_reference
+            )
+            allowed_creator_combinations = [
+                {
+                    "slots": row.get("slots", []),
+                    "mode": row.get("mode"),
+                    "timing_intent": row.get("timing_intent"),
+                    "state_operations": row.get("state_operations", []),
+                }
+                for row in contract["combinations"]
+                if isinstance(row, Mapping) and "state_apply" in row.get("kind", [])
+            ]
+            item["state_creation_requirement"] = {
+                "state_id": state_id,
+                "dependent_field_path": path,
+                "existing_creator_paths": [],
+                "allowed_creator_combinations": allowed_creator_combinations,
+                "required_creator": (
+                    "一个使用受支持 timing_intent 和 state_operation 的结构化 state_apply，"
+                    "或一个由 Generic Mechanic Program 明确支持且先于 reactive_damage direct_hit 的 state_create 操作。"
+                ),
+                "unsupported_source_guidance": (
+                    "trigger_text 或 states 声明本身不会创建 State；当前技能 timing_intents 不包含 enemy_action。"
+                    "如果预期来源是敌方行动且 Generic Mechanic Program 没有相应可执行事件，"
+                    "将完整效果保留到 mechanic_program.capability_gaps，不要虚构创建动作。"
+                ),
+                "repair_guidance": (
+                    "这是依赖来源缺失，不是 State ID 格式问题；不得仅改写 state.id 或删除被动机制。"
+                    "只有能忠实表达原触发的合法创建路径才可补入，否则按 Runtime GAP 保留并让完整校验继续失败。"
+                ),
+            }
         feedback.append(item)
     return feedback
+
+
+def _stage_b_intent_timing_options(
+    contract: Mapping[str, Any],
+    slot: str | None,
+    kind: str | None,
+    *,
+    in_mode: bool,
+) -> list[dict[str, Any]]:
+    """Select rows of the same admission table used by the Typed compiler."""
+    return [
+        row for row in contract["combinations"]
+        if kind in row["kind"] and slot in row["slots"]
+        and not (row["mode"] == "main" and in_mode)
+        and not (row["mode"] == "required" and not in_mode)
+    ]
+
+
+def _is_q_main_axis_timing(path: tuple[Any, ...], action: Mapping[str, Any] | None) -> bool:
+    return (
+        len(path) == 5
+        and path[:3] == ("skills", "q", "actions")
+        and path[-1] == "timing_intent"
+        and isinstance(action, Mapping)
+        and action.get("kind") == "damage"
+        and action.get("timing_intent") in ("first_axis_beat", "second_axis_beat")
+    )
+
+
+def _stage_b_intent_object_fields(candidate: Mapping[str, Any], path: tuple[Any, ...]) -> list[str]:
+    """Resolve the parent object in the same JSON Schema sent to the Provider."""
+    root = response_contract_for(COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1).json_schema
+    if root is None:
+        return []
+    defs = root.get("$defs", {})
+
+    def resolve(schema: Any, value: Any) -> Mapping[str, Any]:
+        # Follow local references, selecting only a proven discriminator or
+        # the object arm of a nullable model. An ambiguous arm yields no hint.
+        while isinstance(schema, Mapping):
+            if "$ref" in schema:
+                ref = schema["$ref"].removeprefix("#/$defs/")
+                schema = defs.get(ref)
+                continue
+            discriminator = schema.get("discriminator")
+            if isinstance(discriminator, Mapping):
+                tag = value.get(discriminator["propertyName"]) if isinstance(value, Mapping) else None
+                ref = discriminator.get("mapping", {}).get(tag) if isinstance(tag, str) else None
+                schema = {"$ref": ref} if isinstance(ref, str) else None
+                continue
+            if "anyOf" in schema:
+                non_null = [item for item in schema["anyOf"] if item.get("type") != "null"]
+                schema = non_null[0] if len(non_null) == 1 else None
+                continue
+            return schema
+        return {}
+
+    schema = root
+    for index, part in enumerate(path):
+        node = resolve(schema, _safe_value_at_path(candidate, path[:index]))
+        if isinstance(part, int):
+            schema = node.get("items", {})
+        else:
+            schema = node.get("properties", {}).get(part, node.get("additionalProperties", {}))
+    fields = resolve(schema, _safe_value_at_path(candidate, path)).get("properties", {})
+    return list(fields)
 
 
 def _safe_creative_ir_field_errors(
@@ -17242,17 +28498,18 @@ def _safe_creative_ir_field_errors(
     } and error.details.get("issues"):
         slot_rules = {
             "CREATIVE_IR_REFERENCE_INVALID": ("CREATIVE_IR_REFERENCE_INVALID", "机制引用未满足已保存的核心玩法或机制程序约束。", "已声明且适用的引用"),
-            "ACTION_EVENT_UNSUPPORTED": ("ACTION_EVENT_UNSUPPORTED", "动作类型、技能槽、模式与 machine_event 的组合没有对应消费者；按机制事件契约修复，不能以 null 伪造成功。", "mechanic_contract 中兼容且满足前置条件的组合"),
+            "ACTION_EVENT_UNSUPPORTED": ("ACTION_EVENT_UNSUPPORTED", "动作类型、技能槽、模式与触发时机的组合没有对应消费者。", "mechanic_contract 中兼容且满足前置条件的组合"),
+            "Q_AXIS_PREREQUISITES_MISSING": ("Q_AXIS_PREREQUISITES_MISSING", "Q 的实验排轴缺少启动动作或奖励所需时窗。", "具有真实启动路径及匹配时窗的 Q 模式，或保留原动作的 Runtime GAP"),
             "RESOURCE_REFERENCE_INVALID": ("RESOURCE_REFERENCE_INVALID", "资源动作必须引用核心玩法阶段已声明的资源。", "Stage A 资源 ID"),
             "UNKNOWN_RESOURCE": ("RESOURCE_REFERENCE_INVALID", "资源动作必须引用核心玩法阶段已声明的资源。", "Stage A 资源 ID"),
             "STATE_ID_USED_AS_RESOURCE": ("STATE_ID_USED_AS_RESOURCE", "该资源操作引用了 State ID；请提供已声明的 ResourceReference。", "Stage A Resource ID"),
             "RESOURCE_ID_USED_AS_STATE": ("RESOURCE_ID_USED_AS_STATE", "该状态操作引用了 Resource ID；请提供真实 StateReference 和状态创建路径。", "已声明且可执行的 State ID"),
-            "MECHANIC_ID_NAMESPACE_COLLISION": ("MECHANIC_ID_NAMESPACE_COLLISION", "同一标识同时属于 Resource 与 State 命名空间，不能作为状态依赖使用。", "独立且唯一的 State ID"),
+            "MECHANIC_ID_NAMESPACE_COLLISION": ("MECHANIC_ID_NAMESPACE_COLLISION", "State ID 与 Stage A Resource ID 重名；namespace 标签不能让同一个 ID 同时表示两种机制。", "不与任何 Stage A Resource ID 重名的唯一 State ID"),
             "UNKNOWN_STATE": ("STATE_REFERENCE_INVALID", "状态动作必须引用已声明的 State；只写 State ID 不会自动创建状态。", "已声明的 State ID 与可执行创建来源"),
             "RESOURCE_DIRECTION_CONFLICT": ("RESOURCE_DIRECTION_CONFLICT", "Stage A/B 设计冲突：该技能槽的资源获得或消费违反已保存核心玩法绑定，不能自动改写 Stage A。", "Stage A gained_by_slots / spent_by_slots 允许的方向"),
             "STATE_REFERENCE_INVALID": ("STATE_REFERENCE_INVALID", "状态动作必须引用已声明状态，不能把资源 ID 当作状态 ID。", "states 中的状态 ID"),
             "STATE_CONSUMPTION_PRECONDITION_REQUIRED": ("STATE_CONSUMPTION_PRECONDITION_REQUIRED", "状态消费伤害缺少有效的前置状态引用。", "已声明的 condition_state_id"),
-            "STATE_CREATION_PATH_REQUIRED": ("STATE_CREATION_PATH_REQUIRED", "状态条件没有真实可执行的创建动作；仅声明状态不足以满足前置条件。", "合法 state_apply 或通用机制状态创建动作"),
+            "STATE_CREATION_PATH_REQUIRED": ("STATE_CREATION_PATH_REQUIRED", "该 State 已被条件效果读取，但没有受支持且先于触发事件的结构化创建来源；文字说明不算创建动作。", "受支持事件上的 state_apply 或 mechanic_program.state_create 创建路径"),
             "STATE_CREATION_ORDER_INVALID": ("STATE_CREATION_ORDER_INVALID", "状态在条件求值前尚不可用（创建可能晚于触发，或发生在同一 direct_hit 事件）。", "先前事件创建并保留的状态"),
             "STATE_CONSUMPTION_PATH_REQUIRED": ("STATE_CONSUMPTION_PATH_REQUIRED", "状态消费伤害在同一技能内没有 direct_hit 状态消费动作。", "同技能合法 state_consume + direct_hit"),
             "DAMAGE_STATE_CONDITION_EVENT_INVALID": ("DAMAGE_STATE_CONDITION_EVENT_INVALID", "该伤害事件不读取 condition_state_id，不能静默忽略状态条件。", "可实际消费状态的伤害结构"),
@@ -17303,6 +28560,11 @@ def _safe_creative_ir_field_errors(
             source_rule = issue.get("rule_code")
             if not isinstance(path, str) or not isinstance(source_rule, str):
                 continue
+            actual_value = _safe_value_at_path(response_payload, _parse_safe_field_path(path))
+            if source_rule == "MECHANIC_ID_NAMESPACE_COLLISION" and not path.endswith(".id"):
+                if isinstance(actual_value, Mapping) and actual_value.get("namespace") == "state":
+                    path = f"{path}.id"
+                    actual_value = actual_value.get("id")
             rule_code, message, expected_type = slot_rules.get(
                 source_rule,
                 ("SKILL_SLOT_CONTRACT_INVALID", "技能槽结构未满足当前阶段契约。", "合法技能槽对象"),
@@ -17315,15 +28577,25 @@ def _safe_creative_ir_field_errors(
                 "message": message,
                 "validation_message": message,
                 "expected_type": expected_type,
-                "actual_type": str(issue.get("actual_type", _json_type_at_path(response_payload, _parse_safe_field_path(path))))[:40],
+                "actual_type": (
+                    "未找到结构化创建路径"
+                    if source_rule == "STATE_CREATION_PATH_REQUIRED"
+                    else "string"
+                    if source_rule == "MECHANIC_ID_NAMESPACE_COLLISION" and isinstance(actual_value, str)
+                    else str(issue.get("actual_type", _json_type_at_path(response_payload, _parse_safe_field_path(path))))[:40]
+                ),
                 "expected": expected_type,
                 "repair_guidance": _repair_guidance_for(rule_code, "stage_b_slot_validation_error"),
-                "repairability": "NOT_ASSESSED",
+                "repairability": "CROSS_FIELD_CREATION_REQUIRED" if source_rule == "STATE_CREATION_PATH_REQUIRED" else "NOT_ASSESSED",
                 "automatic_repair": "NOT_ATTEMPTED",
             })
         return results
 
     rules = {
+        "MECHANIC_STATE_ID_DUPLICATE": (
+            "MECHANIC_STATE_ID_DUPLICATE",
+            "该 State ID 已在当前创作草稿中定义；请直接引用现有状态，不要重复声明。",
+        ),
         "NUMERIC_GROWTH_CURVE_REQUIRED": (
             "STANDARD_GROWTH_CURVE_UNAVAILABLE",
             "没有标准成长曲线；这些伤害目标需要明确分配自定义曲线。",
@@ -17348,7 +28620,10 @@ def _safe_creative_ir_field_errors(
     missing = set(error.details.get("missing_growth_targets", []))
     results: list[dict[str, str]] = []
     for path in error.field_paths[:32]:
-        if path == "growth_curve_overrides" and missing:
+        if error.reason_code == "MECHANIC_STATE_ID_DUPLICATE":
+            expected_type = "仅为确需新增的状态提供未占用 ID；当前状态应复用已保存 ID"
+            actual_type = _json_type_at_path(response_payload, _parse_safe_field_path(path))
+        elif path == "growth_curve_overrides" and missing:
             expected_type = "每个伤害目标都必须有成长曲线"
             actual_type = "缺少目标绑定"
         elif path.startswith("values."):
@@ -17408,12 +28683,20 @@ def _repair_guidance_for(rule_code: str, error_type: str) -> str:
     guidance = {
         "FIELD_REQUIRED": "提供缺失的必需字段，并保留其他有效内容。",
         "FIELD_NOT_ALLOWED": "将有效语义放入契约允许的字段后移除非法字段，不要丢弃机制。",
+        "ACTION_TIMING_OR_RUNTIME_GAP_REQUIRED": "按当前位置选择符合原触发意图的 timing_intent；无等价映射时保留动作并填写 runtime_gap。",
         "FIELD_TYPE_NUMBER": "提供有限的 JSON 数值，不要用文本或空值替代。",
         "FIELD_TYPE_ARRAY": "按契约返回数组，并保留数组内所有合法条目。",
         "FIELD_TYPE_OBJECT": "按契约返回对象，并补齐其中必需结构。",
         "ENUM_VALUE_INVALID": "从 allowed_values 中选择准确的机器可读枚举值。",
         "ACTION_MAGNITUDE_UNIT_REQUIRED": "为伤害、治疗或护盾动作补充匹配的数值单位。",
         "ACTION_REFERENCE_REQUIRED": "引用已声明的资源或状态 ID；不得新造未声明引用。",
+        "MECHANIC_ID_NAMESPACE_COLLISION": "仅一致重命名同一 State 的所有 namespaced State 引用；保持 namespace=state，不得改 Stage A Resource 或其他机制。",
+        "STATE_CREATION_PATH_REQUIRED": (
+            "这是跨字段的创建来源缺失，单改 state.id 无效。补充受支持且先于读取的创建路径；"
+            "若来源是当前契约无法表达的外部事件，将完整效果保留到 mechanic_program.capability_gaps，不要删掉被动效果或伪造动作。"
+        ),
+        "VALID_CONTENT_CHANGED": "保留原始有效内容；只改已诊断路径及明确列出的依赖字段。",
+        "MECHANIC_STATE_ID_DUPLICATE": "复用当前 Draft 已定义的 StateReference，不要重复写入 state_definitions，也不要伪造新 ID。",
         "SUPPORT_ACTION_REQUIRED": "为已声明的 Support 设计真实触发动作或模式，不要使用空模板。",
         "REQUIRED_SKILL_UNRESOLVED": "完成未定义的必需技能槽，并提供真实动作或模式，不得保留空白模板。",
         "SKILL_SLOTS_INCOMPLETE": "补齐缺失的必需技能槽和明确的 R 决策，保留已有技能机制。",
@@ -17434,6 +28717,237 @@ def _repair_guidance_for(rule_code: str, error_type: str) -> str:
     if error_type in {"missing", "extra_forbidden"}:
         return "按当前阶段契约补齐或修正字段；不得通过删除有效机制规避校验。"
     return "按预期类型和校验说明修复该字段，保留已通过校验的设计。"
+
+
+def _partial_stage_b_semantic_diagnostics(
+    candidate: Mapping[str, Any] | None,
+    concept: CombatSkillKitConceptIRV1 | CombatSkillKitConceptIRV2,
+) -> dict[str, Any]:
+    """Check semantic rules only on independently valid Stage B substructures.
+
+    The projection never replaces the response or enters candidate persistence.
+    Cross-skill and State-lifecycle findings are withheld when any source slot,
+    State declaration, or Generic Mechanic Program needed by that rule failed
+    strict parsing.
+    """
+
+    if not isinstance(candidate, Mapping):
+        return {
+            "field_errors": [],
+            "summary": {
+                "status": "UNAVAILABLE",
+                "source": "NO_TYPED_RESPONSE_OBJECT",
+                "validated_skill_slots": [],
+                "skipped_skill_slots": [],
+                "state_definitions_status": "NOT_CHECKED",
+                "generic_program_status": "NOT_CHECKED",
+                "incomplete_reasons": ["原始响应不是对象，无法安全执行局部语义校验。"],
+            },
+        }
+    if candidate.get("schema_version") != COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1:
+        return {
+            "field_errors": [],
+            "summary": {
+                "status": "UNAVAILABLE",
+                "source": "UNSUPPORTED_TYPED_RESPONSE_VERSION",
+                "validated_skill_slots": [],
+                "skipped_skill_slots": [],
+                "state_definitions_status": "NOT_CHECKED",
+                "generic_program_status": "NOT_CHECKED",
+                "incomplete_reasons": ["响应版本不匹配当前 Typed IR，未猜测字段含义或继续语义校验。"],
+            },
+        }
+
+    raw_skills = candidate.get("skills")
+    raw_skills = raw_skills if isinstance(raw_skills, Mapping) else {}
+    raw_states = candidate.get("states", [])
+    state_definitions_complete = isinstance(raw_states, list)
+    typed_states: list[StateMechanicIRV2] = []
+    if isinstance(raw_states, list):
+        state_adapter = TypeAdapter(StateIntentIRV1)
+        for raw_state in raw_states:
+            try:
+                typed_state = state_adapter.validate_python(raw_state)
+            except ValidationError:
+                state_definitions_complete = False
+                continue
+            if state_definitions_complete:
+                typed_states.append(_compile_state_intent(typed_state))
+        if not state_definitions_complete:
+            # Do not use a partial State catalog to declare references unknown.
+            typed_states = []
+
+    resource_ids = {item.resource_id for item in concept.resources}
+    compiled_skills: dict[str, SkillMechanicIRV2] = {}
+    valid_intents: dict[str, SkillMechanicIntentIRV1] = {}
+    skipped_slots: list[dict[str, str]] = []
+    diagnostics: list[dict[str, Any]] = []
+    event_contract = stage_b_mechanic_intent_contract()
+    action_adapter = TypeAdapter(SkillActionIntentIRV1)
+
+    def add_timing_findings(issues: list[dict[str, str]]) -> None:
+        if not issues:
+            return
+        error = CreativeIRValidationError(
+            "CREATIVE_IR_REFERENCE_INVALID",
+            [item["field_path"] for item in issues],
+            details={"issues": issues},
+        )
+        diagnostics.extend({
+            **item,
+            "diagnostic_source": "PARTIAL_TYPED_SUBSTRUCTURE_VALIDATION",
+            "diagnostic_completeness": "PARTIAL",
+        } for item in _safe_creative_ir_field_errors(error, candidate))
+
+    def check_independent_timings(slot: str, raw_skill: Mapping[str, Any]) -> None:
+        """An invalid sibling field cannot hide a provable local event mismatch."""
+        groups = [(f"skills.{slot}.actions", raw_skill.get("actions"), False)]
+        modes = raw_skill.get("modes")
+        if isinstance(modes, list):
+            groups.extend(
+                (f"skills.{slot}.modes[{index}].actions", mode.get("actions"), True)
+                for index, mode in enumerate(modes) if isinstance(mode, Mapping)
+            )
+        issues = []
+        for group_path, actions, in_mode in groups:
+            for index, raw_action in enumerate(actions if isinstance(actions, list) else []):
+                try:
+                    action = action_adapter.validate_python(raw_action)
+                except ValidationError:
+                    continue
+                if action.timing_intent is None:
+                    continue
+                options = _stage_b_intent_timing_options(event_contract, slot, action.kind, in_mode=in_mode)
+                if not any(
+                    row["timing_intent"] == action.timing_intent
+                    and (not row["state_operations"] or getattr(action, "state_operation", None) in row["state_operations"])
+                    for row in options
+                ):
+                    issues.append({
+                        "field_path": f"{group_path}[{index}].timing_intent",
+                        "rule_code": "ACTION_EVENT_UNSUPPORTED",
+                    })
+        add_timing_findings(issues)
+
+    for slot in ALL_SKILL_SLOTS:
+        raw_skill = raw_skills.get(slot)
+        if not isinstance(raw_skill, Mapping):
+            skipped_slots.append({"slot": slot, "reason": "SKILL_SUBSTRUCTURE_MISSING_OR_NOT_OBJECT"})
+            continue
+        try:
+            intent = SkillMechanicIntentIRV1.model_validate(raw_skill)
+        except ValidationError:
+            skipped_slots.append({"slot": slot, "reason": "SKILL_SUBSTRUCTURE_SCHEMA_INVALID"})
+            check_independent_timings(slot, raw_skill)
+            continue
+        if slot == "q":
+            add_timing_findings(stage_b_q_axis_binding_issues(intent))
+        try:
+            compiled_skill, _ = compile_skill_mechanic_intent(
+                intent,
+                slot=slot,
+                resource_ids=resource_ids,
+                existing_states=typed_states,
+            )
+        except CreativeIRValidationError as error:
+            skipped_slots.append({"slot": slot, "reason": "SKILL_SUBSTRUCTURE_COMPILE_INVALID"})
+            check_independent_timings(slot, raw_skill)
+            for item in _safe_creative_ir_field_errors(error, candidate):
+                diagnostics.append({
+                    **item,
+                    "diagnostic_source": "PARTIAL_SKILL_COMPILATION",
+                    "diagnostic_completeness": "PARTIAL",
+                })
+            continue
+        compiled_skills[slot] = compiled_skill
+        valid_intents[slot] = intent
+
+    generic_program = candidate.get("mechanic_program")
+    generic_program_present = isinstance(generic_program, Mapping)
+    all_skill_slots_valid = set(compiled_skills) == set(ALL_SKILL_SLOTS)
+
+    if compiled_skills:
+        try:
+            validate_authoring_mechanic_sources(concept, compiled_skills, typed_states)
+        except CreativeIRValidationError as error:
+            try:
+                _raise_intent_paths_for_compiled_errors(error, valid_intents)
+            except CreativeIRValidationError as translated_error:
+                semantic_errors = _safe_creative_ir_field_errors(translated_error, candidate)
+            else:
+                semantic_errors = []
+            for item in semantic_errors:
+                rule_code = item.get("rule_code")
+                is_local_event_error = rule_code == "ACTION_EVENT_UNSUPPORTED"
+                is_missing_state_precondition = False
+                if rule_code == "STATE_CONSUMPTION_PRECONDITION_REQUIRED":
+                    parts = _parse_safe_field_path(item.get("field_path", ""))
+                    try:
+                        condition_index = parts.index("condition_state")
+                        action = _safe_value_at_path(candidate, parts[:condition_index])
+                    except ValueError:
+                        action = None
+                    is_missing_state_precondition = (
+                        isinstance(action, Mapping) and action.get("condition_state") is None
+                    )
+                local_resource_error = rule_code in {
+                    "RESOURCE_DIRECTION_CONFLICT",
+                    "RESOURCE_REFERENCE_INVALID",
+                    "UNKNOWN_RESOURCE",
+                }
+                full_dependency_error = (
+                    all_skill_slots_valid
+                    and state_definitions_complete
+                    and not generic_program_present
+                )
+                if not (
+                    is_local_event_error
+                    or is_missing_state_precondition
+                    or local_resource_error
+                    or full_dependency_error
+                ):
+                    continue
+                diagnostics.append({
+                    **item,
+                    "diagnostic_source": "PARTIAL_TYPED_SUBSTRUCTURE_VALIDATION",
+                    "diagnostic_completeness": "PARTIAL",
+                })
+
+    deduplicated: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in diagnostics:
+        path = item.get("field_path")
+        rule = item.get("rule_code")
+        if not isinstance(path, str) or not isinstance(rule, str):
+            continue
+        identity = (path, rule)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        deduplicated.append(item)
+
+    incomplete_reasons: list[str] = []
+    if skipped_slots:
+        incomplete_reasons.append("部分技能槽未通过严格解析或编译，仅检查可独立验证的动作时序。")
+    if not state_definitions_complete:
+        incomplete_reasons.append("至少一个 State 定义未通过严格解析，State 依赖诊断不完整。")
+    if generic_program_present:
+        incomplete_reasons.append("Generic Mechanic Program 未参与该局部语义检查。")
+    if not all_skill_slots_valid or not state_definitions_complete or generic_program_present:
+        incomplete_reasons.append("跨技能状态创建、消费顺序和生命周期问题仅在依赖完整时报告。")
+
+    return {
+        "field_errors": deduplicated,
+        "summary": {
+            "status": "PARTIAL",
+            "source": "VALID_TYPED_SKILL_SUBSTRUCTURES",
+            "validated_skill_slots": [slot for slot in ALL_SKILL_SLOTS if slot in compiled_skills],
+            "skipped_skill_slots": skipped_slots,
+            "state_definitions_status": "COMPLETE" if state_definitions_complete else "INCOMPLETE",
+            "generic_program_status": "NOT_PRESENT" if not generic_program_present else "NOT_CHECKED",
+            "incomplete_reasons": incomplete_reasons,
+        },
+    }
 
 
 def _authoring_numeric_error_code(error: Exception) -> str:
@@ -17526,8 +29040,50 @@ def _prepare_authoring_draft_mechanic_state(
         "typed_mechanic_source_fingerprint",
         "approved_mechanic_decisions",
     )
-    if reviewed_skill_slot is None and any(getattr(proposed, field) != getattr(current, field) for field in server_owned_fields):
-        raise ValueError("结构化状态、通用机制程序和已审核规则只能由对应的审核操作更新。")
+    structured_slots = request.get("structured_mechanic_slots", [])
+    if not isinstance(structured_slots, list) or any(
+        not isinstance(slot, str) or slot not in ALL_SKILL_SLOTS
+        for slot in structured_slots
+    ):
+        raise ValueError("结构化机制编辑的技能槽不正确。")
+    if len(structured_slots) != len(set(structured_slots)):
+        raise ValueError("结构化机制编辑的技能槽不能重复。")
+    if reviewed_skill_slot is not None and structured_slots:
+        raise ValueError("AI 提案审核不能同时提交手动结构化机制修改。")
+    confirmed_structured_slots = request.get("confirm_structured_mechanic_slots", [])
+    if not isinstance(confirmed_structured_slots, list) or any(
+        not isinstance(slot, str) or slot not in ALL_SKILL_SLOTS
+        for slot in confirmed_structured_slots
+    ):
+        raise ValueError("结构化机制确认的技能槽不正确。")
+    if len(confirmed_structured_slots) != len(set(confirmed_structured_slots)):
+        raise ValueError("结构化机制确认的技能槽不能重复。")
+    if set(confirmed_structured_slots) != set(structured_slots):
+        raise ValueError("请逐项确认原有说明与结构化规则对应后再保存。")
+
+    confirm_structured_states = request.get("confirm_structured_states") is True
+    structured_state_sources = request.get("structured_state_sources", [])
+    if not isinstance(structured_state_sources, list):
+        raise ValueError("状态来源分类必须是列表。")
+    if structured_state_sources and not confirm_structured_states:
+        raise ValueError("状态来源分类需要同时确认结构化状态。")
+
+    for field in server_owned_fields:
+        changed = getattr(proposed, field) != getattr(current, field)
+        if not changed:
+            continue
+        if reviewed_skill_slot is not None and field in {
+            "typed_mechanic_program", "typed_mechanic_source_fingerprint",
+        }:
+            # INVARIANT: `_apply_accepted_skill_proposal_structure` has already
+            # matched this exact same-revision UI proposal to its persisted audit.
+            # Only that verified acceptance may attach its compiled program.
+            continue
+        if confirm_structured_states and field in {
+            "typed_states", "typed_states_binding_fingerprint"
+        }:
+            continue
+        raise ValueError("通用机制程序和已审核规则只能由对应审核操作更新；普通草稿保存不能改写这些字段。")
 
     confirmed_slots = request.get("confirm_mechanic_text_slots", [])
     if not isinstance(confirmed_slots, list) or any(
@@ -17540,6 +29096,8 @@ def _prepare_authoring_draft_mechanic_state(
         raise ValueError("接受 AI 技能提案与保留旧机制的措辞确认不能同时用于同一技能。")
 
     confirm_states = request.get("confirm_states_as_wording") is True
+    if confirm_structured_states and confirm_states:
+        raise ValueError("结构化状态确认与纯文字措辞确认不能同时使用。")
     confirm_constellations = request.get("confirm_constellation_text_ids", [])
     if not isinstance(confirm_constellations, list) or any(
         not isinstance(identifier, str) or identifier not in {f"C{i}" for i in range(1, 7)}
@@ -17550,21 +29108,58 @@ def _prepare_authoring_draft_mechanic_state(
         raise ValueError("措辞确认的命座 ID 不能重复。")
 
     skills = dict(proposed.skills)
-    for slot, previous in current.skills.items():
+    slots_to_prepare = list(dict.fromkeys([*current.skills, *structured_slots]))
+    for slot in slots_to_prepare:
+        previous = current.skills.get(slot)
         candidate = skills.get(slot)
         if candidate is None:
-            if previous.typed_mechanic is not None:
+            if previous is not None and previous.typed_mechanic is not None:
                 raise ValueError(f"不能通过普通文本保存删除 {slot} 的 Typed 机制；请使用该技能的审核操作。")
             continue
-        if slot != reviewed_skill_slot and candidate.typed_mechanic != previous.typed_mechanic:
+        if slot not in structured_slots and slot != reviewed_skill_slot and previous is not None and candidate.typed_mechanic != previous.typed_mechanic:
             raise ValueError(f"不能通过普通草稿保存伪造或替换 {slot} 的 Typed 机制。")
-        if slot != reviewed_skill_slot and candidate.required_numeric_fields != previous.required_numeric_fields:
+        if slot not in structured_slots and slot != reviewed_skill_slot and previous is not None and candidate.required_numeric_fields != previous.required_numeric_fields:
             raise ValueError(f"{slot} 的数值作用点声明属于结构化机制；请使用审核操作修改。")
 
-        if slot != reviewed_skill_slot:
+        if slot in structured_slots:
+            mechanic = candidate.typed_mechanic
+            if mechanic is None:
+                raise ValueError(f"skills.{slot}.typed_mechanic：请先填写至少一个结构化动作。")
+            if mechanic.status != "DEFINED":
+                raise ValueError(f"skills.{slot}.typed_mechanic.status：此入口只编辑已设计技能。")
+            if slot in {"e", "q"} and mechanic.activation_cost_mode is None:
+                raise ValueError(f"skills.{slot}.typed_mechanic.activation_cost_mode：E/Q 必须明确选择冷却、次数、资源或无消耗。")
+            projected = extract_authoring_draft(
+                {
+                    "schema_version": COMBAT_SKILLKIT_SKILL_IR_V2,
+                    "skills": {slot: mechanic.model_dump(mode="json")},
+                },
+                current.run_id,
+            ).skills.get(slot)
+            if projected is None or candidate.trigger != projected.trigger:
+                raise ValueError(f"skills.{slot}.trigger：触发条件必须与结构化编辑器保持一致。")
+            candidate = candidate.model_copy(update={
+                "actions": projected.actions,
+                "required_numeric_fields": projected.required_numeric_fields,
+            })
+            candidate = bind_authoring_skill_mechanic(candidate, mechanic)
+            if slot == "r":
+                proposed.r_status = "DEFINED"
+        elif slot != reviewed_skill_slot:
+            if previous is None:
+                if candidate.typed_mechanic is not None or candidate.required_numeric_fields:
+                    raise ValueError(f"skills.{slot} 的新结构化机制必须通过审核操作添加。")
+                skills[slot] = candidate
+                continue
             candidate = candidate.model_copy(update={
                 "mechanic_binding_fingerprint": previous.mechanic_binding_fingerprint,
             })
+        if previous is None:
+            # A newly created slot has no prior readable projection to compare.
+            # Structured-slot validation above already checked the candidate
+            # against its exact Typed IR projection.
+            skills[slot] = candidate
+            continue
         projection_changed = candidate.trigger != previous.trigger or candidate.actions != previous.actions
         if slot in confirmed_slots:
             if not projection_changed:
@@ -17576,9 +29171,117 @@ def _prepare_authoring_draft_mechanic_state(
     unknown_confirmed_slots = set(confirmed_slots) - set(current.skills)
     if unknown_confirmed_slots:
         raise ValueError("措辞确认只能用于草稿中已有且具有 Typed 机制的技能。")
+    unknown_structured_slots = set(structured_slots) - set(current.skills)
+    if unknown_structured_slots - set(proposed.skills):
+        raise ValueError("结构化机制编辑的技能槽不存在于当前提交草稿中。")
     proposed.skills = skills
 
-    if proposed.states != current.states and reviewed_skill_slot is None:
+    if confirm_structured_states:
+        if reviewed_skill_slot is not None:
+            raise ValueError("AI 提案审核不能同时确认手动结构化状态。")
+        if proposed.typed_states is None:
+            raise ValueError("typed_states：请提交明确确认的结构化状态列表；空列表也可以用于只确认资源来源。")
+        try:
+            concept = concept_ir_from_payload(dict(proposed.core_concept or {}))
+        except (CreativeIRValidationError, ValidationError, TypeError, ValueError):
+            raise ValueError("core_concept：需要可读取的角色资源定义，才能确认状态来源。") from None
+
+        projected_states = extract_authoring_draft(
+            {"states": [item.model_dump(mode="json") for item in proposed.typed_states]},
+            current.run_id,
+        ).states
+        projection_by_id = {
+            state.state_id: projection
+            for state, projection in zip(proposed.typed_states, projected_states)
+        }
+        resource_ids = {item.resource_id for item in concept.resources}
+        typed_state_ids = {item.state_id for item in proposed.typed_states}
+        sources_by_index: dict[int, Mapping[str, Any]] = {}
+        confirmed_state_ids: set[str] = set()
+        for index, source in enumerate(structured_state_sources):
+            if not isinstance(source, Mapping):
+                raise ValueError(f"structured_state_sources[{index}]：来源分类格式不正确。")
+            source_index = source.get("source_index")
+            if isinstance(source_index, bool) or not isinstance(source_index, int):
+                raise ValueError(f"structured_state_sources[{index}].source_index：必须是原状态列表的序号。")
+            if source_index < 0 or source_index >= len(current.states) or source_index in sources_by_index:
+                raise ValueError(f"structured_state_sources[{index}].source_index：原状态来源缺失或重复。")
+            sources_by_index[source_index] = source
+            kind = source.get("kind")
+            if kind == "resource":
+                if source.get("resource_id") not in resource_ids:
+                    raise ValueError(f"structured_state_sources[{index}].resource_id：只能选择角色核心构思中已有的资源。")
+            elif kind == "state":
+                state_id = source.get("state_id")
+                if state_id not in typed_state_ids:
+                    raise ValueError(f"structured_state_sources[{index}].state_id：必须关联表单中的结构化状态。")
+                if state_id in confirmed_state_ids:
+                    raise ValueError(f"structured_state_sources[{index}].state_id：一个状态不能绑定多条历史来源。")
+                confirmed_state_ids.add(state_id)
+            else:
+                raise ValueError(f"structured_state_sources[{index}].kind：请选择资源或战斗状态。")
+        expected_states: list[str] = []
+        source_state_ids: set[str] = set()
+        resource_source_decisions: list[tuple[int, str]] = []
+        state_source_decisions: list[tuple[int, str]] = []
+        for source_index, original_text in enumerate(current.states):
+            source = sources_by_index.get(source_index)
+            if source is None:
+                expected_states.append(original_text)
+                continue
+            if source.get("kind") == "resource":
+                resource_id = str(source["resource_id"])
+                resource_source_decisions.append((source_index, resource_id))
+                expected_states.append(original_text)
+                continue
+            state_id = str(source["state_id"])
+            state_source_decisions.append((source_index, state_id))
+            source_state_ids.add(state_id)
+            expected_states.append(projection_by_id[state_id])
+
+        new_state_ids = typed_state_ids - source_state_ids
+        expected_states.extend(
+            projection_by_id[state.state_id]
+            for state in proposed.typed_states
+            if state.state_id in new_state_ids
+        )
+        if proposed.states != expected_states:
+            raise ValueError("states：已确认来源必须更新为对应 Typed State，其余历史文字必须保持原样。")
+
+        decisions = copy.deepcopy(current.approved_mechanic_decisions)
+        for source_index, resource_id in resource_source_decisions:
+            source_text = current.states[source_index]
+            decisions[_authoring_state_source_decision_key(source_index)] = {
+                "decision_type": "HISTORICAL_STATE_SOURCE",
+                "status": "APPLIED",
+                "kind": "resource",
+                "source_index": source_index,
+                "source_text": source_text,
+                "source_fingerprint": _content_sha256(source_text),
+                "resource_id": resource_id,
+            }
+        for source_index, state_id in state_source_decisions:
+            previous = decisions.get(_authoring_state_source_decision_key(source_index))
+            source_text = (
+                previous.get("source_text")
+                if isinstance(previous, Mapping)
+                and previous.get("decision_type") == "HISTORICAL_STATE_SOURCE"
+                and isinstance(previous.get("source_text"), str)
+                else current.states[source_index]
+            )
+            decisions[_authoring_state_source_decision_key(source_index)] = {
+                "decision_type": "HISTORICAL_STATE_SOURCE",
+                "status": "APPLIED",
+                "kind": "state",
+                "source_index": source_index,
+                "source_text": source_text,
+                "source_fingerprint": _content_sha256(source_text),
+                "state_id": state_id,
+                "readable_projection": projection_by_id[state_id],
+            }
+        proposed.approved_mechanic_decisions = decisions
+        proposed = bind_authoring_typed_states(proposed, list(proposed.typed_states))
+    elif proposed.states != current.states and reviewed_skill_slot is None:
         proposed.typed_states_binding_fingerprint = current.typed_states_binding_fingerprint
         if confirm_states:
             if current.typed_states is None:
@@ -17586,6 +29289,37 @@ def _prepare_authoring_draft_mechanic_state(
             proposed = bind_authoring_typed_states(proposed, current.typed_states)
     elif confirm_states and reviewed_skill_slot is None:
         raise ValueError("状态文本没有变化，无需确认措辞。")
+
+    if structured_slots or confirm_structured_states:
+        try:
+            concept = concept_ir_from_payload(dict(proposed.core_concept or {}))
+        except (CreativeIRValidationError, ValidationError, TypeError, ValueError):
+            raise ValueError("core_concept：缺少可读取的 Stage A 资源与机制定义。") from None
+        current_typed_states = proposed.typed_states
+        if current_typed_states is None or authoring_states_binding_fingerprint(proposed) != proposed.typed_states_binding_fingerprint:
+            current_typed_states = []
+        typed_skills = {
+            slot: item.typed_mechanic
+            for slot, item in proposed.skills.items()
+            if item.typed_mechanic is not None
+            and authoring_skill_mechanic_status(item) == "CURRENT"
+        }
+        try:
+            validate_authoring_mechanic_sources(concept, typed_skills, list(current_typed_states))
+        except CreativeIRValidationError as error:
+            path = error.field_paths[0] if error.field_paths else "typed_mechanics"
+            reason = {
+                "ACTION_EVENT_UNSUPPORTED": "该动作与所选技能槽或触发时机不兼容",
+                "RESOURCE_DIRECTION_CONFLICT": "该技能槽没有权限获取或消耗此资源",
+                "RESOURCE_ID_USED_AS_STATE": "资源不能作为战斗状态引用",
+                "UNKNOWN_RESOURCE": "角色核心构思中没有此资源",
+                "UNKNOWN_STATE": "结构化状态列表中没有此状态",
+                "STATE_CREATION_PATH_REQUIRED": "消耗状态前必须有受支持的状态创建动作",
+                "STATE_CREATION_ORDER_INVALID": "状态创建动作必须先于同技能中的消费动作",
+            }.get(error.reason_code, "规则引用与现有 Typed IR 契约不匹配")
+            raise ValueError(f"{path}：{reason}。") from None
+        except (ValidationError, TypeError, ValueError):
+            raise ValueError("typed_mechanics：技能动作、资源和状态之间存在不兼容的结构化引用。") from None
 
     previous_constellations = {
         item.id: item for item in current.numeric.constellations
@@ -17802,6 +29536,69 @@ def _apply_accepted_skill_proposal_structure(
         if every_readable_skill_is_typed and states_are_typed:
             proposed = bind_authoring_mechanic_program(proposed, program)
     return proposed, slot
+
+
+def _prepare_v6_skill_revision(
+    before: CombatAuthoringDraftV1,
+    audit: Mapping[str, Any],
+    audits: list[Any],
+    revision: int,
+) -> CombatAuthoringDraftV1:
+    """Keep a single-slot edit inside the dependencies the Draft already supports."""
+    slot = audit.get("target_slot")
+    previous = before.skills.get(slot) if isinstance(slot, str) else None
+    if previous is None or previous.model_dump(mode="json") != audit.get("proposal_before_payload"):
+        raise ValueError("提案对应的原技能已变化；请重新生成修订。")
+
+    proposed = before.model_copy(deep=True)
+    proposed.skills[slot] = AuthoringDraftSkill.model_validate(audit.get("proposal_payload"))
+    proposed, reviewed_slot = _apply_accepted_skill_proposal_structure(before, proposed, [audit], revision)
+    if reviewed_slot != slot:
+        raise ValueError("没有找到与所选技能匹配的审核记录。")
+    revised = proposed.skills[slot]
+    if revised == previous:
+        raise ValueError("提案与当前技能一致，没有需要保存的变更。")
+    if revised.typed_mechanic is None or (
+        slot in {"e", "q"} and revised.typed_mechanic.activation_cost_mode is None
+    ):
+        raise ValueError("该技能缺少必要的结构化机制或消耗规则。")
+    if slot == "support":
+        support_issues = _support_switch_contract_issues(revised.typed_mechanic)
+        if support_issues:
+            raise ValueError(support_issues[0]["message"])
+
+    if (
+        audit.get("proposal_state_definitions")
+        or proposed.typed_mechanic_program != before.typed_mechanic_program
+        or (before.typed_mechanic_program is not None and (
+            previous.typed_mechanic is None
+            or previous.typed_mechanic.model_dump(exclude={"name", "description", "role_in_loop"})
+            != revised.typed_mechanic.model_dump(exclude={"name", "description", "role_in_loop"})
+        ))
+    ):
+        raise ValueError("此修订涉及共享状态或通用机制程序；请保留为提案，改用联合设计审核。")
+
+    shared_dependency_conflicts = _v6_skill_shared_dependency_conflicts(
+        before,
+        slot,
+        revised,
+    )
+    if shared_dependency_conflicts:
+        raise ValueError(shared_dependency_conflicts[0]["message"])
+
+    def issue_list(draft: CombatAuthoringDraftV1) -> list[dict[str, Any]]:
+        catalog = build_authoring_numeric_catalog(draft, audits)
+        issues = _authoring_finalization_issues(draft, reference_catalog=catalog)
+        if draft.numeric is not None:
+            _, numeric_issues = catalog.resolve(draft.numeric)
+            issues.extend(numeric_issues)
+        return issues
+
+    baseline = {_content_sha256(issue) for issue in issue_list(before)}
+    for issue in issue_list(proposed):
+        if _content_sha256(issue) not in baseline:
+            raise ValueError(f"修订需要一并处理 {issue['field_path']}：{issue['message']} 请改用联合设计审核。")
+    return proposed
 
 
 def _bind_reviewed_decision_to_typed_sources(

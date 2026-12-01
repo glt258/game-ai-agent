@@ -319,6 +319,11 @@ def test_fake_provider_retry_repairs_only_references_and_reloads_same_proposal(t
     service, _ = _service(tmp_path, provider)
     with TestClient(create_app(database_path=tmp_path / "reference.sqlite3", combat_designer_service=service)) as client:
         run_id = _start_authoring(client)
+        # This local numeric test starts after the VNext Stage B skill proposal
+        # has been accepted; bind that saved Typed source as the post-acceptance
+        # fixture instead of asking a pending text-only draft to invent targets.
+        accepted_run = service._load_generation_run(run_id)
+        service._merge_missing_authoring_skills(accepted_run, accepted_run.skill_proposal)
         url = _url(run_id)
         current = client.get(url).json()
         effect, slots = _authoring_c3_rule_values(include_r=False)

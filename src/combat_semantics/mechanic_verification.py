@@ -10,6 +10,109 @@ from pydantic import BaseModel, ConfigDict, Field
 
 EXECUTOR_VERSION = "generic-mechanic-interpreter/1.1"
 
+# Effects the interpreter only writes into the trace ledger; none of them settles
+# a value. The interpreter itself settles resources, states, qualifications and
+# cooldowns, and that is all: when a kit carries a mechanic_program,
+# simulate_combat_skillkits replays an admission-only copy whose slot-level skill
+# effects are cleared ("generic programs own all settlement"), so no second
+# consumer settles these either.
+#
+# WHY this list is exhaustive: claiming execution here would let a record-only
+# mechanic reach MECHANISM_VERIFIED while no damage, healing or shield value was
+# ever produced. numeric_modifier and followup stay in the list so their existing
+# RECORD_ONLY_EFFECT gap_id and field_path shape do not change.
+RECORD_ONLY_EFFECT_TYPES = frozenset(
+    {
+        "damage",
+        "additional_damage",
+        "heal",
+        "shield",
+        "numeric_modifier",
+        "followup",
+    }
+)
+
+
+def record_only_effect_gap(
+    effect_type: str,
+    *,
+    field_path: str,
+    rule_id: str | None = None,
+    operation_id: str | None = None,
+    event_type: str | None = None,
+    target: str | None = None,
+    feature_ids: list[str] | None = None,
+) -> dict[str, Any] | None:
+    """Describe an admitted effect that the interpreter only records.
+
+    This shares the verifier's authoritative effect classification with the
+    authoring Runtime-gap projection so a Typed action cannot hide the same
+    unimplemented settlement behind a separate response path.
+    """
+
+    if effect_type not in RECORD_ONLY_EFFECT_TYPES:
+        return None
+
+    settlement_names = {
+        "damage": "combat_damage_settlement",
+        "additional_damage": "additional_damage_settlement",
+        "heal": "healing_settlement",
+        "shield": "shield_settlement",
+        "numeric_modifier": "stat_modifier_application",
+        "followup": "followup_action_execution",
+    }
+    return {
+        "gap_id": "RECORD_ONLY_EFFECT",
+        "rule_id": rule_id,
+        "operation_id": operation_id,
+        "field_path": field_path,
+        "effect_type": effect_type,
+        "event_type": event_type,
+        "target": target,
+        "feature_ids": list(feature_ids or []),
+        "missing_capability": settlement_names[effect_type],
+        "message": (
+            f"Runtime 仅记录 {effect_type} 效果及其来源；当前没有消费者结算该效果。"
+        ),
+        "represented_part": "触发、来源和效果类型可进入离散事件追踪。",
+        "unrepresented_part": "对应战斗效果值或后续动作没有被 Runtime 实际结算。",
+        "static_review_allowed": True,
+        "runtime_executable": False,
+        "requires_runtime_extension": True,
+        "design_decision_required": "UNKNOWN",
+        "recommended_extension": (
+            "先定义并实现该效果的有界 Runtime 消费者，再用确定性事件轨迹证明其状态变化。"
+        ),
+        "evidence": [
+            "src/combat_semantics/mechanic_verification.py:RECORD_ONLY_EFFECT_TYPES",
+            "src/combat_semantics/mechanic_interpreter.py:_apply_effect",
+            "src/web/services/combat_designer.py:simulate_combat_skillkits",
+            "tests/test_combat_record_only_effect_coverage.py",
+        ],
+    }
+
+
+def record_only_operation_gap(operation, *, field_path, rule, feature_ids):
+    """Classify both the original effects and bound damage without a consumer."""
+    dynamic = operation.dynamic_damage
+    effect = operation.effect or (operation.schedule.effect if operation.schedule else None)
+    if effect is None and dynamic is None:
+        return None
+    gap = record_only_effect_gap(
+        "damage" if dynamic is not None else effect.effect_type,
+        field_path=field_path,
+        rule_id=rule.rule_id,
+        operation_id=operation.operation_id,
+        event_type=rule.event_type,
+        target=dynamic.target if dynamic is not None else effect.target,
+        feature_ids=feature_ids,
+    )
+    if gap is not None and dynamic is not None:
+        gap["damage_action_id"] = dynamic.damage_action_id
+        gap["represented_part"] = "消费回执、动作绑定和倍率可进入离散事件追踪。"
+        gap["unrepresented_part"] = "尚无正式伤害消费者处理该倍率。"
+    return gap
+
 
 class MechanicExpectationV1(BaseModel):
     """A bounded assertion over an actual trace; negative controls are distinct."""
@@ -149,7 +252,9 @@ def verify_mechanism(
     # A historical self-report can add verification obligations, never evidence.
     # Otherwise a legacy kit could silently hide its second, unmapped feature.
     requested = list(dict.fromkeys([*requested, *program.represented_feature_ids]))
-    bindings = {binding.feature_id: binding for binding in program.feature_bindings}
+    bindings_by_feature: dict[str, list[Any]] = {}
+    for binding in program.feature_bindings:
+        bindings_by_feature.setdefault(binding.feature_id, []).append(binding)
     gaps = [gap.model_dump(mode="json") for gap in program.capability_gaps]
     if isinstance(metadata, dict):
         gaps.extend(metadata.get("capability_gaps", []))
@@ -179,73 +284,74 @@ def verify_mechanism(
         tuple[tuple[str, str], str], list[dict[str, str]]
     ] = {}
     shared_evidence_ok_by_feature = {feature: True for feature in shared_features}
-    for feature, binding in bindings.items():
-        rule = rule_map[binding.rule_id]
-        operations = {
-            op.operation for op in rule.operations if op.operation_id in binding.operation_ids
+    def operators(condition):
+        return {
+            condition.operator,
+            *(op for nested in condition.conditions for op in operators(nested)),
         }
 
-        operations.update(
-            op.effect.effect_type
-            for op in rule.operations
-            if op.operation_id in binding.operation_ids and op.effect is not None
-        )
-
-        def operators(condition):
-            return {
-                condition.operator,
-                *(op for nested in condition.conditions for op in operators(nested)),
+    for feature, feature_bindings in bindings_by_feature.items():
+        for binding in feature_bindings:
+            rule = rule_map[binding.rule_id]
+            operations = {
+                op.operation for op in rule.operations if op.operation_id in binding.operation_ids
             }
-
-        conditions = {op for condition in rule.conditions for op in operators(condition.expression)}
-        mismatch = (
-            feature in {"ordered_sampling", "sequence_stack"}
-            and not operations.intersection(
-                {"sequence_append", "sequence_read", "sequence_consume"}
+            operations.update(
+                op.effect.effect_type
+                for op in rule.operations
+                if op.operation_id in binding.operation_ids and op.effect is not None
             )
-            or feature == "offbeat_timing"
-            and not conditions.intersection(
-                {"event_order", "time_since_event", "event_parameter_compare"}
+            conditions = {
+                op for condition in rule.conditions for op in operators(condition.expression)
+            }
+            mismatch = (
+                feature in {"ordered_sampling", "sequence_stack"}
+                and not operations.intersection(
+                    {"sequence_append", "sequence_read", "sequence_consume"}
+                )
+                or feature == "offbeat_timing"
+                and not conditions.intersection(
+                    {"event_order", "time_since_event", "event_parameter_compare"}
+                )
+                or feature == "delayed_settlement"
+                and "schedule_effect" not in operations
+                or feature == "resource_tracking"
+                and not operations.intersection({"resource_delta", "resource_set"})
+                or feature == "state_lifecycle"
+                and not operations.intersection(
+                    {
+                        "state_create",
+                        "state_apply",
+                        "state_consume",
+                        "qualification",
+                        "state_replace",
+                        "state_clear",
+                        "state_set",
+                        "qualification_consume",
+                        "sequence_consume",
+                        "window_adjust",
+                    }
+                )
+                or feature == "cooldown_charge"
+                and not operations.intersection({"cooldown_start", "cooldown_adjust"})
+                or feature == "explicit_reaction"
+                and "reaction_evidence" not in conditions
+                or feature in {"support_axis", "two_beat_axis"}
+                and not conditions.intersection(
+                    {"event_order", "state_count_compare", "qualification_available"}
+                )
             )
-            or feature == "delayed_settlement"
-            and "schedule_effect" not in operations
-            or feature == "resource_tracking"
-            and not operations.intersection({"resource_delta", "resource_set"})
-            or feature == "state_lifecycle"
-            and not operations.intersection(
-                {
-                    "state_create",
-                    "state_apply",
-                    "state_consume",
-                    "qualification",
-                    "state_replace",
-                    "state_clear",
-                    "state_set",
-                    "qualification_consume",
-                    "sequence_consume",
-                    "window_adjust",
-                }
-            )
-            or feature == "cooldown_charge"
-            and not operations.intersection({"cooldown_start", "cooldown_adjust"})
-            or feature == "explicit_reaction"
-            and "reaction_evidence" not in conditions
-            or feature in {"support_axis", "two_beat_axis"}
-            and not conditions.intersection(
-                {"event_order", "state_count_compare", "qualification_available"}
-            )
-        )
-        if mismatch:
-            gaps.append(
-                {
-                    "gap_id": "FEATURE_SEMANTIC_EVIDENCE_MISSING",
-                    "feature_id": feature,
-                    "rule_id": binding.rule_id,
-                    "field_path": f"mechanic_program.feature_bindings.{feature}",
-                }
-            )
+            if mismatch:
+                gaps.append(
+                    {
+                        "gap_id": "FEATURE_SEMANTIC_EVIDENCE_MISSING",
+                        "feature_id": feature,
+                        "rule_id": binding.rule_id,
+                        "field_path": f"mechanic_program.feature_bindings.{feature}",
+                    }
+                )
     for feature in requested:
-        if feature not in bindings:
+        if feature not in bindings_by_feature:
             gaps.append(
                 {
                     "gap_id": "FEATURE_RULE_MAPPING_MISSING",
@@ -254,25 +360,32 @@ def verify_mechanism(
                     "missing_capability": "traceable_rule_mapping",
                 }
             )
-    # These effects are currently ledger records, not implemented numeric consumers.
+    # One gap shape for every effect without a numeric consumer, so a record-only
+    # mechanic can never be certified as fully executed. Membership is decided by
+    # RECORD_ONLY_EFFECT_TYPES, not by an inline literal, so the interpreter and
+    # this verifier cannot drift apart silently.
     for rule in program.rules:
         for operation in rule.operations:
-            effect = operation.effect or (operation.schedule.effect if operation.schedule else None)
-            if effect and effect.effect_type in {"numeric_modifier", "followup"}:
-                gaps.append(
-                    {
-                        "gap_id": "RECORD_ONLY_EFFECT",
-                        "rule_id": rule.rule_id,
-                        "field_path": f"mechanic_program.rules.{rule.rule_id}.{operation.operation_id}",
-                    }
-                )
+            gap = record_only_operation_gap(
+                operation,
+                field_path=f"mechanic_program.rules.{rule.rule_id}.{operation.operation_id}",
+                rule=rule,
+                feature_ids=[
+                    binding.feature_id
+                    for binding in program.feature_bindings
+                    if binding.rule_id == rule.rule_id
+                    and operation.operation_id in binding.operation_ids
+                ],
+            )
+            if gap is not None:
+                gaps.append(gap)
     result["capability_gaps"] = gaps
     records = kit.validation_metadata.get("mechanism_scenarios", [])
     if not isinstance(records, list) or len(records) > 8:
         result["status"] = "EXECUTION_FAILED"
         return result
     applied: dict[str, set[str]] = {}
-    positive_features: set[str] = set()
+    positive_bindings: set[tuple[str, str, tuple[str, ...]]] = set()
     any_effect = False
     any_replay = False
     failed = False
@@ -347,40 +460,47 @@ def verify_mechanism(
         }
         trace_digest = _trace_evidence_digest(trace)
         for check in checks:
-            binding = bindings.get(check["feature_id"])
-            if not binding or not check["passed"] or not check["positive"]:
+            feature_bindings = bindings_by_feature.get(check["feature_id"], [])
+            if not feature_bindings or not check["passed"] or not check["positive"]:
                 continue
-            declared_expectations = set(binding.acceptance_expectation_ids)
-            if declared_expectations and check["expectation_id"] not in declared_expectations:
-                continue
-            references = {binding.rule_id}
-            for operation in rule_map[binding.rule_id].operations:
-                if operation.operation_id in binding.operation_ids:
-                    references.update(
-                        value
-                        for value in (
-                            operation.state_id,
-                            operation.resource_id,
-                            operation.effect.effect_id if operation.effect else None,
-                            operation.schedule.schedule_id if operation.schedule else None,
+            for binding in feature_bindings:
+                declared_expectations = set(binding.acceptance_expectation_ids)
+                if declared_expectations and check["expectation_id"] not in declared_expectations:
+                    continue
+                references = {binding.rule_id}
+                for operation in rule_map[binding.rule_id].operations:
+                    if operation.operation_id in binding.operation_ids:
+                        references.update(
+                            value
+                            for value in (
+                                operation.state_id,
+                                operation.resource_id,
+                                operation.effect.effect_id if operation.effect else None,
+                                operation.effect.state_id if operation.effect else None,
+                                operation.effect.resource_id if operation.effect else None,
+                                operation.schedule.schedule_id if operation.schedule else None,
+                            )
+                            if value
                         )
-                        if value
-                    )
-            if check["reference_id"] in references:
-                positive_features.add(check["feature_id"])
-                expectation_behavior = _expectation_behavior_signature(check)
-                for operation_id in binding.operation_ids:
-                    claim = (binding.rule_id, operation_id)
-                    if claim not in shared_claims or claim not in changed_operations:
-                        continue
-                    shared_evidence_by_claim.setdefault(
-                        (claim, binding.feature_id), []
-                    ).append({
-                        "expectation_id": check["expectation_id"],
-                        "scenario_id": record["scenario_id"],
-                        "trace_digest": trace_digest,
-                        "behavior_signature": expectation_behavior,
-                    })
+                if check["reference_id"] in references:
+                    positive_bindings.add((
+                        binding.feature_id,
+                        binding.rule_id,
+                        tuple(binding.operation_ids),
+                    ))
+                    expectation_behavior = _expectation_behavior_signature(check)
+                    for operation_id in binding.operation_ids:
+                        claim = (binding.rule_id, operation_id)
+                        if claim not in shared_claims or claim not in changed_operations:
+                            continue
+                        shared_evidence_by_claim.setdefault(
+                            (claim, binding.feature_id), []
+                        ).append({
+                            "expectation_id": check["expectation_id"],
+                            "scenario_id": record["scenario_id"],
+                            "trace_digest": trace_digest,
+                            "behavior_signature": expectation_behavior,
+                        })
         result["scenarios"].append(
             {
                 "scenario_id": record["scenario_id"],
@@ -425,9 +545,22 @@ def verify_mechanism(
                 "missing_capability": "distinct_positive_expectations_and_event_traces",
             })
     for feature in requested:
-        binding = bindings.get(feature)
-        executed = bool(
-            binding and set(binding.operation_ids) <= applied.get(binding.rule_id, set())
+        feature_bindings = bindings_by_feature.get(feature, [])
+        binding_coverage = []
+        for binding in feature_bindings:
+            operation_ids = tuple(binding.operation_ids)
+            executed = bool(
+                set(operation_ids) <= applied.get(binding.rule_id, set())
+            )
+            positive = (feature, binding.rule_id, operation_ids) in positive_bindings
+            binding_coverage.append({
+                "rule_id": binding.rule_id,
+                "operation_ids": list(binding.operation_ids),
+                "acceptance_expectation_ids": list(binding.acceptance_expectation_ids),
+                "status": "VERIFIED" if executed and positive else "STRUCTURED",
+            })
+        executed = bool(feature_bindings) and all(
+            item["status"] == "VERIFIED" for item in binding_coverage
         )
         shared_evidence_status = (
             "NOT_REQUIRED"
@@ -438,19 +571,26 @@ def verify_mechanism(
         )
         verified = (
             executed
-            and feature in positive_features
             and shared_evidence_status != "GAP"
         )
         result["feature_coverage"].append(
             {
                 "feature_id": feature,
-                "rule_id": binding.rule_id if binding else None,
-                "operation_ids": binding.operation_ids if binding else [],
-                "acceptance_expectation_ids": (
-                    binding.acceptance_expectation_ids if binding else []
-                ),
+                "rule_id": feature_bindings[0].rule_id if len(feature_bindings) == 1 else None,
+                "rule_ids": [binding.rule_id for binding in feature_bindings],
+                "operation_ids": [
+                    operation_id
+                    for binding in feature_bindings
+                    for operation_id in binding.operation_ids
+                ],
+                "acceptance_expectation_ids": [
+                    expectation_id
+                    for binding in feature_bindings
+                    for expectation_id in binding.acceptance_expectation_ids
+                ],
+                "bindings": binding_coverage,
                 "shared_operation_evidence": shared_evidence_status,
-                "status": "VERIFIED" if verified else "STRUCTURED" if binding else "UNMAPPED",
+                "status": "VERIFIED" if verified else "STRUCTURED" if feature_bindings else "UNMAPPED",
             }
         )
     complete = bool(requested) and all(

@@ -31,37 +31,220 @@ def fingerprint(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
-def active_decision_rules(draft: CombatAuthoringDraftV1, audits: list[Any] | None = None) -> list[dict[str, Any]]:
-    """Read current accepted rules from the draft; audits only recover old rows.
+def decision_rule_sources_match(draft: CombatAuthoringDraftV1, rule: dict[str, Any]) -> bool:
+    """Require every source-bound field to still match before activating a rule."""
+    sources = rule.get("sources")
+    if not isinstance(sources, list) or not sources:
+        return False
 
-    New decisions are snapshotted into the Authoring Draft in the same revision
-    as the source edits. The audit fallback is retained for pre-Phase-2B drafts
-    that have no persisted decision snapshot; exact source fingerprints still
-    have to match before a rule can affect numeric binding.
+    payload = draft.model_dump(mode="json")
+    for source in sources:
+        if not isinstance(source, dict):
+            return False
+        path = source.get("path")
+        expected = source.get("fingerprint")
+        if not isinstance(path, list) or not isinstance(expected, str) or not expected:
+            return False
+        try:
+            actual = fingerprint(value_at(payload, path))
+        except (KeyError, IndexError, TypeError):
+            return False
+        if actual != expected:
+            return False
+    return True
+
+
+def _effective_decisions(
+    draft: CombatAuthoringDraftV1,
+    audits: list[Any] | None,
+) -> tuple[dict[str, Any], dict[str, str | None]]:
+    draft_decisions = copy.deepcopy(draft.approved_mechanic_decisions)
+    recovered_decisions: dict[str, Any] = {}
+    recovered_attempts: dict[str, str | None] = {}
+    for audit in audits or []:
+        if not isinstance(audit, dict):
+            continue
+        audited = audit.get("mechanic_decisions")
+        if not isinstance(audited, dict):
+            continue
+        attempt_id = audit.get("attempt_id")
+        for decision_id, decision in audited.items():
+            if decision_id not in draft_decisions:
+                recovered_decisions[decision_id] = copy.deepcopy(decision)
+                recovered_attempts[decision_id] = attempt_id if isinstance(attempt_id, str) else None
+
+    decisions = dict(draft_decisions)
+    decisions.update(recovered_decisions)
+    return decisions, recovered_attempts
+
+
+def active_decision_rules(draft: CombatAuthoringDraftV1, audits: list[Any] | None = None) -> list[dict[str, Any]]:
+    """Read Draft approvals first, recovering only missing decisions from audit.
+
+    Draft decisions take precedence, including an explicit rejection or stale
+    decision. The latest audit snapshot fills only absent keys. A recovered
+    rule remains a read-only projection and is usable only while all recorded
+    source fingerprints still match the current Draft.
     """
-    payload = draft.model_dump(mode='json')
     rules = []
-    decisions: dict[str, Any] = copy.deepcopy(draft.approved_mechanic_decisions)
-    if not decisions and audits:
-        for audit in audits:
-            if isinstance(audit, dict):
-                decisions.update(audit.get('mechanic_decisions', {}))
-    for decision in decisions.values():
+    decisions, recovered_attempts = _effective_decisions(draft, audits)
+    for decision_id, decision in decisions.items():
         if not isinstance(decision, dict) or decision.get('status') != 'APPLIED':
             continue
         for rule in decision.get('rules', []):
-            if not isinstance(rule, dict):
+            if not isinstance(rule, dict) or not decision_rule_sources_match(draft, rule):
                 continue
-            try:
-                matches = all(
-                    fingerprint(value_at(payload, source['path'])) == source['fingerprint']
-                    for source in rule['sources']
-                )
-            except (KeyError, IndexError, TypeError):
-                matches = False
-            if matches:
-                rules.append(rule)
+            active_rule = copy.deepcopy(rule)
+            recovered_from = recovered_attempts.get(decision_id)
+            if recovered_from:
+                active_rule["recovered_from_attempt_id"] = recovered_from
+            rules.append(active_rule)
     return rules
+
+
+def decision_target_resolution(
+    draft: CombatAuthoringDraftV1,
+    audits: list[Any] | None,
+    target_id: str,
+) -> dict[str, Any]:
+    """Return the current decision evidence associated with one numeric target.
+
+    The decision ID is discovered from the saved rules that actually reference
+    the target. This keeps diagnostics aligned with authored source metadata
+    instead of assigning a particular target to a hard-coded decision.
+    """
+    decisions, _ = _effective_decisions(draft, audits)
+    matches = [
+        (decision_id, decision)
+        for decision_id, decision in decisions.items()
+        if isinstance(decision, dict)
+        and any(
+            isinstance(rule, dict) and rule.get("target_id") == target_id
+            for rule in decision.get("rules", [])
+        )
+    ]
+    if not matches:
+        # A current explicit rejection/supersession may intentionally retain no
+        # rules. Use prior target evidence only to identify that decision key;
+        # its current Draft status remains authoritative.
+        historical_ids: list[str] = []
+        for audit in audits or []:
+            if not isinstance(audit, dict):
+                continue
+            audited = audit.get("mechanic_decisions")
+            if not isinstance(audited, dict):
+                continue
+            for decision_id, decision in audited.items():
+                if not isinstance(decision, dict):
+                    continue
+                if any(
+                    isinstance(rule, dict) and rule.get("target_id") == target_id
+                    for rule in decision.get("rules", [])
+                ):
+                    if isinstance(decision_id, str) and decision_id not in historical_ids:
+                        historical_ids.append(decision_id)
+        matches = [
+            (decision_id, decisions[decision_id])
+            for decision_id in historical_ids
+            if decision_id in decisions and isinstance(decisions[decision_id], dict)
+        ]
+    if not matches:
+        return {"decision_id": None, "status": "MISSING_DECISION", "rule": None}
+
+    # _effective_decisions preserves the existing Draft-first, latest-audit
+    # ordering; use the last matching rule if a target has a reviewed history.
+    decision_id, decision = matches[-1]
+    if not isinstance(decision, dict):
+        return {"decision_id": decision_id, "status": "INVALID_DECISION", "rule": None}
+    rules = [
+        rule for rule in decision.get("rules", [])
+        if isinstance(rule, dict) and rule.get("target_id") == target_id
+    ]
+    rule = rules[-1] if rules else None
+
+    status = decision.get("status")
+    if status == "REJECTED":
+        return {"decision_id": decision_id, "status": "REJECTED", "rule": rule}
+    if status == "SUPERSEDED":
+        return {"decision_id": decision_id, "status": "SUPERSEDED", "rule": rule}
+    if status != "APPLIED":
+        return {"decision_id": decision_id, "status": "NOT_APPROVED", "rule": rule}
+    if not rule:
+        return {"decision_id": decision_id, "status": "TARGET_RULE_MISSING", "rule": None}
+    if any(decision_rule_sources_match(draft, rule) for rule in rules):
+        return {"decision_id": decision_id, "status": "SOURCE_MATCHES_TARGET_UNAVAILABLE", "rule": rule}
+    for rule in rules:
+        sources = rule.get("sources")
+        if not isinstance(sources, list) or not sources:
+            return {"decision_id": decision_id, "status": "SOURCE_MISSING", "rule": rule}
+        for source in sources:
+            if not isinstance(source, dict) or not isinstance(source.get("path"), list):
+                return {"decision_id": decision_id, "status": "SOURCE_MISSING", "rule": rule}
+            try:
+                value_at(draft.model_dump(mode="json"), source["path"])
+            except (KeyError, IndexError, TypeError):
+                return {"decision_id": decision_id, "status": "SOURCE_MISSING", "rule": rule}
+    return {"decision_id": decision_id, "status": "SOURCE_MISMATCH", "rule": rule}
+
+
+def decision_resolution_status(
+    draft: CombatAuthoringDraftV1,
+    audits: list[Any] | None,
+    target_id: str,
+) -> str:
+    """Explain why a decision-backed numeric target is not currently available."""
+    return str(decision_target_resolution(draft, audits, target_id)["status"])
+
+
+def reconcile_applied_decisions(draft: CombatAuthoringDraftV1) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Keep only source-matching approved rules after a full mechanism replacement.
+
+    Explicit non-applied decisions remain as tombstones so an older audit cannot
+    resurrect a rejected or superseded decision for the same key.
+    """
+    retained: dict[str, Any] = {}
+    invalidated: list[dict[str, Any]] = []
+    for decision_id, decision in draft.approved_mechanic_decisions.items():
+        if not isinstance(decision, dict) or decision.get("status") != "APPLIED":
+            retained[decision_id] = copy.deepcopy(decision)
+            continue
+
+        source_rules = decision.get("rules", [])
+        if not isinstance(source_rules, list) or not source_rules:
+            retained[decision_id] = copy.deepcopy(decision)
+            continue
+
+        applicable = [
+            copy.deepcopy(rule)
+            for rule in source_rules
+            if isinstance(rule, dict) and decision_rule_sources_match(draft, rule)
+        ]
+        stale = [
+            rule for rule in source_rules
+            if not isinstance(rule, dict) or not decision_rule_sources_match(draft, rule)
+        ]
+        if applicable:
+            retained_decision = copy.deepcopy(decision)
+            retained_decision["rules"] = applicable
+            retained[decision_id] = retained_decision
+        else:
+            retained_decision = copy.deepcopy(decision)
+            retained_decision["status"] = "SUPERSEDED"
+            retained_decision["rules"] = []
+            retained[decision_id] = retained_decision
+
+        for rule in stale:
+            invalidated.append({
+                "decision_id": decision_id,
+                "target_id": rule.get("target_id") if isinstance(rule, dict) else None,
+                "source_paths": [
+                    source.get("path")
+                    for source in rule.get("sources", [])
+                    if isinstance(source, dict) and isinstance(source.get("path"), list)
+                ] if isinstance(rule, dict) else [],
+                "reason": "SOURCE_FINGERPRINT_CHANGED_OR_MISSING",
+            })
+    return retained, invalidated
 
 
 def _action(draft: CombatAuthoringDraftV1, slot: str, kind: str, hint: str = '') -> int | None:

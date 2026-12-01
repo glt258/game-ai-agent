@@ -10,10 +10,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from persistence import PersistenceUnitOfWork
-from test_combat_designer_v2 import _authoring_finalization_app
+from test_combat_designer_v2 import _authoring_finalization_app, _world_root
 from test_combat_designer_staged_generation import FakeProvider, _service
 from test_combat_numeric_generation_browser import _numeric_proposal_with_basis
 from web.app import create_app
+from web.services.combat_world import LocalCombatWorldAdapter
 from web.services.combat_designer import _saved_authoring_mechanic_context
 
 
@@ -115,8 +116,8 @@ def test_scoped_context_uses_persisted_typed_dependencies_without_reviving_stale
 
 
 @pytest.mark.combat_browser
-@pytest.mark.skipif(os.environ.get("COMBAT_PHASE3_CLOSURE_BROWSER") != "1", reason="Requires original frontend port 3000")
-def test_complete_authoring_to_runtime_writeback_by_real_browser_clicks(tmp_path):
+@pytest.mark.skipif(os.environ.get("COMBAT_PHASE3_CLOSURE_BROWSER") != "1", reason="Requires the isolated Combat browser frontend")
+def test_complete_authoring_to_runtime_writeback_by_real_browser_clicks(tmp_path, combat_browser_url):
     """All API calls use real handlers; the only writable Canon is synthetic."""
     from playwright.sync_api import expect, sync_playwright
 
@@ -143,7 +144,7 @@ def test_complete_authoring_to_runtime_writeback_by_real_browser_clicks(tmp_path
             route.fulfill(status=response.status_code, body=response.content, content_type="application/json")
 
         page.route("**/api/**", route_api)
-        authoring_url = f"http://127.0.0.1:3000/skills?character_id={character.character_id}&draft_id={record.draft_id}"
+        authoring_url = combat_browser_url(f"/skills?character_id={character.character_id}&draft_id={record.draft_id}")
         page.goto(authoring_url)
         editor = page.get_by_label("可编辑创作草稿")
         expect(editor).to_be_visible(timeout=30000)
@@ -188,9 +189,17 @@ def test_complete_authoring_to_runtime_writeback_by_real_browser_clicks(tmp_path
         page.get_by_label("离散事件序列", exact=False).fill(json.dumps([{"kind": "use_skill", "actor_id": character.character_id, "skill_id": "e", "at_ms": 0, "source_action_id": "e_setup", "target_id": "enemy_1"}]))
         page.get_by_label("实验推演规则").fill(json.dumps({"expected_behaviors": [{"expectation_id": "ready_created", "feature_id": "state_lifecycle", "kind": "state_exists", "reference_id": "ready", "expected_value": True}]}))
         page.get_by_role("button", name="运行确定性推演", exact=True).click()
+        page.get_by_text("技术详情 · 完整机制轨迹").click()
         expect(page.get_by_test_id("generic-mechanic-trace")).to_contain_text("grant_ready", timeout=15000)
         page.get_by_role("tab", name="设计评估", exact=True).click()
         page.get_by_role("button", name="运行设计检查", exact=True).click()
+        expect(page.get_by_test_id("mechanism-verification")).to_contain_text("已在声明场景中观察到预期行为", timeout=15000)
+        page.get_by_role("button", name="保存未保存修改", exact=True).click()
+        expect(page.locator(".combat-save-state")).to_contain_text("草稿已保存", timeout=15000)
+        page.get_by_role("button", name="运行设计检查", exact=True).click()
+        page.get_by_role("button", name="保存本次审核记录", exact=True).click()
+        expect(page.locator(".combat-save-state")).to_contain_text("审核记录已保存", timeout=15000)
+        page.get_by_text("技术详情 · 机制验证原始证据").click()
         expect(page.get_by_test_id("mechanism-verification")).to_contain_text("MECHANISM_VERIFIED", timeout=15000)
         page.get_by_test_id("mechanism-verification").screenshot(path=str(evidence_dir / "phase3-closure-runtime-verification.png"))
         preview = page.get_by_role("button", name="预览正式写回差异", exact=True)
@@ -210,4 +219,98 @@ def test_complete_authoring_to_runtime_writeback_by_real_browser_clicks(tmp_path
         page.screenshot(path=str(evidence_dir / "phase3-closure-published.png"), full_page=True)
         editor.get_by_label("Canon 发布状态").scroll_into_view_if_needed()
         page.screenshot(path=str(evidence_dir / "phase3-closure-publication-status.png"))
+        browser.close()
+
+
+@pytest.mark.combat_browser
+@pytest.mark.skipif(os.environ.get("COMBAT_PHASE3_CLOSURE_BROWSER") != "1", reason="Requires the isolated Combat browser frontend")
+def test_design_check_preview_is_read_only_and_repairs_the_selected_skill_by_real_clicks(tmp_path, combat_browser_url):
+    """The preview leaves the saved revision alone; explicit review storage is separate."""
+    from playwright.sync_api import expect, sync_playwright
+
+    world = LocalCombatWorldAdapter(root=_world_root(tmp_path))
+    provider = FakeProvider([])
+    service, _ = _service(tmp_path, provider, adapter=world)
+    client = TestClient(create_app(database_path=service.database_path, combat_designer_service=service))
+    character_id = "char_kinetic"
+    source = client.get(f"/api/combat-designer/characters/{character_id}").json()
+    kit = copy.deepcopy(source["kit"])
+    kit["skills"]["r"]["status"] = "UNRESOLVED"
+    kit["skills"]["r"]["name"] = None
+    saved = client.post(
+        "/api/combat-designer/drafts",
+        json={"kit": kit, "source_fingerprint": kit["source_fingerprint"]},
+    )
+    assert saved.status_code == 201, saved.text
+    draft_id = saved.json()["draft_id"]
+    draft_url = f"/api/combat-designer/drafts/{draft_id}"
+    before = client.get(draft_url).json()
+    world_root = client.app.state.combat_designer.world._root
+    canon_path = Path(world_root) / "characters" / "characters.yaml"
+    canon_before = canon_path.read_bytes()
+    fail_next_evaluation = True
+
+    with client, sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page(viewport={"width": 1600, "height": 1100})
+
+        def route_api(route):
+            nonlocal fail_next_evaluation
+            request = route.request
+            path = "/api/" + request.url.split("/api/", 1)[1]
+            if path == "/api/settings/llm":
+                route.fulfill(json={"schema_version": "web-llm-provider-settings/0.1", "configuration_source": "none", "configuration_status": "not_configured", "provider": None, "model": None, "base_url": None, "api_key_configured": False, "api_key_masked": None, "credential_source": None, "providers": [], "error_code": None})
+                return
+            if request.method == "POST" and path == "/api/combat-designer/evaluate" and fail_next_evaluation:
+                fail_next_evaluation = False
+                route.fulfill(status=503, json={"error": {"code": "SYNTHETIC_CHECK_FAILURE", "message": "合成检查服务暂时不可用。", "stage": "evaluation", "retryable": False, "details": {}, "audit": None}})
+                return
+            response = client.request(request.method, path, content=request.post_data_buffer, headers={"Content-Type": "application/json"})
+            route.fulfill(status=response.status_code, body=response.content, content_type="application/json")
+
+        page.route("**/api/**", route_api)
+        page.goto(combat_browser_url(f"/skills?character_id={character_id}&draft_id={draft_id}"))
+        expect(page.get_by_label("选择世界观角色")).to_have_value(character_id, timeout=30000)
+        page.get_by_role("tab", name="设计评估", exact=True).click()
+
+        page.get_by_role("button", name="运行设计检查", exact=True).click()
+        expect(page.get_by_role("alert").filter(has_text="合成检查服务暂时不可用。")).to_be_visible(timeout=15000)
+        assert client.get(draft_url).json()["revision"] == before["revision"]
+
+        page.get_by_role("button", name="运行设计检查", exact=True).click()
+        expect(page.get_by_test_id("design-check-summary")).to_contain_text("待处理问题", timeout=15000)
+        code = page.get_by_text("OPTIONAL_R_UNRESOLVED", exact=True)
+        assert not code.is_visible()
+        expect(page.get_by_role("button", name="前往R 技能", exact=False)).to_be_visible()
+
+        after_preview = client.get(draft_url).json()
+        assert after_preview["revision"] == before["revision"]
+        assert after_preview["kit"] == before["kit"]
+        assert after_preview["review"] == before["review"]
+        assert canon_path.read_bytes() == canon_before
+
+        page.get_by_text("技术详情 · 机制验证原始证据").click()
+        expect(page.get_by_test_id("mechanism-verification")).to_contain_text('"status"')
+        page.get_by_role("button", name="前往R 技能", exact=False).click()
+        r_status = page.locator('[data-diagnostic-path="skills.r.status"]')
+        expect(r_status).to_be_visible()
+        expect(r_status).to_be_focused()
+        r_status.select_option("NO_SKILL")
+        page.get_by_role("button", name="保存草稿", exact=True).click()
+        expect(page.locator(".combat-save-state")).to_contain_text("草稿已保存", timeout=15000)
+
+        page.get_by_role("tab", name="设计评估", exact=True).click()
+        page.get_by_role("button", name="运行设计检查", exact=True).click()
+        issues = page.locator('section[aria-label="待处理问题"]')
+        expect(issues.get_by_text("R 必须明确设计或标记 NO_SKILL。", exact=True)).to_have_count(0)
+        updated = client.get(draft_url).json()
+        assert updated["kit"]["skills"]["r"]["status"] == "NO_SKILL"
+
+        page.get_by_role("button", name="保存本次审核记录", exact=True).click()
+        expect(page.locator(".combat-feedback")).to_contain_text("审核记录已保存", timeout=15000)
+        reviewed = client.get(draft_url).json()
+        assert reviewed["revision"] == updated["revision"] + 1
+        assert reviewed["review"] is not None
+        assert canon_path.read_bytes() == canon_before
+        assert provider.requests == []
         browser.close()

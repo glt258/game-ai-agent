@@ -12,7 +12,7 @@ from test_combat_numeric_generation_browser import (
     _complete_numeric_proposal,
     _numeric_proposal_with_basis,
 )
-from test_combat_skillkit_compact_generation import _concept_v2
+from test_combat_skillkit_compact_generation import _concept_v2, _mechanics_v2
 
 from character_intelligence.combat_numeric_references import build_authoring_numeric_catalog
 from character_intelligence.combat_skillkit_creative_ir import (
@@ -46,6 +46,34 @@ def test_constellation_prose_does_not_create_numeric_targets_without_typed_modif
 def _seed_numeric_draft(client, run_id):
     url = _url(run_id)
     current = client.get(url).json()
+    preview = current.get("typed_mechanic_preview")
+    if preview is not None:
+        candidate = copy.deepcopy(current["draft"])
+        candidate["typed_states"] = [item["typed_state"] for item in preview["states"]]
+        for slot, mechanic in preview["skills"].items():
+            candidate["skills"][slot]["typed_mechanic"] = mechanic
+        slots = list(preview["skills"])
+        payload = {
+            "expected_revision": current["revision"],
+            "draft": candidate,
+            "structured_mechanic_slots": slots,
+            "confirm_structured_mechanic_slots": slots,
+        }
+        if preview["states"]:
+            payload.update({
+                "confirm_structured_states": True,
+                "structured_state_sources": [{
+                    "source_index": item["source_index"],
+                    "kind": "state",
+                    "state_id": item["typed_state"]["state_id"],
+                } for item in preview["states"]],
+            })
+        accepted = client.put(url, json=payload)
+        assert accepted.status_code == 200, accepted.text
+        current = accepted.json()
+    else:
+        sync = current.get("typed_mechanic_sync", {}).get("skills", {})
+        assert all(sync.get(slot) == "CURRENT" for slot in ("basic_attack", "passive", "e", "q", "support"))
     effect, slots = _authoring_c3_rule_values(include_r=False)
     constellations = [{"id": f"C{i}", "name": f"测试{i}", "effect": "保留现有设计"} for i in range(1, 7)]
     constellations[2].update({"effect": effect, "progression_modifiers": {"skill_level_bonus": 3, "skill_slots": slots}})
@@ -391,17 +419,17 @@ def test_numeric_issue_repair_generates_one_missing_r_cooldown_target(tmp_path):
         before = _seed_numeric_draft(client, run_id)
         draft = copy.deepcopy(before["draft"])
         draft["r_status"] = "DEFINED"
-        draft["skills"]["r"] = {
-            "name": "返场录音",
-            "description": "独立施放的 R 技能。",
-            "trigger": "点击 R 键施放。",
-            "actions": ["damage · on_use · enemy · percent_atk"],
-            "required_numeric_fields": ["skill_r_cooldown_seconds"],
-        }
+        typed_r = _mechanics_v2(has_r=True).skills["r"]
+        projected_r = extract_authoring_draft(
+            {"skills": {"r": typed_r.model_dump(mode="json")}}, draft["run_id"]
+        ).skills["r"]
+        draft["skills"]["r"] = bind_authoring_skill_mechanic(projected_r, typed_r).model_dump(mode="json")
         saved = client.put(_url(run_id), json={
             "expected_revision": before["revision"],
             "base_draft": before["draft"],
             "draft": draft,
+            "structured_mechanic_slots": ["r"],
+            "confirm_structured_mechanic_slots": ["r"],
         })
         assert saved.status_code == 200, saved.text
         before_repair = saved.json()
@@ -472,8 +500,8 @@ def test_numeric_issue_repair_rejects_unresolved_mechanism_without_provider_call
 
 
 @pytest.mark.combat_browser
-@pytest.mark.skipif(os.environ.get("COMBAT_NUMERIC_BROWSER_ACCEPTANCE") != "1", reason="Requires original port 3000")
-def test_r_cooldown_numeric_repair_runs_and_accepts_in_original_browser(tmp_path):
+@pytest.mark.skipif(os.environ.get("COMBAT_NUMERIC_BROWSER_ACCEPTANCE") != "1", reason="Requires the isolated Combat browser frontend")
+def test_r_cooldown_numeric_repair_runs_and_accepts_in_original_browser(tmp_path, combat_browser_url):
     """A real page click requests only the missing R cooldown and writes only that value to temp SQLite."""
     from playwright.sync_api import expect, sync_playwright
 
@@ -530,7 +558,7 @@ def test_r_cooldown_numeric_repair_runs_and_accepts_in_original_browser(tmp_path
             page.on("dialog", lambda dialog: (dialogs.append(dialog.message), dialog.dismiss()))
             page.on("request", lambda request: requests.append(request.post_data_json)
                     if request.method == "POST" and request.url.endswith("/authoring-draft/propose-numeric") else None)
-            page.goto(f"http://127.0.0.1:3000/skills?character_id=test_striker&draft_id={before_repair['draft_id']}")
+            page.goto(combat_browser_url(f"/skills?character_id=test_striker&draft_id={before_repair['draft_id']}"))
             editor = page.get_by_label("可编辑创作草稿")
             expect(editor).to_be_visible(timeout=30000)
             editor.locator('[data-product-step="review"]').click()
@@ -579,8 +607,8 @@ def test_r_cooldown_numeric_repair_runs_and_accepts_in_original_browser(tmp_path
 
 
 @pytest.mark.combat_browser
-@pytest.mark.skipif(os.environ.get("COMBAT_NUMERIC_BROWSER_ACCEPTANCE") != "1", reason="Requires original port 3000")
-def test_group_numeric_issue_requires_action_choice_then_reuses_pending_value_in_original_browser(tmp_path):
+@pytest.mark.skipif(os.environ.get("COMBAT_NUMERIC_BROWSER_ACCEPTANCE") != "1", reason="Requires the isolated Combat browser frontend")
+def test_group_numeric_issue_requires_action_choice_then_reuses_pending_value_in_original_browser(tmp_path, combat_browser_url):
     """Grouped final-review issues offer per-action choices and reuse an exact 33-value pending item."""
     from playwright.sync_api import expect, sync_playwright
 
@@ -667,7 +695,7 @@ def test_group_numeric_issue_requires_action_choice_then_reuses_pending_value_in
             page.on("dialog", lambda dialog: (dialogs.append(dialog.message), dialog.dismiss()))
             page.on("request", lambda request: requests.append(request.post_data_json)
                     if request.method == "POST" and request.url.endswith("/authoring-draft/propose-numeric") else None)
-            page.goto(f"http://127.0.0.1:3000/skills?character_id=test_striker&draft_id={before_repair['draft_id']}")
+            page.goto(combat_browser_url(f"/skills?character_id=test_striker&draft_id={before_repair['draft_id']}"))
             editor = page.get_by_label("可编辑创作草稿")
             expect(editor).to_be_visible(timeout=30000)
             editor.locator('[data-product-step="review"]').click()
@@ -725,7 +753,7 @@ def test_group_numeric_issue_requires_action_choice_then_reuses_pending_value_in
 
 @pytest.mark.combat_browser
 @pytest.mark.skipif(os.environ.get("COMBAT_NUMERIC_BROWSER_ACCEPTANCE") != "1", reason="Requires original port 3000")
-def test_mechanism_gap_repair_click_shows_actionable_reason_without_request(tmp_path):
+def test_mechanism_gap_repair_click_shows_actionable_reason_without_request(tmp_path, combat_browser_url):
     """A missing mechanism target gets visible guidance without attempting numeric generation."""
     from playwright.sync_api import expect, sync_playwright
 
@@ -795,10 +823,9 @@ def test_mechanism_gap_repair_click_shows_actionable_reason_without_request(tmp_
                 route.fulfill(status=response.status_code, body=response.content, content_type="application/json")
 
             page.route("**/api/**", route_api)
-            page.goto(
-                "http://127.0.0.1:3000/skills?character_id=test_striker&draft_id="
-                + before["draft_id"]
-            )
+            page.goto(combat_browser_url(
+                "/skills?character_id=test_striker&draft_id=" + before["draft_id"]
+            ))
             editor = page.get_by_label("可编辑创作草稿")
             expect(editor).to_be_visible(timeout=30000)
             editor.locator('[data-product-step="review"]').click()
@@ -817,9 +844,9 @@ def test_mechanism_gap_repair_click_shows_actionable_reason_without_request(tmp_
 
 
 @pytest.mark.combat_browser
-@pytest.mark.skipif(os.environ.get('COMBAT_NUMERIC_BROWSER_ACCEPTANCE') != '1', reason='Requires original port 3000')
-def test_partial_failure_is_visible_editable_revalidated_and_accepted_in_browser(tmp_path):
-    """All API writes stay in the existing temporary TestClient fixture, no extra port."""
+@pytest.mark.skipif(os.environ.get('COMBAT_NUMERIC_BROWSER_ACCEPTANCE') != '1', reason='Requires the isolated Combat browser frontend')
+def test_partial_failure_is_visible_editable_revalidated_and_accepted_in_browser(tmp_path, combat_browser_url):
+    """API writes stay in the temporary TestClient fixture; the frontend is isolated."""
     from playwright.sync_api import expect, sync_playwright
 
     concept, authoring = _concept_v2(), _authoring_response()
@@ -877,7 +904,7 @@ def test_partial_failure_is_visible_editable_revalidated_and_accepted_in_browser
 
             page.route('**/api/**', route_api)
             page.on('dialog', lambda dialog: dialog.accept())
-            page.goto('http://127.0.0.1:3000/skills?character_id=test_striker&draft_id=' + before['draft_id'])
+            page.goto(combat_browser_url('/skills?character_id=test_striker&draft_id=' + before['draft_id']))
             editor = page.get_by_label('可编辑创作草稿')
             expect(editor).to_be_visible(timeout=30000)
             editor.locator('[data-product-step="numbers"]').click()
@@ -1008,7 +1035,7 @@ def test_partial_failure_is_visible_editable_revalidated_and_accepted_in_browser
 @pytest.mark.combat_browser
 @pytest.mark.private_canon
 @pytest.mark.skipif(os.environ.get('COMBAT_NUMERIC_BROWSER_ACCEPTANCE') != '1', reason='Requires original port 3000')
-def test_33_entry_numeric_draft_saves_and_enters_final_review_with_two_blockers(tmp_path):
+def test_33_entry_numeric_draft_saves_and_enters_final_review_with_two_blockers(tmp_path, combat_browser_url):
     """Persist a 33-entry failed proposal in the isolated SQLite without accepting it."""
     from playwright.sync_api import expect, sync_playwright
     from test_combat_mechanic_decisions import seeded_decision_service
@@ -1079,7 +1106,7 @@ def test_33_entry_numeric_draft_saves_and_enters_final_review_with_two_blockers(
                 route.fulfill(status=response.status_code, body=response.content, content_type='application/json')
 
             page.route('**/api/**', route_api)
-            page.goto(f'http://127.0.0.1:3000/skills?character_id=test_striker&draft_id={before["draft_id"]}')
+            page.goto(combat_browser_url(f'/skills?character_id=test_striker&draft_id={before["draft_id"]}'))
             editor = page.get_by_label('可编辑创作草稿')
             expect(editor).to_be_visible(timeout=30000)
             editor.locator('[data-product-step="numbers"]').click()

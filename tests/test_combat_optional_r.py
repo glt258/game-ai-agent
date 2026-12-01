@@ -20,6 +20,17 @@ def _r_response():
             "skill": _mechanics_v2(has_r=True).model_dump(mode="json")["skills"]["r"]}
 
 
+def _assert_authoring_draft_unchanged(before, after):
+    """Ignore the linked run's read-only audit projection, which can advance."""
+    stable_before = {
+        key: value for key, value in before.items() if key != "linked_generation_run"
+    }
+    stable_after = {
+        key: value for key, value in after.items() if key != "linked_generation_run"
+    }
+    assert stable_after == stable_before
+
+
 def test_single_skill_schema_requires_defined():
     schema = CombatAuthoringSkillIRV1.model_json_schema()
     skill = schema["$defs"][schema["properties"]["skill"]["$ref"].split("/")[-1]]
@@ -79,7 +90,7 @@ def test_optional_r_review_save_roundtrip(tmp_path, initial):
             before = client.put(url, json={"expected_revision": before["revision"], "draft": before["draft"]}).json()
         response = client.post(url + "/propose-skill", json={"slot": "r", "instruction": "主动创建完整 R", "expected_revision": before["revision"]})
         assert response.status_code == 200, response.text
-        assert client.get(url).json() == before  # Generation never applies a proposal.
+        _assert_authoring_draft_unchanged(before, client.get(url).json())  # Generation never applies a proposal.
         prompt = provider.requests[-1]["messages"]
         prompt_text = json.dumps(prompt, ensure_ascii=False)
         assert "target_operation" in prompt_text and "mechanic_contract" in prompt_text
@@ -122,7 +133,7 @@ def test_optional_r_invalid_mechanics_bounded_repair(tmp_path, invalid):
         before = client.get(url).json()
         response = client.post(url + "/propose-skill", json={"slot": "r", "expected_revision": before["revision"]})
         assert response.status_code == 422, response.text
-        assert client.get(url).json() == before
+        _assert_authoring_draft_unchanged(before, client.get(url).json())
         assert response.json()["error"]["details"]["field_errors"]
         if invalid == "resource":
             assert any(issue["rule_code"] == "RESOURCE_DIRECTION_CONFLICT" for issue in response.json()["error"]["details"]["field_errors"])
@@ -148,10 +159,10 @@ def test_optional_r_repairs_no_skill_then_rejects_without_mutation(tmp_path):
         response = client.post(url + "/propose-skill", json={"slot": "r", "expected_revision": before["revision"]})
         assert response.status_code == 200, response.text
         assert response.json()["provider_call_count"] == 2
-        assert client.get(url).json() == before
+        _assert_authoring_draft_unchanged(before, client.get(url).json())
         attempt = response.json()["attempt_id"]
         rejected = client.post(f"{url}/proposals/{attempt}/reject")
         assert rejected.status_code == 200, rejected.text
-        assert client.get(url).json() == before
+        _assert_authoring_draft_unchanged(before, client.get(url).json())
         assert not rejected.json()["authoring_skill_proposals"]
     assert len(provider.requests) == 4

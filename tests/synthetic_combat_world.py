@@ -10,6 +10,45 @@ LEVEL_KEYS = (
     "passive_q_followup", "q_afterglow_followup", "support_entry", "c6_followup",
 )
 
+SYNTHETIC_COMBAT_VOCABULARY = {
+    "schema_version": "combat-vocabulary/0.6.2-A",
+    "domains": {
+        "combat_role": [
+            {"id": "control", "description": "Restricts enemy actions.", "aliases": ["控场"]},
+            {"id": "defense", "description": "Mitigates incoming threat.", "aliases": ["坦克", "防御", "承伤"]},
+            {"id": "healer", "description": "Restores ally survivability.", "aliases": ["治疗", "奶妈"]},
+            {"id": "main_dps", "description": "Primary field damage role.", "aliases": ["主C", "主输出", "核心输出"]},
+            {"id": "sub_dps", "description": "Damage with limited field time.", "aliases": ["副C", "副输出", "off_field_dps"]},
+            {"id": "support", "description": "Enables or improves allies.", "aliases": ["辅助", "增益"]},
+        ],
+        "damage_pattern": [
+            {"id": "burst", "description": "Concentrates damage in a short window.", "aliases": ["爆发", "高爆发", "爆发型", "爆发输出"]},
+            {"id": "execute", "description": "Pays off against weakened targets.", "aliases": ["斩杀"]},
+            {"id": "reaction_based", "description": "Depends on a reaction condition.", "aliases": ["反应伤害"]},
+            {"id": "summon", "description": "Uses a summoned entity.", "aliases": ["召唤"]},
+            {"id": "sustained", "description": "Deals damage over an extended interval.", "aliases": ["持续"]},
+        ],
+        "mechanic": [
+            {"id": "area_effect", "description": "Affects multiple entities.", "aliases": ["范围"]},
+            {"id": "buff", "description": "Improves an ally.", "aliases": ["增益机制"]},
+            {"id": "charge", "description": "Requires charging before use.", "aliases": ["蓄力"]},
+            {"id": "combo", "description": "Rewards an action sequence.", "aliases": ["连招"]},
+            {"id": "control", "description": "Restricts or redirects a target.", "aliases": ["控制"]},
+            {"id": "healing", "description": "Restores survivability.", "aliases": ["治疗机制"]},
+            {"id": "reaction_trigger", "description": "Enables a reaction condition.", "aliases": ["反应触发"]},
+            {"id": "resource_management", "description": "Builds or spends a resource.", "aliases": ["资源管理"]},
+            {"id": "shield", "description": "Absorbs incoming damage.", "aliases": ["护盾"]},
+            {"id": "summon", "description": "Creates a combat entity.", "aliases": ["召唤物"]},
+        ],
+        "team_position": [
+            {"id": "buffer", "description": "Improves ally performance.", "aliases": ["增益位"]},
+            {"id": "enabler", "description": "Creates conditions for ally payoffs.", "aliases": ["反应位"]},
+            {"id": "quick_swap", "description": "Provides value with brief field time.", "aliases": ["速切"]},
+            {"id": "selfish_carry", "description": "Requires substantial field time.", "aliases": ["主站场"]},
+        ],
+    },
+}
+
 def _native_profile(*, role: str, element: str, profession: str, axis: bool = False) -> dict:
     normal = {
         "id": f"{role}_normal",
@@ -217,6 +256,10 @@ def build_synthetic_combat_world(root: Path) -> Path:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(yaml.safe_dump(document, allow_unicode=True, sort_keys=False), encoding="utf-8")
     (root / "reference_corpus/characters").mkdir(parents=True, exist_ok=True)
+    (root / "reference_corpus/combat_vocabulary.yaml").write_text(
+        yaml.safe_dump(SYNTHETIC_COMBAT_VOCABULARY, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
     (root / "canon").mkdir(exist_ok=True)
     (root / "canon/world_bible.md").write_text(
         "# Synthetic test world\nCharacters and organizations here are test fixtures only.\n"

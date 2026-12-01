@@ -723,8 +723,73 @@ def test_applied_constellation_history_does_not_occupy_numeric_review_panel(tmp_
             browser.close()
 
 
+def _seed_typed_numeric_draft(client, run_id):
+    """Promote the complete preview before asserting numeric target coverage."""
+    url = _url(run_id)
+    current = client.get(url).json()
+    preview = current.get("typed_mechanic_preview")
+    if preview is not None:
+        candidate = copy.deepcopy(current["draft"])
+        candidate["typed_states"] = [item["typed_state"] for item in preview["states"]]
+        for slot, mechanic in preview["skills"].items():
+            candidate["skills"][slot]["typed_mechanic"] = mechanic
+        slots = list(preview["skills"])
+        payload = {
+            "expected_revision": current["revision"],
+            "draft": candidate,
+            "structured_mechanic_slots": slots,
+            "confirm_structured_mechanic_slots": slots,
+        }
+        if preview["states"]:
+            payload.update({
+                "confirm_structured_states": True,
+                "structured_state_sources": [
+                    {
+                        "source_index": item["source_index"],
+                        "kind": "state",
+                        "state_id": item["typed_state"]["state_id"],
+                    }
+                    for item in preview["states"]
+                ],
+            })
+        accepted = client.put(url, json=payload)
+        assert accepted.status_code == 200, accepted.text
+        current = accepted.json()
+    else:
+        sync = current.get("typed_mechanic_sync", {}).get("skills", {})
+        assert all(sync.get(slot) == "CURRENT" for slot in (
+            "basic_attack", "passive", "e", "q", "support"
+        ))
+
+    effect, slots = _authoring_c3_rule_values(include_r=False)
+    constellations = [
+        {"id": f"C{index}", "name": f"测试{index}", "effect": "保留现有设计"}
+        for index in range(1, 7)
+    ]
+    constellations[2].update({
+        "effect": effect,
+        "progression_modifiers": {"skill_level_bonus": 3, "skill_slots": slots},
+    })
+    draft = {
+        **current["draft"],
+        "numeric": {
+            "schema_version": "combat_authoring_numeric_ir_v1",
+            "values": [],
+            "constellations": constellations,
+            "rotations": [],
+        },
+    }
+    saved = client.put(url, json={
+        "expected_revision": current["revision"],
+        "base_draft": current["draft"],
+        "draft": draft,
+    })
+    assert saved.status_code == 200, saved.text
+    return saved.json()
+
+
 def test_nonempty_numeric_values_do_not_hide_uncovered_mechanic_actions(tmp_path):
-    """A single E parameter must not make a multi-slot numeric design look complete."""
+    """One valid E target does not satisfy other typed skill action targets."""
 
     concept = _concept_v2()
     authoring = _authoring_response()
@@ -735,33 +800,23 @@ def test_nonempty_numeric_values_do_not_hide_uncovered_mechanic_actions(tmp_path
     service, _ = _service(tmp_path, provider)
     with TestClient(create_app(database_path=tmp_path / "numeric-coverage.sqlite3", combat_designer_service=service)) as client:
         run_id = _start_authoring(client)
+        current = _seed_typed_numeric_draft(client, run_id)
         draft_url = _url(run_id)
-        current = client.get(draft_url).json()
-        c3_effect, c3_slots = _authoring_c3_rule_values(include_r=False)
-        constellations = [
-            {"id": f"C{index}", "name": f"已保存命座{index}", "effect": f"第{index}命座保留当前设计。"}
-            for index in range(1, 7)
-        ]
-        constellations[2].update({
-            "effect": c3_effect,
-            "progression_modifiers": {"skill_level_bonus": 3, "skill_slots": c3_slots},
+        complete = _complete_numeric_proposal(authoring, concept)
+        e_damage = copy.deepcopy(next(
+            item for item in complete["values"] if item["authoring_id"] == "e_damage"
+        ))
+        e_damage.update({
+            "label": "E伤害倍率",
+            "value": "120",
+            "unit": "%",
+            "level_12": "200",
+            "level_15": "225",
+            "level_values": [str(100 + index * 5) for index in range(15)],
         })
         draft_payload = {
             **current["draft"],
-            "numeric": {
-                "schema_version": "combat_authoring_numeric_ir_v1",
-                "values": [{
-                    "authoring_id": "e_damage",
-                    "label": "E伤害倍率",
-                    "value": "120",
-                    "unit": "%",
-                    "level_12": "200",
-                    "level_15": "225",
-                    "level_values": [str(100 + index * 5) for index in range(15)],
-                }],
-                "constellations": constellations,
-                "rotations": [],
-            },
+            "numeric": {**current["draft"]["numeric"], "values": [e_damage]},
         }
         saved = client.put(draft_url, json={
             "expected_revision": current["revision"],
@@ -782,20 +837,16 @@ def test_nonempty_numeric_values_do_not_hide_uncovered_mechanic_actions(tmp_path
 
 
 def test_numeric_proposal_rejects_partial_mechanic_coverage_without_writing_draft(tmp_path):
-    """The proposal endpoint reports missing action coverage before saving any value."""
+    """A valid but partial Numeric IR cannot be saved over required action targets."""
 
     concept = _concept_v2()
     authoring = _authoring_response()
+    complete = _complete_numeric_proposal(authoring, concept)
     partial = {
-        "schema_version": "combat_authoring_numeric_ir_v1",
-        "values": [{
-            "authoring_id": "e_damage",
-            "label": "E伤害倍率",
-            "value": "120",
-            "unit": "%",
-            "level_12": "200",
-            "level_15": "225",
-        }],
+        **complete,
+        "values": [copy.deepcopy(next(
+            item for item in complete["values"] if item["authoring_id"] == "e_damage"
+        ))],
         "constellations": [],
         "rotations": [],
     }
@@ -807,41 +858,17 @@ def test_numeric_proposal_rejects_partial_mechanic_coverage_without_writing_draf
     service, _ = _service(tmp_path, provider)
     with TestClient(create_app(database_path=tmp_path / "numeric-partial-proposal.sqlite3", combat_designer_service=service)) as client:
         run_id = _start_authoring(client)
+        before = _seed_typed_numeric_draft(client, run_id)
         draft_url = _url(run_id)
-        initial = client.get(draft_url).json()
-        c3_effect, c3_slots = _authoring_c3_rule_values(include_r=False)
-        constellations = [
-            {"id": f"C{index}", "name": f"已保存命座{index}", "effect": f"第{index}命座保留当前设计。"}
-            for index in range(1, 7)
-        ]
-        constellations[2].update({
-            "effect": c3_effect,
-            "progression_modifiers": {"skill_level_bonus": 3, "skill_slots": c3_slots},
-        })
-        seeded_draft = {
-            **initial["draft"],
-            "numeric": {
-                "schema_version": "combat_authoring_numeric_ir_v1",
-                "values": [],
-                "constellations": constellations,
-                "rotations": [],
-            },
-        }
-        seeded = client.put(draft_url, json={
-            "expected_revision": initial["revision"],
-            "base_draft": initial["draft"],
-            "draft": seeded_draft,
-        })
-        assert seeded.status_code == 200, seeded.text
-        before = seeded.json()
         response = client.post(f"{draft_url}/propose-numeric", json={
             "expected_revision": before["revision"],
             "proposal_scope": "numbers",
             "allow_unapplied_retry": True,
         })
         assert response.status_code == 422, response.text
-        assert response.json()["error"]["details"]["reason_code"] == "NUMERIC_COVERAGE_INCOMPLETE"
-        assert any("basic_attack" in field for field in response.json()["error"]["details"]["missing_fields"])
+        details = response.json()["error"]["details"]
+        assert details["reason_code"] == "NUMERIC_COVERAGE_INCOMPLETE"
+        assert any("basic_attack" in field for field in details["missing_fields"])
         after = client.get(draft_url).json()
         assert after["revision"] == before["revision"]
         assert after["draft"] == before["draft"]
