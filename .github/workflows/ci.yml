@@ -371,14 +371,64 @@ jobs:
           python "$GITHUB_WORKSPACE/scripts/ci/wait_for_urls.py" http://127.0.0.1:8000/api/system/health http://127.0.0.1:3000/studio
           npm run e2e
 
+  combat-offline-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NPC_RUN_LIVE_SMOKE: "0"
+      NPC_LLM_API_KEY: ""
+      OPENAI_API_KEY: ""
+      DEEPSEEK_API_KEY: ""
+    steps:
+      - name: Initialize isolated combat temporary paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          combat_temp_root="$RUNNER_TEMP/combat-ci"
+          combat_evidence_dir="$combat_temp_root/evidence"
+          mkdir -p "$combat_evidence_dir"
+          {
+            echo "GAME_AI_AGENT_DB_PATH=$combat_temp_root/studio.db"
+            echo "COMBAT_NUMERIC_EVIDENCE_DIR=$combat_evidence_dir"
+          } >> "$GITHUB_ENV"
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+      - name: Install declared dependencies
+        run: |
+          python -m pip install ".[dev]"
+          npm ci --prefix web
+      - name: Import and static checks
+        run: |
+          python -c "import web.app; from character_intelligence.combat_skillkit_creative_ir import CombatSkillKitMechanicIntentIRV1; from combat_semantics.mechanic_ir import MechanicProgramV1"
+          python -m ruff check --isolated --select E9,F63,F7,F82 src/combat_semantics src/character_intelligence/combat_skillkit_creative_ir.py src/web/services/combat_designer.py tests/synthetic_combat_world.py tests/conftest.py scripts/ci/combat_acceptance.py
+          npm run typecheck --prefix web
+      - name: Offline API, compiler, runtime and persistence contracts
+        run: python scripts/ci/combat_acceptance.py backend
+      - name: Install Chromium
+        run: python -m playwright install --with-deps chromium
+      - name: Real browser with Fake Provider and temporary SQLite
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run dev --prefix web -- --hostname 127.0.0.1 --port 3000 >"$RUNNER_TEMP/combat-frontend.log" 2>&1 &
+          frontend_pid=$!
+          trap 'kill "$frontend_pid" 2>/dev/null || true' EXIT
+          python scripts/ci/wait_for_urls.py http://127.0.0.1:3000/skills
+          python scripts/ci/combat_acceptance.py browser
+
   ci-success:
     if: ${{ always() }}
-    needs: [quality, ekl-portability, test, platform-smoke, frontend, frontend-platform-smoke, studio-startup-smoke, final-platform-acceptance, build, installed-smoke, browser-e2e]
+    needs: [quality, ekl-portability, test, platform-smoke, frontend, frontend-platform-smoke, studio-startup-smoke, final-platform-acceptance, build, installed-smoke, browser-e2e, combat-offline-contract]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require every CI job to pass
-        if: ${{ needs.quality.result != 'success' || needs.ekl-portability.result != 'success' || needs.test.result != 'success' || needs.platform-smoke.result != 'success' || needs.frontend.result != 'success' || needs.frontend-platform-smoke.result != 'success' || needs.studio-startup-smoke.result != 'success' || needs.final-platform-acceptance.result != 'success' || needs.build.result != 'success' || needs.installed-smoke.result != 'success' || needs.browser-e2e.result != 'success' }}
+        if: ${{ needs.quality.result != 'success' || needs.ekl-portability.result != 'success' || needs.test.result != 'success' || needs.platform-smoke.result != 'success' || needs.frontend.result != 'success' || needs.frontend-platform-smoke.result != 'success' || needs.studio-startup-smoke.result != 'success' || needs.final-platform-acceptance.result != 'success' || needs.build.result != 'success' || needs.installed-smoke.result != 'success' || needs.browser-e2e.result != 'success' || needs.combat-offline-contract.result != 'success' }}
         run: exit 1
       - name: Report successful CI chain
         run: echo "all required cross-platform, frontend, browser, package, and Engineering Knowledge jobs passed"

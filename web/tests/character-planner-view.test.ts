@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import {characterGenderLabel, characterRoleLabel, projectCharacterPlanner, projectSavedCharacterDraft} from "../features/character-studio/character-planner-view";
+import {characterGenderLabel, characterRoleLabel, legalAgeStatusLabel, projectCharacterPlanner, projectSavedCharacterDraft} from "../features/character-studio/character-planner-view";
 import type {CharacterDraft, CharacterGenerationResponse} from "../lib/api/types";
 
 const draft: CharacterDraft = {
@@ -9,8 +9,7 @@ const draft: CharacterDraft = {
   status: "draft",
   name: "林澈",
   canonical_character_id: "canon_001",
-  age: 23,
-  age_range: "20-25岁",
+  legal_age_status: "adult",
   gender: "female",
   faction_id: "faction_002",
   occupation: "研究生助理",
@@ -57,7 +56,7 @@ test("planner projection keeps user-facing fields and demotes technical identity
   const projected = projectCharacterPlanner(response, "研究中心");
 
   assert.equal(projected.name, "林澈");
-  assert.deepEqual(projected.identity, {gender: "女性", age: "23 岁", ageRange: "20-25岁", occupation: "研究生助理", socialRole: "校园志愿者", affiliation: "研究中心"});
+  assert.deepEqual(projected.identity, {gender: "女性", legalAgeStatus: "成年", occupation: "研究生助理", socialRole: "校园志愿者", affiliation: "研究中心"});
   assert.equal(projected.role, "辅助");
   assert.deepEqual(projected.secondaryRoles, ["控制"]);
   assert.equal(projected.evaluationStatus, "通过");
@@ -71,11 +70,13 @@ test("planner projection keeps user-facing fields and demotes technical identity
 test("planner labels unknown enums and saved drafts with honest fallbacks", () => {
   assert.equal(characterRoleLabel("future_role"), "其他定位");
   assert.equal(characterGenderLabel("future_gender"), "未说明");
+  assert.equal(legalAgeStatusLabel("unknown"), "未知");
 
-  const projected = projectSavedCharacterDraft({...draft, age: null, gender: null}, null);
-  assert.equal(projected.identity.age, "未说明");
+  const projected = projectSavedCharacterDraft({...draft, legal_age_status: "unknown", gender: null}, null);
+  assert.equal(projected.identity.legalAgeStatus, "未知");
   assert.equal(projected.identity.gender, "未说明");
   assert.equal(projected.identity.affiliation, "所属组织信息见世界观依据");
   assert.equal(projected.combatSummary, "当前结果未提供");
   assert.equal(projected.evaluationStatus, "未提供");
 });
+

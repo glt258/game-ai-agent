@@ -44,6 +44,7 @@ class KnowledgeResolver:
         incidents_data: Any | None = None,
         authorizations_data: Any | None = None,
         story_canon_data: Any | None = None,
+        player_protagonist_data: Any | None = None,
     ) -> None:
         base_datasets = (characters_data, lore_data, knowledge_rules_data, factions_data)
         if any(value is not None for value in base_datasets):
@@ -60,13 +61,22 @@ class KnowledgeResolver:
                 "incidents": incidents_data or {"version": "0.1", "incidents": []},
                 "authorizations": authorizations_data or {"version": "0.1", "authorizations": []},
                 "story_canon": story_canon_data or {"version": "0.1", "stories": []},
+                "player_protagonist": player_protagonist_data,
             }
         else:
             raw = load_canon(data_dir)
+            if player_protagonist_data is not None:
+                raw["player_protagonist"] = player_protagonist_data
 
         self.characters = index_by_id(self._extract(raw["characters"], "characters"), "character")
         self.lore = index_by_id(self._extract(raw["lore"], "lore"), "lore")
         self.factions = index_by_id(self._extract(raw["factions"], "factions"), "faction")
+        protagonist = raw.get("player_protagonist")
+        if protagonist is not None and not isinstance(protagonist, Mapping):
+            raise KnowledgeConfigurationError("player_protagonist must be a mapping")
+        if protagonist is not None and protagonist.get("id") != "player_defined_protagonist":
+            raise KnowledgeConfigurationError("player_protagonist must use its stable ID")
+        self.player_protagonist = dict(protagonist) if protagonist is not None else None
         rules_document = self._document(raw["knowledge_rules"], "rules")
         self.rules = self._extract(rules_document.get("rules", []), "rules")
         self.policy = rules_document.get("principles", {})

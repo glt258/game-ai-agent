@@ -99,8 +99,7 @@ const requestPayload: CharacterValidationRequest = {
     status: "draft",
     name: "林澈",
     canonical_character_id: null,
-    age: null,
-    age_range: null,
+    legal_age_status: "unknown",
     gender: null,
     faction_id: null,
     occupation: "研究生助理",
@@ -315,7 +314,7 @@ test("character live job endpoints use the shared job contract", async () => {
     if (String(input) === "/api/characters/generate/jobs") {
       assert.equal(init?.method, "POST");
       return new Response(JSON.stringify({
-        schema_version: "web-live-skill-job/0.1",
+        schema_version: "web-live-job/0.2",
         job_id: "character_job_123",
         kind: "character_generation",
         status: "PENDING",
@@ -325,7 +324,7 @@ test("character live job endpoints use the shared job contract", async () => {
       }), {status: 202, headers: {"Content-Type": "application/json"}});
     }
     return new Response(JSON.stringify({
-      schema_version: "web-live-skill-job/0.1",
+      schema_version: "web-live-job/0.2",
       job_id: "character_job_123",
       kind: "character_generation",
       status: "FAILED",

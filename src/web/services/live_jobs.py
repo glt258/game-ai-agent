@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import threading
 import time
@@ -13,14 +14,27 @@ from agents.reliability import (
     CancellationToken,
     InvocationPolicy,
     LiveExecutionProgress,
+    LiveExecutionProgressSnapshot,
     OperationDeadline,
+    ProviderAttemptAuditError,
     invocation_context,
 )
 
-from ..errors import WebApplicationError
+from ..errors import (
+    WebApplicationError,
+    attach_failure_diagnostic,
+    model_invocations_from_error,
+)
+from ..generation_diagnostics import live_job_diagnostic_context
 
 LiveJobStatus = Literal["PENDING", "RUNNING", "SUCCEEDED", "FAILED"]
-LiveJobKind = Literal["skill_playground", "character_skill_design", "character_generation"]
+LiveJobKind = Literal[
+    "character_generation",
+    "character_edit_suggestion",
+    "skill_playground",
+    "character_skill_design",
+]
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -34,6 +48,7 @@ class LiveJobSnapshot:
     elapsed_ms: float
     result: Any = None
     error: WebApplicationError | None = None
+    progress: LiveExecutionProgressSnapshot | None = None
 
 
 @dataclass
@@ -54,6 +69,8 @@ class _LiveJob:
     future: Future[Any] | None = None
     worker_settled: bool = False
     progress: LiveExecutionProgress | None = None
+    on_state_change: Callable[[LiveJobSnapshot], None] | None = None
+    acceptance_run_id: str | None = None
 
 
 class LiveJobRegistry:
@@ -107,6 +124,9 @@ class LiveJobRegistry:
         provider: str,
         model: str,
         work: Callable[[], Any],
+        job_id: str | None = None,
+        acceptance_run_id: str | None = None,
+        on_state_change: Callable[[LiveJobSnapshot], None] | None = None,
     ) -> LiveJobSnapshot:
         with self._lock:
             if self._closed:
@@ -132,17 +152,54 @@ class LiveJobRegistry:
                     retryable=True,
                 )
             job = _LiveJob(
-                job_id=uuid.uuid4().hex,
+                job_id=job_id or uuid.uuid4().hex,
                 kind=kind,
                 provider=provider,
                 model=model,
                 created_at=self._clock(),
+                on_state_change=on_state_change,
+                acceptance_run_id=acceptance_run_id,
             )
             job.cancellation = CancellationToken()
             job.deadline = OperationDeadline(self.timeout_seconds, monotonic=self._clock)
             job.progress = LiveExecutionProgress(deadline=job.deadline)
             self._jobs[job.job_id] = job
-            job.future = self._executor.submit(self._execute, job.job_id, work)
+            if not self._notify_state_locked(job):
+                self._jobs.pop(job.job_id, None)
+                raise WebApplicationError(
+                    "LIVE_ACCEPTANCE_PERSISTENCE_FAILED",
+                    "The accepted Live job could not be durably associated.",
+                    status_code=503,
+                    stage="acceptance_persistence",
+                    retryable=False,
+                )
+            try:
+                job.future = self._executor.submit(self._execute, job.job_id, work)
+            except Exception as error:
+                job.status = "FAILED"
+                job.error = WebApplicationError(
+                    "LIVE_EXECUTION_SUBMIT_FAILED",
+                    "The Live job could not be queued.",
+                    status_code=503,
+                    stage="live_execution",
+                    retryable=False,
+                )
+                self._attach_job_diagnostic(
+                    job,
+                    job.error,
+                    original_error=error,
+                    failed_phase="live_execution_submission",
+                )
+                job.finished_at = self._clock()
+                job.worker_settled = True
+                self._notify_state_locked(job)
+                raise WebApplicationError(
+                    "LIVE_EXECUTION_SUBMIT_FAILED",
+                    "The Live job could not be queued.",
+                    status_code=503,
+                    stage="live_execution",
+                    retryable=False,
+                ) from None
             timer = threading.Timer(
                 self.timeout_seconds,
                 self._mark_timeout,
@@ -185,8 +242,15 @@ class LiveJobRegistry:
                             stage="live_execution",
                             retryable=True,
                         )
+                        self._attach_job_diagnostic(
+                            job,
+                            job.error,
+                            original_error=job.error,
+                            failed_phase="live_execution_shutdown",
+                        )
                         job.finished_at = self._clock()
                         job.worker_settled = True
+                        self._notify_state_locked(job)
                 elif job.status == "RUNNING":
                     job.status = "FAILED"
                     job.error = WebApplicationError(
@@ -196,9 +260,16 @@ class LiveJobRegistry:
                         stage="live_execution",
                         retryable=True,
                     )
+                    self._attach_job_diagnostic(
+                        job,
+                        job.error,
+                        original_error=job.error,
+                        failed_phase="live_execution_shutdown",
+                    )
                     job.finished_at = self._clock()
                     if job.timer is not None:
                         job.timer.cancel()
+                    self._notify_state_locked(job)
         # Running synchronous calls cannot be force-killed; their provider and
         # operation deadlines bound eventual worker settlement.
         self._executor.shutdown(wait=False, cancel_futures=True)
@@ -210,35 +281,66 @@ class LiveJobRegistry:
                 return
             job.status = "RUNNING"
             job.started_at = self._clock()
+            acceptance_run_id = job.acceptance_run_id
             if job.progress is not None:
                 job.progress.set_queue_wait_ms(max(0.0, (job.started_at - job.created_at) * 1000.0))
+            if not self._notify_state_locked(job):
+                self._finish(job_id, error=self._persistence_failure_error())
+                self._settle(job_id)
+                return
         try:
             if job is None or job.deadline is None or job.cancellation is None:
                 return
-            with invocation_context(
-                deadline=job.deadline,
-                cancellation=job.cancellation,
-                policy=InvocationPolicy(
-                    max_attempts=3,
-                    attempt_timeout_cap=self.timeout_seconds,
-                    operation_deadline_seconds=self.timeout_seconds,
-                ),
-                progress=job.progress,
-            ):
-                result = work()
+            with live_job_diagnostic_context(job_id, acceptance_run_id):
+                with invocation_context(
+                    deadline=job.deadline,
+                    cancellation=job.cancellation,
+                    policy=InvocationPolicy(
+                        max_attempts=3,
+                        attempt_timeout_cap=self.timeout_seconds,
+                        operation_deadline_seconds=self.timeout_seconds,
+                    ),
+                    progress=job.progress,
+                ):
+                    result = work()
         except WebApplicationError as error:
-            self._finish(job_id, error=error)
-        except Exception:
-            self._finish(
-                job_id,
-                error=WebApplicationError(
-                    "LIVE_EXECUTION_FAILED",
-                    "The live execution could not complete safely.",
-                    status_code=503,
-                    stage="live_execution",
-                    retryable=True,
-                ),
+            self._attach_job_diagnostic(
+                job,
+                error,
+                original_error=error,
+                failed_phase=error.stage,
             )
+            self._finish(job_id, error=error)
+        except ProviderAttemptAuditError as error:
+            mapped = WebApplicationError(
+                "LIVE_ACCEPTANCE_AUDIT_FAILED",
+                "A Provider attempt occurred, but its safe audit could not be completed.",
+                status_code=503,
+                stage="acceptance_audit",
+                retryable=False,
+                details={"reason_code": error.reason_code},
+            )
+            self._attach_job_diagnostic(
+                job,
+                mapped,
+                original_error=error,
+                failed_phase="provider_attempt_audit",
+            )
+            self._finish(job_id, error=mapped)
+        except Exception as error:
+            mapped = WebApplicationError(
+                "LIVE_EXECUTION_FAILED",
+                "The live execution could not complete safely.",
+                status_code=503,
+                stage="live_execution",
+                retryable=True,
+            )
+            self._attach_job_diagnostic(
+                job,
+                mapped,
+                original_error=error,
+            )
+            self._finish(job_id, error=mapped)
         else:
             self._finish(job_id, result=result)
         finally:
@@ -255,12 +357,56 @@ class LiveJobRegistry:
             job = self._jobs.get(job_id)
             if job is None or job.status != "RUNNING":
                 return
+            if error is not None and error.failure_diagnostic is None:
+                self._attach_job_diagnostic(
+                    job,
+                    error,
+                    original_error=error,
+                    failed_phase=error.stage,
+                )
             job.status = "FAILED" if error is not None else "SUCCEEDED"
             job.result = result
             job.error = error
             job.finished_at = self._clock()
             if job.timer is not None:
                 job.timer.cancel()
+            if not self._notify_state_locked(job):
+                job.status = "FAILED"
+                job.result = None
+                job.error = self._persistence_failure_error()
+                self._attach_job_diagnostic(
+                    job,
+                    job.error,
+                    original_error=job.error,
+                    failed_phase="acceptance_persistence",
+                )
+                job.finished_at = self._clock()
+
+    @staticmethod
+    def _attach_job_diagnostic(
+        job: _LiveJob | None,
+        mapped: WebApplicationError,
+        *,
+        original_error: BaseException,
+        failed_phase: str | None = None,
+    ) -> None:
+        if job is None:
+            return
+        with live_job_diagnostic_context(job.job_id, job.acceptance_run_id):
+            audits = model_invocations_from_error(original_error)
+            if job.progress is None:
+                provider_call_status = "UNKNOWN"
+            else:
+                attempt_started = job.progress.snapshot().provider_attempts_started > 0
+                provider_call_status = "YES" if attempt_started else (
+                    None if audits else "NO"
+                )
+            attach_failure_diagnostic(
+                mapped,
+                original_error,
+                failed_phase=failed_phase,
+                provider_call_status=provider_call_status,
+            )
 
     def _settle(self, job_id: str) -> None:
         with self._lock:
@@ -289,7 +435,22 @@ class LiveJobRegistry:
                     **(progress.to_dict() if progress is not None else {}),
                 },
             )
+            self._attach_job_diagnostic(
+                job,
+                job.error,
+                original_error=job.error,
+                failed_phase="live_execution_timeout",
+            )
             job.finished_at = self._clock()
+            if not self._notify_state_locked(job):
+                job.result = None
+                job.error = self._persistence_failure_error()
+                self._attach_job_diagnostic(
+                    job,
+                    job.error,
+                    original_error=job.error,
+                    failed_phase="acceptance_persistence",
+                )
 
     def _cleanup_locked(self) -> None:
         now = self._clock()
@@ -320,6 +481,28 @@ class LiveJobRegistry:
             elapsed_ms=max(0.0, (elapsed_end - elapsed_start) * 1000),
             result=job.result,
             error=job.error,
+            progress=job.progress.snapshot() if job.progress is not None else None,
+        )
+
+    def _notify_state_locked(self, job: _LiveJob) -> bool:
+        if job.on_state_change is None:
+            return True
+        try:
+            job.on_state_change(self._snapshot_locked(job))
+        except Exception:
+            LOGGER.warning("live_job_state_persistence_failed job_id=%s", job.job_id)
+            return False
+        return True
+
+    @staticmethod
+    def _persistence_failure_error() -> WebApplicationError:
+        return WebApplicationError(
+            "LIVE_ACCEPTANCE_PERSISTENCE_FAILED",
+            "The Live job state could not be durably recorded.",
+            status_code=503,
+            stage="acceptance_persistence",
+            retryable=False,
+            details={"reason_code": "STATE_WRITE_FAILED"},
         )
 
 

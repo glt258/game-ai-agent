@@ -20,8 +20,7 @@ export function CharacterView({projection}: {projection: CharacterPlannerProject
         <Field name="社会身份" value={projection.identity.socialRole} />
         <Field name="所属组织" value={projection.identity.affiliation} />
         <Field name="性别" value={projection.identity.gender} />
-        <Field name="年龄" value={projection.identity.age} />
-        <Field name="年龄范围" value={projection.identity.ageRange} />
+        <Field name="法律成年状态" value={projection.identity.legalAgeStatus} />
         <div className="field-card full"><p className="field-name">性格</p><div className="tag-row">{projection.personality.map((item) => <span className="tag" key={item}>{item}</span>)}</div></div>
         <Field name="背景经历" value={projection.background} full />
         <Field name="剧情钩子" value={projection.storyHook} full />
@@ -31,3 +30,4 @@ export function CharacterView({projection}: {projection: CharacterPlannerProject
     </div>
   );
 }
+

@@ -7,7 +7,6 @@ import openai
 import pytest
 
 from agents import (
-    ModelConfigurationError,
     NegotiatedResponseContract,
     OpenAIChatClient,
     ProviderClientError,
@@ -356,7 +355,7 @@ def test_thinking_option_is_encoded_in_extra_body_without_overwriting_other_opti
     completions = FakeCompletions(sdk_response)
     client = OpenAIChatClient(
         api_key="placeholder-test-key",
-        provider="opencode_go",
+        provider="deepseek",
         request_options={"extra_body": {"gateway_flag": "keep"}},
         sdk_client=SimpleNamespace(chat=SimpleNamespace(completions=completions)),
     )
@@ -420,7 +419,7 @@ def test_provider_request_options_cannot_override_core_fields():
         )
 
 
-def test_opencode_go_adds_server_session_header_from_parent_context():
+def test_supported_provider_keeps_legacy_session_headers_out_of_context_requests():
     sdk_response = SimpleNamespace(
         choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="ok", tool_calls=None))],
         usage=None,
@@ -429,7 +428,7 @@ def test_opencode_go_adds_server_session_header_from_parent_context():
     completions = FakeCompletions(sdk_response)
     client = OpenAIChatClient(
         api_key="placeholder-test-key",
-        provider="opencode_go",
+        provider="deepseek",
         sdk_client=SimpleNamespace(chat=SimpleNamespace(completions=completions)),
     )
 
@@ -441,12 +440,10 @@ def test_opencode_go_adds_server_session_header_from_parent_context():
             timeout_seconds=10,
         )
 
-    assert completions.request["extra_headers"]["x-opencode-session"]
-    assert len(completions.request["extra_headers"]["x-opencode-session"]) == 32
-    assert "provider_session_id" not in completions.request
+    assert "extra_headers" not in completions.request
 
 
-def test_opencode_go_reuses_session_header_for_repeated_calls_and_rotates_per_context():
+def test_invocation_contexts_do_not_add_legacy_session_state_to_requests():
     sdk_response = SimpleNamespace(
         choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="ok", tool_calls=None))],
         usage=None,
@@ -455,7 +452,7 @@ def test_opencode_go_reuses_session_header_for_repeated_calls_and_rotates_per_co
     completions = FakeCompletions(sdk_response)
     client = OpenAIChatClient(
         api_key="placeholder-test-key",
-        provider="opencode_go",
+        provider="deepseek",
         sdk_client=SimpleNamespace(chat=SimpleNamespace(completions=completions)),
     )
 
@@ -467,7 +464,6 @@ def test_opencode_go_reuses_session_header_for_repeated_calls_and_rotates_per_co
                 tools=[],
                 timeout_seconds=10,
             )
-    first, second = (item["extra_headers"]["x-opencode-session"] for item in completions.requests)
     with default_invocation_context(budget_seconds=30.0):
         client.complete(
             model="deepseek-v4-flash",
@@ -475,34 +471,34 @@ def test_opencode_go_reuses_session_header_for_repeated_calls_and_rotates_per_co
             tools=[],
             timeout_seconds=10,
         )
-    third = completions.requests[-1]["extra_headers"]["x-opencode-session"]
 
-    assert first == second
-    assert first != third
+    assert len(completions.requests) == 3
+    assert all("extra_headers" not in request for request in completions.requests)
 
 
-def test_opencode_go_requires_parent_context_before_network():
-    completions = FakeCompletions(
-        SimpleNamespace(
-            choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="ok", tool_calls=None))],
-            usage=None,
-            _request_id=None,
-        )
+def test_supported_provider_does_not_require_invocation_context_for_transport():
+    sdk_response = SimpleNamespace(
+        choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="ok", tool_calls=None))],
+        usage=None,
+        _request_id=None,
     )
+    completions = FakeCompletions(sdk_response)
     client = OpenAIChatClient(
         api_key="placeholder-test-key",
-        provider="opencode_go",
+        provider="deepseek",
         sdk_client=SimpleNamespace(chat=SimpleNamespace(completions=completions)),
     )
 
-    with pytest.raises(ModelConfigurationError, match="parent live invocation context"):
-        client.complete(
-            model="deepseek-v4-flash",
-            messages=[{"role": "user", "content": "hello"}],
-            tools=[],
-            timeout_seconds=10,
-        )
-    assert completions.requests == []
+    result = client.complete(
+        model="deepseek-v4-flash",
+        messages=[{"role": "user", "content": "hello"}],
+        tools=[],
+        timeout_seconds=10,
+    )
+
+    assert result.text == "ok"
+    assert len(completions.requests) == 1
+    assert "extra_headers" not in completions.request
 
 
 def test_non_opencode_provider_omits_opencode_session_header():

@@ -4,7 +4,12 @@ from typing import Literal
 
 from pydantic import Field
 
-from .characters import CharacterDraftDTO, CharacterGenerationRequestDTO, CombatRoleProfileDTO
+from .characters import (
+    CharacterDraftDTO,
+    CharacterDraftProposalDTO,
+    CharacterGenerationRequestDTO,
+    CombatRoleProfileDTO,
+)
 from .common import PipelineStepDTO, ValidatorResultDTO, WebModel
 
 
@@ -48,10 +53,26 @@ class CharacterValidationResponseDTO(WebModel):
     summary: ValidationSummaryDTO
 
 
+class CharacterDraftProposalValidationRequestDTO(WebModel):
+    request: CharacterGenerationRequestDTO
+    proposal: CharacterDraftProposalDTO
+    confirmation: Literal["I_CONFIRM_PROPOSAL_REVIEW"]
+
+
+class CharacterDraftProposalValidationResponseDTO(WebModel):
+    schema_version: Literal["web-character-draft-proposal-validation/0.1"]
+    status: Literal["REVIEW_REQUIRED", "VALIDATED"]
+    missing_fields: list[str] = Field(default_factory=list)
+    draft: CharacterDraftDTO | None = None
+    validation: CharacterValidationResponseDTO | None = None
+
+
 __all__ = [
     "CanonValidationDTO",
     "CanonValidationSummaryDTO",
     "CharacterValidationRequestDTO",
     "CharacterValidationResponseDTO",
+    "CharacterDraftProposalValidationRequestDTO",
+    "CharacterDraftProposalValidationResponseDTO",
     "ValidationSummaryDTO",
 ]

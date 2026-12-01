@@ -26,5 +26,5 @@ test("unknown mechanic vocabulary falls back without throwing", () => {
 });
 
 test("primary navigation uses the Chinese planner-facing labels", () => {
-  assert.deepEqual(PRIMARY_NAVIGATION.map((item) => item.label), ["角色设计台", "已保存角色", "世界观资料", "角色资料库", "技能设计台"]);
+  assert.deepEqual(PRIMARY_NAVIGATION.map((item) => item.label), ["角色设计台", "美术资产 / Art Assets", "已保存角色", "世界观资料", "角色资料库", "技能设计台"]);
 });

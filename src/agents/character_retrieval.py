@@ -22,7 +22,7 @@ class CharacterRetrievalPlan:
     requires_model_planning: bool
 
 
-_DIRECT_KIND_ORDER = ("faction", "lore", "character", "story")
+_DIRECT_KIND_ORDER = ("faction", "lore", "character", "protagonist", "story")
 _REQUEST_FIELDS = (
     "brief",
     "hard_constraints",
@@ -33,7 +33,7 @@ _REQUEST_FIELDS = (
 
 _STABLE_ID_PATTERN = re.compile(
     r"(?<![A-Za-z0-9_.:-])"
-    r"(?P<source_id>(?:faction|lore|char|story|case|incident)_"
+    r"(?P<source_id>player_defined_protagonist|(?:faction|lore|char|story|case|incident)_"
     r"[-A-Za-z0-9_.:]+)"
     r"(?![A-Za-z0-9_.:-])"
 )
@@ -188,6 +188,7 @@ _DIRECT_TOOL_SPECS: dict[str, tuple[str, str]] = {
     "faction": ("get_faction", "faction_id"),
     "lore": ("get_lore", "lore_id"),
     "character": ("get_character", "character_id"),
+    "protagonist": ("get_player_protagonist", "protagonist_id"),
     "story": ("get_story_context", "context_id"),
 }
 
@@ -243,6 +244,9 @@ def build_character_retrieval_plan(
         "faction": _has_any_term(request_text, _FACTION_TERMS),
         "lore": _has_any_term(request_text, _LORE_TERMS),
         "character": _has_character_intent(request_text),
+        # The protagonist is a single direct source rather than a searchable
+        # category; its stable aliases were resolved above.
+        "protagonist": bool(direct_sources["protagonist"]),
         "story": _has_any_term(request_text, _STORY_TERMS),
     }
     explicitly_original = _is_explicitly_original(request_text)
@@ -318,6 +322,8 @@ def _kind_from_source_id(source_id: str) -> str | None:
         return "lore"
     if source_id.startswith("char_"):
         return "character"
+    if source_id == "player_defined_protagonist":
+        return "protagonist"
     if source_id.startswith(("story_", "case_", "incident_")):
         return "story"
     return None
@@ -340,6 +346,8 @@ def _normalize_source_type(source_type: str) -> str | None:
         return "lore"
     if normalized in {"character", "characters", "char", "npc", "npcs"}:
         return "character"
+    if normalized in {"player_protagonist", "protagonist", "player_character"}:
+        return "protagonist"
     if normalized in {
         "story",
         "stories",

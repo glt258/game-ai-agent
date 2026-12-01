@@ -1,0 +1,551 @@
+.page {
+  width: min(100%, 1680px);
+  margin: 0 auto;
+  padding: clamp(20px, 3vw, 42px);
+}
+
+.pageHeader {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 28px;
+  margin-bottom: 24px;
+  padding: 27px 30px;
+  border: 1px solid var(--border);
+  border-radius: 15px;
+  background:
+    radial-gradient(circle at 91% 12%, var(--accent-soft), transparent 33%),
+    linear-gradient(125deg, var(--panel), var(--panel-raised));
+}
+
+.eyebrow {
+  margin: 0 0 7px;
+  color: var(--accent-strong);
+  font-size: 10px;
+  font-weight: 760;
+  letter-spacing: .14em;
+}
+
+.pageHeader h1,
+.characterHeading h2 {
+  margin: 0;
+  color: var(--text);
+  font-size: clamp(27px, 3vw, 38px);
+  line-height: 1.16;
+  letter-spacing: -.035em;
+}
+
+.pageHeader > div:first-child > p:last-child {
+  max-width: 720px;
+  margin: 10px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.headerActions,
+.characterActions,
+.heroActions,
+.toolbarControls,
+.dialogActions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.pendingCounter {
+  display: grid;
+  grid-template-columns: auto auto auto;
+  align-items: baseline;
+  gap: 5px;
+  padding: 9px 12px;
+  border: 1px solid var(--warning-border);
+  border-radius: 9px;
+  color: var(--warning);
+  background: var(--warning-bg);
+  white-space: nowrap;
+}
+
+.pendingCounter span,
+.pendingCounter small { font-size: 11px; }
+.pendingCounter strong { font-size: 18px; }
+
+.primaryButton,
+.secondaryButton,
+.quietButton,
+.deleteAction,
+.textAction,
+.iconButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 36px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  font-size: 11px;
+  font-weight: 680;
+  line-height: 1.3;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: border-color .16s ease, background .16s ease, transform .16s ease;
+}
+
+.primaryButton {
+  border-color: var(--accent);
+  color: var(--on-accent);
+  background: var(--accent);
+}
+
+.primaryButton:hover { background: var(--accent-strong); border-color: var(--accent-strong); }
+.primaryButton:disabled { opacity: .55; cursor: not-allowed; }
+
+.secondaryButton {
+  border-color: var(--accent-border);
+  color: var(--accent-strong);
+  background: var(--accent-soft);
+}
+
+.secondaryButton:hover { background: var(--panel-raised); }
+
+.quietButton {
+  border-color: var(--border);
+  color: var(--text);
+  background: var(--panel);
+}
+
+.quietButton:hover { border-color: var(--accent-border); background: var(--accent-soft); }
+
+.deleteAction {
+  border-color: transparent;
+  color: var(--danger);
+  background: transparent;
+}
+
+.deleteAction:hover { border-color: var(--danger-border); background: var(--danger-soft); }
+
+.textAction {
+  min-height: 28px;
+  padding: 0 7px;
+  color: var(--accent-strong);
+  background: transparent;
+}
+
+.textAction:hover { background: var(--accent-soft); }
+
+.iconButton {
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border-color: var(--border);
+  color: var(--text);
+  background: var(--panel);
+  font-size: 24px;
+  font-weight: 400;
+}
+
+.workspace {
+  display: grid;
+  grid-template-columns: minmax(248px, 305px) minmax(0, 1fr);
+  align-items: start;
+  gap: 19px;
+}
+
+.rolePanel,
+.assetPanel {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 13px;
+  background: var(--panel);
+}
+
+.rolePanel {
+  position: sticky;
+  top: 16px;
+  padding: 15px;
+}
+
+.rolePanelHeading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 13px;
+}
+
+.rolePanelHeading > div { display: flex; align-items: baseline; gap: 8px; }
+.rolePanelHeading > div > span { color: var(--text); font-size: 13px; font-weight: 760; }
+.rolePanelHeading > div > strong { color: var(--accent-strong); font-size: 12px; }
+.rolePanelHint { color: var(--muted); font-size: 9px; }
+
+.searchField input,
+.field input,
+.field select,
+.field textarea,
+.typeFilter select,
+.notesDialog textarea,
+.feedbackEditor textarea {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+  background: var(--panel);
+  font: inherit;
+}
+
+.searchField input {
+  height: 39px;
+  padding: 0 11px;
+  font-size: 12px;
+}
+
+.searchField input::placeholder,
+.field input::placeholder,
+.field textarea::placeholder { color: var(--muted); }
+
+.roleFilters {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+  margin: 10px 0 9px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--panel-raised);
+}
+
+.roleFilters button {
+  min-height: 29px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--muted);
+  background: transparent;
+  font-size: 10px;
+}
+
+.roleFilters button[aria-pressed="true"] {
+  color: var(--text);
+  background: var(--panel);
+  box-shadow: 0 1px 3px var(--shadow);
+  font-weight: 720;
+}
+
+.roleList { display: grid; max-height: min(66vh, 760px); gap: 4px; overflow-y: auto; }
+
+.roleItem {
+  display: grid;
+  grid-template-columns: 43px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 62px;
+  padding: 7px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  color: var(--text);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.roleItem:hover { border-color: var(--border); background: var(--panel-raised); }
+.roleItem[data-selected="true"] { border-color: var(--accent-border); background: var(--accent-soft); }
+
+.roleThumb {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 43px;
+  height: 49px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  color: var(--accent-strong);
+  background:
+    linear-gradient(45deg, var(--panel-muted) 25%, transparent 25%, transparent 75%, var(--panel-muted) 75%),
+    linear-gradient(45deg, var(--panel-muted) 25%, var(--panel) 25%, var(--panel) 75%, var(--panel-muted) 75%);
+  background-position: 0 0, 6px 6px;
+  background-size: 12px 12px;
+  font-size: 16px;
+  font-weight: 760;
+}
+
+.roleThumb img { width: 100%; height: 100%; object-fit: contain; }
+.roleText { display: grid; min-width: 0; gap: 4px; }
+.roleText strong { overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.roleText small { color: var(--muted); font-size: 9px; line-height: 1.4; }
+
+.pendingDot {
+  display: grid;
+  place-items: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 12px;
+  color: var(--warning);
+  background: var(--warning-bg);
+  font-size: 10px;
+  font-weight: 750;
+}
+
+.rolePanelFootnote {
+  margin: 13px 2px 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 9px;
+  line-height: 1.55;
+}
+
+.sideState,
+.panelState {
+  padding: 24px 12px;
+  color: var(--muted);
+  font-size: 12px;
+  text-align: center;
+}
+
+.assetPanel { padding: clamp(16px, 2.2vw, 28px); }
+
+.characterHeading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 20px;
+  margin-bottom: 18px;
+}
+
+.characterHeading .eyebrow { margin-bottom: 5px; }
+.characterHeading h2 { font-size: clamp(23px, 2.6vw, 30px); }
+.characterHeading > div:first-child > p:last-child { margin: 6px 0 0; color: var(--muted); font-size: 11px; line-height: 1.55; }
+.characterActions { flex-wrap: wrap; justify-content: flex-end; }
+
+.heroPortrait {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(190px, 255px) minmax(0, 1fr);
+  align-items: center;
+  gap: clamp(18px, 3vw, 38px);
+  min-height: 250px;
+  margin-bottom: 22px;
+  padding: 17px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: linear-gradient(140deg, var(--panel-raised), var(--panel));
+}
+
+.heroImage {
+  height: 270px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background:
+    linear-gradient(45deg, var(--panel-muted) 25%, transparent 25%, transparent 75%, var(--panel-muted) 75%),
+    linear-gradient(45deg, var(--panel-muted) 25%, var(--panel) 25%, var(--panel) 75%, var(--panel-muted) 75%);
+  background-position: 0 0, 12px 12px;
+  background-size: 24px 24px;
+}
+
+.heroImage .imageCanvas { height: 100%; border: 0; border-radius: 0; }
+
+.imageCanvas {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  min-height: 100%;
+  padding: 8px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background:
+    linear-gradient(45deg, var(--panel-muted) 25%, transparent 25%, transparent 75%, var(--panel-muted) 75%),
+    linear-gradient(45deg, var(--panel-muted) 25%, var(--panel) 25%, var(--panel) 75%, var(--panel-muted) 75%);
+  background-position: 0 0, 10px 10px;
+  background-size: 20px 20px;
+  cursor: zoom-in;
+}
+
+.imageCanvas img { display: block; max-width: 100%; max-height: 100%; object-fit: contain; }
+.zoomHint { position: absolute; right: 7px; bottom: 7px; padding: 4px 7px; border-radius: 5px; color: white; background: rgb(0 0 0 / 58%); font-size: 9px; opacity: 0; transition: opacity .14s ease; }
+.imageCanvas:hover .zoomHint, .imageCanvas:focus-visible .zoomHint { opacity: 1; }
+
+.placeholder,
+.placeholderCompact {
+  display: grid;
+  place-items: center;
+  align-content: center;
+  gap: 9px;
+  width: 100%;
+  height: 100%;
+  color: var(--muted);
+  background: linear-gradient(150deg, var(--panel), var(--panel-raised));
+}
+
+.placeholder > span { display: grid; place-items: center; width: 59px; height: 59px; border: 1px solid var(--border-strong); border-radius: 50%; color: var(--accent-strong); font-size: 26px; font-weight: 650; }
+.placeholder strong { font-size: 11px; }
+.placeholderCompact { gap: 5px; border: 1px dashed var(--border-strong); border-radius: 8px; font-size: 10px; }
+.placeholderCompact > span { color: var(--accent-strong); font-size: 19px; }
+
+.heroPortraitInfo { min-width: 0; padding: 10px 90px 10px 0; }
+.heroPortraitInfo h3 { margin: 4px 0 7px; color: var(--text); font-size: clamp(18px, 2vw, 25px); }
+.heroPortraitInfo > p:not(.eyebrow) { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.6; }
+.heroActions { margin-top: 18px; flex-wrap: wrap; }
+.heroStatus { position: absolute; top: 16px; right: 16px; padding: 6px 9px; border: 1px solid var(--success-border); border-radius: 7px; color: var(--success); background: var(--success-bg); font-size: 10px; font-weight: 700; }
+
+.assetToolbar {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 14px;
+  margin: 0 0 13px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.assetToolbar h3 { margin: 0; color: var(--text); font-size: 16px; }
+.assetToolbar > div:first-child > span { display: block; margin-top: 4px; color: var(--muted); font-size: 10px; }
+.toolbarControls { flex-wrap: wrap; justify-content: flex-end; }
+.typeFilter { display: grid; grid-template-columns: auto minmax(120px, 180px); align-items: center; gap: 7px; color: var(--muted); font-size: 10px; }
+.typeFilter select { height: 35px; padding: 0 9px; font-size: 10px; }
+
+.errorBanner,
+.successBanner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 10px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--danger-border);
+  border-radius: 8px;
+  color: var(--danger);
+  background: var(--danger-bg);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.successBanner { border-color: var(--success-border); color: var(--success); background: var(--success-bg); }
+.errorBanner button, .successBanner button { border: 0; color: inherit; background: transparent; font-size: 18px; }
+
+.assetGrid { display: grid; gap: 16px; }
+.assetSeries { min-width: 0; padding: 14px; border: 1px solid var(--border); border-radius: 11px; background: var(--panel); }
+.seriesHeading { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 11px; }
+.seriesHeading > div > span { color: var(--accent-strong); font-size: 9px; font-weight: 750; letter-spacing: .05em; }
+.seriesHeading h3 { margin: 3px 0 0; color: var(--text); font-size: 14px; }
+.versionGrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 290px), 1fr)); gap: 11px; }
+
+.versionCard { min-width: 0; overflow: hidden; border: 1px solid var(--border); border-radius: 9px; background: var(--panel); }
+.versionImageWrap { position: relative; height: 245px; padding: 7px; background: var(--panel-raised); }
+.versionImageWrap .imageCanvas { height: 100%; }
+.mainPortraitBadge { position: absolute; top: 13px; left: 13px; padding: 5px 7px; border: 1px solid var(--success-border); border-radius: 6px; color: var(--success); background: var(--success-bg); font-size: 9px; font-weight: 740; }
+.versionBody { padding: 11px; }
+.versionHeading { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.versionHeading h3 { max-width: 215px; margin: 3px 0 0; overflow: hidden; color: var(--text); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.versionNumber { color: var(--accent-strong); font-size: 9px; font-weight: 760; letter-spacing: .08em; }
+.statusBadge { flex: 0 0 auto; padding: 4px 7px; border: 1px solid var(--border); border-radius: 12px; font-size: 9px; font-weight: 720; }
+.statusPending { border-color: var(--warning-border); color: var(--warning); background: var(--warning-bg); }
+.statusAdopted { border-color: var(--success-border); color: var(--success); background: var(--success-bg); }
+.statusRevision { border-color: var(--info-border); color: var(--info); background: var(--info-bg); }
+.statusDeprecated { border-color: var(--danger-border); color: var(--danger); background: var(--danger-bg); }
+.statusArchived { color: var(--muted); background: var(--panel-raised); }
+.assetTypeLine { margin: 5px 0; color: var(--accent-strong); font-size: 9px; }
+.imageMeta { margin: 0 0 7px; color: var(--muted); font-size: 9px; line-height: 1.45; overflow-wrap: anywhere; }
+.metadataLine { display: flex; gap: 6px; margin: 4px 0; color: var(--text); font-size: 9px; line-height: 1.45; }
+.metadataLine span { flex: 0 0 auto; color: var(--muted); }
+.noteText { margin: 7px 0; padding: 7px 8px; border-left: 2px solid var(--accent-border); color: var(--text); background: var(--accent-soft); font-size: 10px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.reviewText { margin: 7px 0; color: var(--warning); font-size: 10px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.reviewText span { font-weight: 750; }
+.versionTools { display: flex; flex-wrap: wrap; align-items: center; gap: 1px 4px; margin: 8px 0; padding: 5px 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+.compareCheckbox { display: inline-flex; align-items: center; gap: 5px; padding: 0 5px; color: var(--muted); font-size: 9px; }
+.compareCheckbox input { accent-color: var(--accent); }
+.reviewActions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.reviewActions .primaryButton, .reviewActions .quietButton, .reviewActions .deleteAction { min-height: 29px; padding: 0 7px; font-size: 9px; }
+.currentLabel { color: var(--success); font-size: 9px; font-weight: 740; }
+.feedbackEditor { display: grid; gap: 8px; margin: 8px 0; padding: 9px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel-raised); }
+.feedbackEditor label { display: grid; gap: 5px; color: var(--muted); font-size: 9px; }
+.feedbackEditor textarea { min-height: 68px; padding: 7px; resize: vertical; font-size: 10px; }
+.feedbackEditor > div { display: flex; justify-content: flex-end; gap: 6px; }
+
+.emptyAssets { display: grid; justify-items: center; padding: 44px 20px; border: 1px dashed var(--border-strong); border-radius: 12px; text-align: center; background: linear-gradient(135deg, var(--panel), var(--panel-raised)); }
+.emptyMark { display: grid; place-items: center; width: 58px; height: 58px; border: 1px solid var(--accent-border); border-radius: 50%; color: var(--accent-strong); font-size: 29px; }
+.emptyAssets h3 { margin: 14px 0 5px; color: var(--text); font-size: 15px; }
+.emptyAssets p { max-width: 420px; margin: 0 0 16px; color: var(--muted); font-size: 11px; line-height: 1.6; }
+
+.overlay { position: fixed; inset: 0; z-index: 1000; display: grid; place-items: center; padding: 20px; background: var(--overlay); backdrop-filter: blur(5px); }
+.uploadDialog, .notesDialog, .compareDialog { width: min(100%, 820px); max-height: min(92vh, 1000px); overflow: auto; padding: 22px; border: 1px solid var(--border); border-radius: 14px; background: var(--panel); box-shadow: 0 22px 70px var(--shadow); }
+.notesDialog { width: min(100%, 620px); }
+.compareDialog { width: min(100%, 1100px); }
+.dialogHeading { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; margin-bottom: 18px; }
+.dialogHeading h2 { margin: 0; color: var(--text); font-size: 20px; line-height: 1.3; }
+.dialogHeading p:not(.eyebrow) { margin: 6px 0 0; color: var(--muted); font-size: 11px; line-height: 1.6; }
+.uploadForm { display: grid; gap: 15px; }
+.uploadFields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.field { display: grid; min-width: 0; gap: 6px; color: var(--text); font-size: 10px; font-weight: 680; }
+.field > span { display: flex; align-items: center; gap: 6px; }
+.field b { color: var(--danger); font-size: 9px; }
+.field small { color: var(--muted); font-weight: 450; }
+.field input, .field select { height: 38px; padding: 0 10px; font-size: 11px; font-weight: 450; }
+.field textarea { min-height: 70px; padding: 9px 10px; resize: vertical; font-size: 11px; font-weight: 450; line-height: 1.5; }
+.fullField { grid-column: 1 / -1; }
+.readonlyField { display: grid; align-content: center; gap: 5px; min-height: 54px; padding: 7px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel-raised); }
+.readonlyField span { color: var(--muted); font-size: 9px; }
+.readonlyField strong { color: var(--text); font-size: 11px; }
+.dropZone { display: grid; min-height: 228px; border: 1px dashed var(--border-strong); border-radius: 10px; background: var(--panel-raised); outline-offset: 3px; }
+.dropPrompt { display: grid; justify-items: center; align-content: center; gap: 8px; padding: 20px; text-align: center; }
+.uploadGlyph { display: grid; place-items: center; width: 43px; height: 43px; border: 1px solid var(--accent-border); border-radius: 50%; color: var(--accent-strong); font-size: 23px; }
+.dropPrompt strong { color: var(--text); font-size: 12px; }
+.dropPrompt > span { color: var(--muted); font-size: 10px; line-height: 1.5; }
+.hiddenInput { display: none; }
+.uploadPreview { display: grid; grid-template-columns: minmax(140px, 210px) minmax(0, 1fr) auto; align-items: center; gap: 13px; min-height: 220px; padding: 12px; }
+.uploadPreviewImage { position: relative; width: 100%; height: 200px; overflow: hidden; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); }
+.fileCaption { display: grid; gap: 6px; min-width: 0; }
+.fileCaption strong { overflow: hidden; color: var(--text); font-size: 11px; text-overflow: ellipsis; }
+.fileCaption span { color: var(--muted); font-size: 10px; }
+.errorMessage { margin: 0; color: var(--danger); font-size: 11px; line-height: 1.5; }
+.dialogActions { justify-content: flex-end; padding-top: 11px; border-top: 1px solid var(--border); }
+
+.compareGrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.compareItem { min-width: 0; padding: 11px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel-raised); }
+.compareImage { position: relative; height: min(55vh, 500px); padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); }
+.compareItem h3 { margin: 10px 0 4px; color: var(--text); font-size: 13px; }
+.compareItem > p:not(.noteText) { margin: 0; color: var(--muted); font-size: 10px; }
+
+.viewerDialog { position: relative; display: grid; place-items: center; width: min(100%, 1250px); height: min(92vh, 1120px); padding: 24px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); }
+.viewerDialog img { max-width: 100%; max-height: calc(100% - 33px); object-fit: contain; }
+.viewerClose { position: absolute; top: 8px; right: 9px; width: 34px; height: 34px; border: 1px solid var(--border); border-radius: 50%; color: var(--text); background: var(--panel); font-size: 21px; }
+.viewerCaption { align-self: end; padding-top: 6px; color: var(--muted); font-size: 10px; }
+.srOnly { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+
+@media (max-width: 980px) {
+  .pageHeader { align-items: flex-start; flex-direction: column; }
+  .workspace { grid-template-columns: minmax(0, 1fr); }
+  .rolePanel { position: static; }
+  .roleList { grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); max-height: 300px; }
+}
+
+@media (max-width: 660px) {
+  .page { padding: 13px; }
+  .pageHeader { padding: 20px; }
+  .headerActions { width: 100%; flex-wrap: wrap; justify-content: space-between; }
+  .workspace { gap: 12px; }
+  .assetPanel { padding: 13px; }
+  .characterHeading { flex-direction: column; }
+  .characterActions { justify-content: flex-start; }
+  .heroPortrait { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .heroImage { width: min(100%, 290px); height: 300px; margin: 0 auto; }
+  .heroPortraitInfo { padding: 4px 0 0; }
+  .heroStatus { top: 10px; right: 10px; }
+  .assetToolbar { align-items: flex-start; flex-direction: column; }
+  .toolbarControls { width: 100%; justify-content: space-between; }
+  .typeFilter { grid-template-columns: auto minmax(120px, 1fr); }
+  .uploadFields { grid-template-columns: minmax(0, 1fr); }
+  .fullField { grid-column: auto; }
+  .uploadPreview { grid-template-columns: minmax(0, 1fr); justify-items: stretch; }
+  .uploadPreview img { height: 190px; }
+  .compareGrid { grid-template-columns: minmax(0, 1fr); }
+  .overlay { padding: 10px; }
+  .uploadDialog, .notesDialog, .compareDialog { padding: 16px; }
+}

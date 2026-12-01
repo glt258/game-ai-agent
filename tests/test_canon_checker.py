@@ -261,7 +261,8 @@ def test_story_role_overreach_fails():
 
 def test_hard_age_constraint_fails():
     draft, request = _case("good")
-    report = CanonChecker().check(replace(draft, age=31), request=request)
+    request = replace(request, hard_constraints=("legal_age_status=adult",))
+    report = CanonChecker().check(replace(draft, legal_age_status="minor"), request=request)
     assert CanonFindingCode.HARD_CONSTRAINT_VIOLATION in _codes(report)
 
 

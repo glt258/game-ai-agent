@@ -136,6 +136,7 @@ def test_workflow_has_gated_cross_platform_matrix_and_installed_smoke() -> None:
         "build",
         "installed-smoke",
         "browser-e2e",
+        "combat-offline-contract",
         "studio-startup-smoke",
         "final-platform-acceptance",
         "ci-success",
@@ -288,6 +289,7 @@ def test_workflow_has_gated_cross_platform_matrix_and_installed_smoke() -> None:
         "build",
         "installed-smoke",
         "browser-e2e",
+        "combat-offline-contract",
         "studio-startup-smoke",
         "final-platform-acceptance",
     }

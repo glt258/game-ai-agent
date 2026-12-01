@@ -1,6 +1,6 @@
 import {expect, test} from "@playwright/test";
 
-test("offline Studio save/open preserves Character Skill and Kit", async ({page}) => {
+test("offline Studio save/open keeps the retired skill editor read-only", async ({page}) => {
   await page.goto("/studio");
   await page.getByRole("button", {name: "加载示例需求"}).click();
   await page.getByRole("button", {name: "生成角色"}).click();
@@ -13,18 +13,10 @@ test("offline Studio save/open preserves Character Skill and Kit", async ({page}
   await page.getByText("查看生成与检查明细").click();
   await expect(page.getByText("修改后的方案检查通过")).toBeVisible();
 
-  await page.getByRole("tab", {name: "技能设计"}).click();
-  await expect(page.getByTestId("character-kit-summary")).toContainText("当前有 0 个技能关联");
-  await page.getByRole("button", {name: "设计技能"}).click();
-  await page.getByLabel("技能定位").selectOption("support");
-  await page.getByRole("region", {name: "技能设计需求"}).getByLabel("设计需求").fill("设计一个保护友方并帮助队友完成现场处置的辅助技能。");
-  await page.getByLabel("技能设计需求").getByText("高级设置", {exact: true}).click();
-  await page.getByLabel("离线示例").selectOption("character_support_skill_v1");
-  await page.getByRole("region", {name: "技能设计需求"}).getByLabel("生成方式").selectOption("offline");
-  await page.getByRole("button", {name: "生成技能"}).click();
-  await expect(page.getByRole("button", {name: "绑定到角色"})).toBeEnabled();
-  await page.getByRole("button", {name: "绑定到角色"}).click();
-  await expect(page.getByTestId("character-kit-summary")).toContainText("当前有 1 个技能关联");
+  await page.getByRole("tab", {name: "历史技能关联"}).click();
+  await expect(page.getByText("单技能设计器已退役")).toBeVisible();
+  await expect(page.getByText("当前角色有 0 项历史关联。")).toBeVisible();
+  await page.getByRole("tab", {name: "角色方案"}).click();
 
   await page.getByRole("button", {name: "保存角色"}).click();
   await expect(page.getByRole("button", {name: "已保存"})).toBeVisible();
@@ -34,8 +26,9 @@ test("offline Studio save/open preserves Character Skill and Kit", async ({page}
   await page.getByRole("article").filter({hasText: "编辑后的辅助角色"}).first().getByRole("link", {name: "Open"}).click();
   await expect(page).toHaveURL(/\/studio\?character=/);
   await expect(page.getByText("角色方案已生成")).toBeVisible();
-  await page.getByRole("tab", {name: "技能设计"}).click();
-  await expect(page.getByTestId("character-kit-summary")).toContainText("当前有 1 个技能关联");
+  await page.getByRole("tab", {name: "历史技能关联"}).click();
+  await expect(page.getByText("单技能设计器已退役")).toBeVisible();
+  await expect(page.getByText("当前角色有 0 项历史关联。")).toBeVisible();
 
   await page.getByRole("tab", {name: "角色方案"}).click();
   await page.getByRole("button", {name: "编辑"}).click();
@@ -48,7 +41,7 @@ test("live Character Studio renders a safe finalization context reason", async (
   await page.route(/\/api\/characters\/generate\/jobs(?:\/.*)?$/, async (route) => {
     if (route.request().method() === "POST") {
       await route.fulfill({status: 202, contentType: "application/json", body: JSON.stringify({
-        schema_version: "web-live-skill-job/0.1",
+        schema_version: "web-live-job/0.2",
         job_id: "e2e-character-context-failure",
         kind: "character_generation",
         status: "PENDING",
@@ -59,7 +52,7 @@ test("live Character Studio renders a safe finalization context reason", async (
       return;
     }
     await route.fulfill({status: 200, contentType: "application/json", body: JSON.stringify({
-      schema_version: "web-live-skill-job/0.1",
+      schema_version: "web-live-job/0.2",
       job_id: "e2e-character-context-failure",
       kind: "character_generation",
       status: "FAILED",
@@ -107,39 +100,22 @@ test("offline Character Studio shows the Chinese planner result and technical de
   await expect(page.getByTestId("character-technical-details")).toContainText("draft_id");
 });
 
-test("offline Skill Playground shows the Chinese planner result and technical details", async ({page}) => {
-  const consoleErrors: string[] = [];
-  page.on("console", (message) => { if (message.type() === "error") consoleErrors.push(message.text()); });
+test("Skills route opens the whole-character Combat Designer V2", async ({page}) => {
   await page.goto("/skills");
-  await expect(page.getByRole("heading", {name: "技能设计台"})).toBeVisible();
-  await page.getByText("高级设置", {exact: true}).click();
-  await page.getByLabel("离线示例").selectOption("generalization_sub_dps_v1");
-  await page.getByRole("button", {name: "生成技能"}).click();
-  await expect(page.getByRole("heading", {name: "Echo Volley"})).toBeVisible();
-  await expect(page.getByTestId("planner-summary")).toContainText("副输出");
-  await expect(page.getByTestId("planner-summary")).toContainText("完成行动");
-  await expect(page.getByTestId("planner-summary")).toContainText("发动追加攻击");
-  await expect(page.getByTestId("planner-summary")).toContainText("敌方");
-  await expect(page.getByTestId("planner-summary")).toContainText("设计检查通过");
-  await page.getByRole("tab", {name: "技术详情"}).click();
-  await expect(page.getByTestId("planner-technical-details")).toContainText("Semantic IR");
-  await expect(page.getByTestId("planner-technical-details")).toContainText("SkillKit");
-  expect(consoleErrors).toEqual([]);
+  await expect(page.getByRole("heading", {name: "战斗技能设计台"})).toBeVisible();
+  await expect(page.getByRole("region", {name: "当前任务"})).toBeVisible();
+  await expect(page.getByRole("button", {name: "新建角色草稿"})).toBeEnabled();
+  const retiredPlayground = await page.request.get("/api/skills/playground/meta");
+  expect(retiredPlayground.status()).toBe(404);
 });
 
-test("offline Skill Playground explains a business failure in planner language", async ({page}) => {
+test("Combat Designer V2 does not expose the retired single-skill editor", async ({page}) => {
   await page.goto("/skills");
-  await page.getByText("高级设置", {exact: true}).click();
-  await page.getByLabel("技能定位").selectOption("sub_dps");
-  await page.getByLabel("技能类型 / 模式").selectOption("active");
-  await page.getByLabel("离线示例").selectOption("generalization_defense_v1");
-  await page.getByRole("button", {name: "生成技能"}).click();
-  await expect(page.getByRole("heading", {name: "Guardian Intercept"})).toBeVisible();
-  await page.getByRole("tab", {name: "设计检查"}).click();
-  await expect(page.getByTestId("planner-checks")).toContainText("设计检查未通过");
-  await expect(page.getByTestId("planner-checks")).toContainText("缺少核心机制");
-  await expect(page.getByTestId("planner-checks")).toContainText("战斗定位与技能效果不匹配");
-  await expect(page.getByTestId("planner-checks")).toContainText("需要重新生成");
+  await expect(page.getByRole("heading", {name: "战斗技能设计台"})).toBeVisible();
+  await expect(page.getByLabel("技能定位")).toHaveCount(0);
+  await expect(page.getByRole("button", {name: "生成技能"})).toHaveCount(0);
+  const retiredCharacterSkill = await page.request.post("/api/characters/skill-design", {data: {}});
+  expect(retiredCharacterSkill.status()).toBe(404);
 });
 
 test("live Character Studio submits and polls a bounded fake job", async ({page}) => {
@@ -152,7 +128,7 @@ test("live Character Studio submits and polls a bounded fake job", async ({page}
   await page.route(/\/api\/characters\/generate\/jobs(?:\/.*)?$/, async (route) => {
     if (route.request().method() === "POST") {
       await route.fulfill({status: 202, contentType: "application/json", body: JSON.stringify({
-        schema_version: "web-live-skill-job/0.1",
+        schema_version: "web-live-job/0.2",
         job_id: "e2e-character-job",
         kind: "character_generation",
         status: "PENDING",
@@ -164,7 +140,7 @@ test("live Character Studio submits and polls a bounded fake job", async ({page}
     }
     pollCount += 1;
     await route.fulfill({status: 200, contentType: "application/json", body: JSON.stringify({
-      schema_version: "web-live-skill-job/0.1",
+      schema_version: "web-live-job/0.2",
       job_id: "e2e-character-job",
       kind: "character_generation",
       status: "SUCCEEDED",
@@ -189,7 +165,7 @@ test("live Character Studio explains a typed provider failure without leaking de
   await page.route(/\/api\/characters\/generate\/jobs(?:\/.*)?$/, async (route) => {
     if (route.request().method() === "POST") {
       await route.fulfill({status: 202, contentType: "application/json", body: JSON.stringify({
-        schema_version: "web-live-skill-job/0.1",
+        schema_version: "web-live-job/0.2",
         job_id: "e2e-character-provider-failure",
         kind: "character_generation",
         status: "PENDING",
@@ -200,7 +176,7 @@ test("live Character Studio explains a typed provider failure without leaking de
       return;
     }
     await route.fulfill({status: 200, contentType: "application/json", body: JSON.stringify({
-      schema_version: "web-live-skill-job/0.1",
+      schema_version: "web-live-job/0.2",
       job_id: "e2e-character-provider-failure",
       kind: "character_generation",
       status: "FAILED",

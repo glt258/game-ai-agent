@@ -126,7 +126,7 @@ def test_model_profile_resolves_to_pro() -> None:
     model = character_model_from_environment(
         environment={
             "NPC_AGENT_MODEL": "live",
-            "NPC_LLM_PROVIDER": "opencode_go",
+            "NPC_LLM_PROVIDER": "deepseek",
             "NPC_LLM_MODEL": "deepseek-v4-pro",
             "NPC_LLM_API_KEY": "placeholder-test-key",
             "NPC_LLM_TRANSPORT": "openai_chat_completions",

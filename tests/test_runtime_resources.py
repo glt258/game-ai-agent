@@ -46,7 +46,7 @@ def test_packaged_resources_match_the_source_checkout() -> None:
     expected = _source_resource_names()
     actual = _traversable_resource_names(data_root())
 
-    assert len(expected) == 69
+    assert len(expected) == 70
     assert actual == expected
     assert data_resource("characters", "characters.yaml").is_file()
     manifest = load_corpus_manifest(
@@ -108,6 +108,7 @@ def test_explicit_filesystem_overrides_remain_supported(tmp_path: Path) -> None:
     data_dir = tmp_path / "data"
     for relative in (
         "characters/characters.yaml",
+        "characters/player_protagonist.yaml",
         "lore/lore.yaml",
         "knowledge/knowledge_rules.yaml",
         "knowledge/condition_scopes.yaml",

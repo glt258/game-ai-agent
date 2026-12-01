@@ -11,6 +11,54 @@ from character_intelligence.character_draft import (
     CHARACTER_DRAFT_CORE_FIELDS,
     CHARACTER_DRAFT_JSON_SCHEMA,
 )
+from character_intelligence.character_edit_proposal_v1 import (
+    CHARACTER_EDIT_PROPOSAL_V1,
+    CharacterEditProposalV1,
+)
+from character_intelligence.combat_mechanic_exploration import (
+    COMBAT_MECHANIC_DIRECTIONS,
+    MechanicDirectionSet,
+)
+from character_intelligence.combat_skillkit_creative_ir import (
+    COMBAT_AUTHORING_NAME_IR_V1,
+    COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2,
+    COMBAT_AUTHORING_SKILL_INTENT_IR_V1,
+    COMBAT_SKILLKIT_AUTHORING_IR_V1,
+    COMBAT_SKILLKIT_CONCEPT_IR_V1,
+    COMBAT_SKILLKIT_CONCEPT_IR_V2,
+    COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1,
+    COMBAT_SKILLKIT_NUMERIC_IR_V1,
+    COMBAT_SKILLKIT_NUMERIC_IR_V2,
+    COMBAT_SKILLKIT_SKILL_IR_V1,
+    COMBAT_SKILLKIT_SKILL_IR_V2,
+    CombatAuthoringNameIRV1,
+    CombatAuthoringNumericIRV1,
+    CombatAuthoringNumericProposalIRV2,
+    CombatAuthoringSkillIntentIRV1,
+    CombatAuthoringSkillIRV1,
+    CombatSkillKitAuthoringIRV1,
+    CombatSkillKitConceptIRV1,
+    CombatSkillKitConceptIRV2,
+    CombatSkillKitMechanicIntentIRV1,
+    CombatSkillKitMechanicIRV1,
+    CombatSkillKitMechanicIRV2,
+    CombatSkillKitNumericIRV1,
+    CombatSkillKitNumericIRV2,
+)
+from character_intelligence.combat_skillkit_mechanism_intent import (
+    COMBAT_SKILLKIT_MECHANISM_INTENT_V1,
+    COMBAT_SKILLKIT_MECHANISM_INTENT_V2,
+    CombatSkillKitMechanismIntentV1,
+    CombatSkillKitMechanismIntentV2,
+)
+from character_intelligence.combat_skillkit_staging import (
+    COMBAT_SKILLKIT_CORE_PROPOSAL_V1,
+    COMBAT_SKILLKIT_NUMERIC_PROPOSAL_V1,
+    CombatSkillKitCoreProposalV1,
+    CombatSkillKitNumericProposalV1,
+)
+from character_intelligence.combat_skillkit_v2 import CombatSkillKitV2
+from character_intelligence.draft_proposal_v1 import CHARACTER_DRAFT_PROPOSAL_V1
 
 
 @dataclass(frozen=True)
@@ -31,6 +79,11 @@ class ResponseContract:
 
 
 TEXT_RESPONSE_CONTRACT = ResponseContract("text", strict=False)
+COMBAT_SKILLKIT_DESIGN_FIRST_MARKDOWN_V1 = "combat_skillkit_design_first_markdown_v1"
+COMBAT_SKILLKIT_DESIGN_FIRST_MARKDOWN_V1_RESPONSE_CONTRACT = ResponseContract(
+    COMBAT_SKILLKIT_DESIGN_FIRST_MARKDOWN_V1,
+    strict=False,
+)
 CHARACTER_AUTHORING_ACTION_FINALIZE_SIGNAL = "FINALIZE"
 CHARACTER_AUTHORING_ACTION_RESPONSE_CONTRACT = ResponseContract(
     "character_authoring_action", strict=False
@@ -40,6 +93,14 @@ CHARACTER_DESIGN_PLAN_RESPONSE_CONTRACT = ResponseContract(
 )
 CHARACTER_PLANNER_PROPOSAL_RESPONSE_CONTRACT = ResponseContract(
     "character_planner_proposal", strict=True
+)
+CHARACTER_DRAFT_PROPOSAL_V1_RESPONSE_CONTRACT = ResponseContract(
+    CHARACTER_DRAFT_PROPOSAL_V1, strict=True
+)
+CHARACTER_EDIT_PROPOSAL_V1_RESPONSE_CONTRACT = ResponseContract(
+    CHARACTER_EDIT_PROPOSAL_V1,
+    strict=True,
+    json_schema=CharacterEditProposalV1.model_json_schema(),
 )
 
 CHARACTER_CONCEPT_SEED_JSON_SCHEMA: Mapping[str, Any] = {
@@ -606,6 +667,93 @@ CHARACTER_DRAFT_RESPONSE_CONTRACT = ResponseContract(
 CHARACTER_SKILL_KIT_RESPONSE_CONTRACT = ResponseContract(
     "character_skill_kit", strict=True, json_schema=CHARACTER_SKILL_KIT_JSON_SCHEMA
 )
+_COMBAT_SKILLKIT_V2_AI_SCHEMA = CombatSkillKitV2.model_json_schema()
+# WHY: The domain model defaults a missing version when it reads legacy saved
+# kits. New AI proposals must identify their version explicitly at the boundary.
+_COMBAT_SKILLKIT_V2_AI_SCHEMA["required"] = list(
+    dict.fromkeys([*_COMBAT_SKILLKIT_V2_AI_SCHEMA.get("required", []), "schema_version"])
+)
+COMBAT_SKILLKIT_V2_RESPONSE_CONTRACT = ResponseContract(
+    "combat_skillkit_v2", strict=True, json_schema=_COMBAT_SKILLKIT_V2_AI_SCHEMA
+)
+COMBAT_SKILLKIT_CORE_PROPOSAL_RESPONSE_CONTRACT = ResponseContract(
+    COMBAT_SKILLKIT_CORE_PROPOSAL_V1,
+    strict=True,
+    json_schema=CombatSkillKitCoreProposalV1.model_json_schema(),
+)
+COMBAT_SKILLKIT_NUMERIC_PROPOSAL_RESPONSE_CONTRACT = ResponseContract(
+    COMBAT_SKILLKIT_NUMERIC_PROPOSAL_V1,
+    strict=True,
+    json_schema=CombatSkillKitNumericProposalV1.model_json_schema(),
+)
+COMBAT_SKILLKIT_CONCEPT_IR_RESPONSE_CONTRACT = ResponseContract(
+    COMBAT_SKILLKIT_CONCEPT_IR_V1,
+    strict=True,
+    json_schema=CombatSkillKitConceptIRV1.model_json_schema(),
+)
+COMBAT_SKILLKIT_SKILL_IR_RESPONSE_CONTRACT = ResponseContract(
+    COMBAT_SKILLKIT_SKILL_IR_V1,
+    strict=True,
+    json_schema=CombatSkillKitMechanicIRV1.model_json_schema(),
+)
+COMBAT_SKILLKIT_CONCEPT_IR_V2_RESPONSE_CONTRACT = ResponseContract(
+    COMBAT_SKILLKIT_CONCEPT_IR_V2,
+    strict=True,
+    json_schema=CombatSkillKitConceptIRV2.model_json_schema(),
+)
+_COMBAT_MECHANIC_DIRECTIONS_AI_SCHEMA = MechanicDirectionSet.model_json_schema()
+# WHY: directions are a generation proposal, so the provider must state the
+# version explicitly instead of relying on the model default.
+_COMBAT_MECHANIC_DIRECTIONS_AI_SCHEMA["required"] = list(
+    dict.fromkeys(
+        [*_COMBAT_MECHANIC_DIRECTIONS_AI_SCHEMA.get("required", []), "schema_version"]
+    )
+)
+COMBAT_MECHANIC_DIRECTIONS_RESPONSE_CONTRACT = ResponseContract(
+    COMBAT_MECHANIC_DIRECTIONS,
+    strict=True,
+    json_schema=_COMBAT_MECHANIC_DIRECTIONS_AI_SCHEMA,
+)
+COMBAT_SKILLKIT_SKILL_IR_V2_RESPONSE_CONTRACT = ResponseContract(
+    COMBAT_SKILLKIT_SKILL_IR_V2,
+    strict=True,
+    json_schema=CombatSkillKitMechanicIRV2.model_json_schema(),
+)
+COMBAT_SKILLKIT_AUTHORING_IR_V1_RESPONSE_CONTRACT = ResponseContract(
+    COMBAT_SKILLKIT_AUTHORING_IR_V1,
+    strict=True,
+    json_schema=CombatSkillKitAuthoringIRV1.model_json_schema(),
+)
+COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1_RESPONSE_CONTRACT = ResponseContract(
+    COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1,
+    strict=True,
+    json_schema=CombatSkillKitMechanicIntentIRV1.model_json_schema(),
+)
+COMBAT_SKILLKIT_MECHANISM_INTENT_V1_RESPONSE_CONTRACT = ResponseContract(
+    COMBAT_SKILLKIT_MECHANISM_INTENT_V1,
+    strict=True,
+    json_schema=CombatSkillKitMechanismIntentV1.model_json_schema(),
+)
+COMBAT_SKILLKIT_MECHANISM_INTENT_V2_RESPONSE_CONTRACT = ResponseContract(
+    COMBAT_SKILLKIT_MECHANISM_INTENT_V2,
+    strict=True,
+    json_schema=CombatSkillKitMechanismIntentV2.model_json_schema(),
+)
+COMBAT_AUTHORING_SKILL_INTENT_IR_V1_RESPONSE_CONTRACT = ResponseContract(
+    COMBAT_AUTHORING_SKILL_INTENT_IR_V1,
+    strict=True,
+    json_schema=CombatAuthoringSkillIntentIRV1.model_json_schema(),
+)
+COMBAT_SKILLKIT_NUMERIC_IR_RESPONSE_CONTRACT = ResponseContract(
+    COMBAT_SKILLKIT_NUMERIC_IR_V1,
+    strict=True,
+    json_schema=CombatSkillKitNumericIRV1.model_json_schema(),
+)
+COMBAT_SKILLKIT_NUMERIC_IR_V2_RESPONSE_CONTRACT = ResponseContract(
+    COMBAT_SKILLKIT_NUMERIC_IR_V2,
+    strict=True,
+    json_schema=CombatSkillKitNumericIRV2.model_json_schema(),
+)
 GROUNDED_RESPONSE_CONTRACT = ResponseContract(
     "grounded_response", strict=True, json_schema=GROUNDED_RESPONSE_JSON_SCHEMA
 )
@@ -615,6 +763,46 @@ HYBRID_SEMANTIC_IR_RESPONSE_CONTRACT = ResponseContract(
 
 
 def response_contract_for(response_format: str) -> ResponseContract:
+    if response_format == COMBAT_AUTHORING_NAME_IR_V1:
+        schema = CombatAuthoringNameIRV1.model_json_schema()
+        # Generation requests multiple ideas; parsing retains partial valid
+        # subsets and legacy one-candidate audits without fabricating fillers.
+        schema["$defs"]["CombatAuthoringNameItemV1"]["properties"]["candidates"]["minItems"] = 3
+        return ResponseContract(response_format, strict=True, json_schema=schema)
+    if response_format == "combat_authoring_numeric_ir_v1":
+        return ResponseContract(response_format, strict=True, json_schema=CombatAuthoringNumericIRV1.model_json_schema())
+    if response_format == COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2:
+        return ResponseContract(response_format, strict=True, json_schema=CombatAuthoringNumericProposalIRV2.model_json_schema())
+    if response_format == "combat_authoring_skill_ir_v1":
+        return ResponseContract(response_format, strict=True, json_schema=CombatAuthoringSkillIRV1.model_json_schema())
+    if response_format == COMBAT_AUTHORING_SKILL_INTENT_IR_V1:
+        return COMBAT_AUTHORING_SKILL_INTENT_IR_V1_RESPONSE_CONTRACT
+    if response_format == COMBAT_SKILLKIT_AUTHORING_IR_V1:
+        return COMBAT_SKILLKIT_AUTHORING_IR_V1_RESPONSE_CONTRACT
+    if response_format == COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1:
+        return COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1_RESPONSE_CONTRACT
+    if response_format == COMBAT_SKILLKIT_MECHANISM_INTENT_V1:
+        return COMBAT_SKILLKIT_MECHANISM_INTENT_V1_RESPONSE_CONTRACT
+    if response_format == COMBAT_SKILLKIT_MECHANISM_INTENT_V2:
+        return COMBAT_SKILLKIT_MECHANISM_INTENT_V2_RESPONSE_CONTRACT
+    if response_format == COMBAT_SKILLKIT_CONCEPT_IR_V2:
+        return COMBAT_SKILLKIT_CONCEPT_IR_V2_RESPONSE_CONTRACT
+    if response_format == COMBAT_MECHANIC_DIRECTIONS:
+        return COMBAT_MECHANIC_DIRECTIONS_RESPONSE_CONTRACT
+    if response_format == COMBAT_SKILLKIT_SKILL_IR_V2:
+        return COMBAT_SKILLKIT_SKILL_IR_V2_RESPONSE_CONTRACT
+    if response_format == COMBAT_SKILLKIT_CONCEPT_IR_V1:
+        return COMBAT_SKILLKIT_CONCEPT_IR_RESPONSE_CONTRACT
+    if response_format == COMBAT_SKILLKIT_SKILL_IR_V1:
+        return COMBAT_SKILLKIT_SKILL_IR_RESPONSE_CONTRACT
+    if response_format == COMBAT_SKILLKIT_NUMERIC_IR_V1:
+        return COMBAT_SKILLKIT_NUMERIC_IR_RESPONSE_CONTRACT
+    if response_format == COMBAT_SKILLKIT_NUMERIC_IR_V2:
+        return COMBAT_SKILLKIT_NUMERIC_IR_V2_RESPONSE_CONTRACT
+    if response_format == CHARACTER_DRAFT_PROPOSAL_V1:
+        return CHARACTER_DRAFT_PROPOSAL_V1_RESPONSE_CONTRACT
+    if response_format == CHARACTER_EDIT_PROPOSAL_V1:
+        return CHARACTER_EDIT_PROPOSAL_V1_RESPONSE_CONTRACT
     if response_format == "character_draft":
         return CHARACTER_DRAFT_RESPONSE_CONTRACT
     if response_format == "character_design_plan":
@@ -627,8 +815,16 @@ def response_contract_for(response_format: str) -> ResponseContract:
         return CHARACTER_CONCEPT_SELECTION_RESPONSE_CONTRACT
     if response_format == "character_skill_kit":
         return CHARACTER_SKILL_KIT_RESPONSE_CONTRACT
+    if response_format == "combat_skillkit_v2":
+        return COMBAT_SKILLKIT_V2_RESPONSE_CONTRACT
+    if response_format == COMBAT_SKILLKIT_CORE_PROPOSAL_V1:
+        return COMBAT_SKILLKIT_CORE_PROPOSAL_RESPONSE_CONTRACT
+    if response_format == COMBAT_SKILLKIT_NUMERIC_PROPOSAL_V1:
+        return COMBAT_SKILLKIT_NUMERIC_PROPOSAL_RESPONSE_CONTRACT
     if response_format == "character_authoring_action":
         return CHARACTER_AUTHORING_ACTION_RESPONSE_CONTRACT
+    if response_format == COMBAT_SKILLKIT_DESIGN_FIRST_MARKDOWN_V1:
+        return COMBAT_SKILLKIT_DESIGN_FIRST_MARKDOWN_V1_RESPONSE_CONTRACT
     if response_format == "grounded_response":
         return GROUNDED_RESPONSE_CONTRACT
     if response_format == "hybrid_semantic_ir":
@@ -644,8 +840,7 @@ def character_draft_root_example() -> dict[str, Any]:
         "status": "draft",
         "name": "Candidate Name",
         "canonical_character_id": None,
-        "age": None,
-        "age_range": None,
+        "legal_age_status": "unknown",
         "gender": None,
         "faction_id": None,
         "combat_role_profile": {"primary_role": None, "secondary_roles": []},
@@ -658,6 +853,11 @@ def character_draft_root_example() -> dict[str, Any]:
             result[name] = values[name]
         elif schema.get("type") == "array":
             result[name] = []
+        elif any(
+            isinstance(branch, Mapping) and branch.get("type") == "null"
+            for branch in schema.get("anyOf", ())
+        ):
+            result[name] = None
         else:
             result[name] = ""
     return result
@@ -682,7 +882,8 @@ def character_draft_prompt_contract() -> str:
         "a Canon source merely to complete the shape.\n"
         "4. Return the complete root object only after checking the required "
         "field list. The nested combat_role_profile is authoritative; "
-        "do not emit any flat combat-role field."
+        "do not emit any flat combat-role field. Use legal_age_status only "
+        "with the values minor, adult, or unknown."
     )
 
 
@@ -691,6 +892,8 @@ __all__ = [
     "CHARACTER_SKILL_KIT_JSON_SCHEMA",
     "CHARACTER_DRAFT_CORE_FIELDS",
     "CHARACTER_DRAFT_RESPONSE_CONTRACT",
+    "CHARACTER_DRAFT_PROPOSAL_V1_RESPONSE_CONTRACT",
+    "CHARACTER_EDIT_PROPOSAL_V1_RESPONSE_CONTRACT",
     "character_draft_grounding_prompt",
     "character_draft_schema_for_source_ids",
     "CHARACTER_DESIGN_PLAN_RESPONSE_CONTRACT",
@@ -703,6 +906,8 @@ __all__ = [
     "CHARACTER_SKILL_KIT_RESPONSE_CONTRACT",
     "CHARACTER_AUTHORING_ACTION_FINALIZE_SIGNAL",
     "CHARACTER_AUTHORING_ACTION_RESPONSE_CONTRACT",
+    "COMBAT_SKILLKIT_DESIGN_FIRST_MARKDOWN_V1",
+    "COMBAT_SKILLKIT_DESIGN_FIRST_MARKDOWN_V1_RESPONSE_CONTRACT",
     "GROUNDED_RESPONSE_CONTRACT",
     "GROUNDED_RESPONSE_JSON_SCHEMA",
     "HYBRID_SEMANTIC_IR_RESPONSE_CONTRACT",

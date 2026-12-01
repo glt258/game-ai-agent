@@ -15,7 +15,6 @@ from reference_corpus.loader import load_combat_vocabulary
 
 from .schema import (
     CharacterDesignIntent,
-    ExplicitAgeRequirement,
     ExplicitGenderRequirement,
 )
 
@@ -216,48 +215,6 @@ _GENDER_ALIASES = {
     "boy": "男性",
     "boys": "男性",
 }
-
-_APPROXIMATE_AGE_PATTERNS = (
-    re.compile(r"(?P<age>\d{1,3})\s*岁\s*(?:左右|上下|附近|前后)"),
-    re.compile(
-        r"(?:about|around|approximately|roughly)\s*(?P<age>\d{1,3})"
-        r"\s*(?:years?\s*old|yo)?",
-        re.IGNORECASE,
-    ),
-)
-_EXACT_AGE_PATTERNS = (
-    re.compile(r"(?:年龄|年纪)\s*(?:是|为|[:：])?\s*(?P<age>\d{1,3})\s*岁?"),
-    re.compile(r"(?P<age>\d{1,3})\s*岁(?!\s*(?:左右|上下|附近|前后))"),
-    re.compile(r"age\s*(?:is|=|:)\s*(?P<age>\d{1,3})", re.IGNORECASE),
-)
-
-
-def parse_explicit_age_requirement(text: str) -> ExplicitAgeRequirement | None:
-    """Parse one exact or approximate age request without inventing an age."""
-
-    if not isinstance(text, str):
-        raise TypeError("text must be a string")
-    normalized = unicodedata.normalize("NFKC", text)
-    matches: list[tuple[int, int, bool]] = []
-    for pattern in _APPROXIMATE_AGE_PATTERNS:
-        matches.extend((int(item.group("age")), 2, True) for item in pattern.finditer(normalized))
-    for pattern in _EXACT_AGE_PATTERNS:
-        matches.extend((int(item.group("age")), 0, False) for item in pattern.finditer(normalized))
-    if not matches:
-        return None
-    requested_ages = {age for age, _tolerance, _approximate in matches}
-    if len(requested_ages) != 1:
-        raise ValueError("request contains conflicting explicit character ages")
-    preferred_age = next(iter(requested_ages))
-    approximate = any(item[2] for item in matches)
-    tolerance = 2 if approximate else 0
-    return ExplicitAgeRequirement(
-        preferred_age=preferred_age,
-        minimum_age=max(0, preferred_age - tolerance),
-        maximum_age=min(150, preferred_age + tolerance),
-        approximate=approximate,
-    )
-
 
 def _canonical_gender_value(value: str) -> str:
     cleaned = unicodedata.normalize("NFKC", value).strip().strip("\"'“”‘’「」『』")
@@ -491,7 +448,6 @@ class DeterministicCharacterDesignIntentParser:
             _append_once(design_goals, "beginner_friendly")
 
         forbidden = self._parse_forbidden_patterns(text)
-        age_requirement = parse_explicit_age_requirement(text)
         return CharacterDesignIntent(
             role_type=role_type,
             rarity=rarity,
@@ -501,7 +457,6 @@ class DeterministicCharacterDesignIntentParser:
             forbidden_patterns=forbidden,
             element=element,
             raw_request=text,
-            age_requirement=age_requirement,
             combat_role_profile=profile,
             requested_affiliation_id=requested_affiliation_id,
         )

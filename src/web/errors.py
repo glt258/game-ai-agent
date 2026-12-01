@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from typing import Any
 
@@ -22,14 +23,32 @@ from agents.errors import (
     ModelUnavailableError,
 )
 from agents.models import ModelInvocationAudit
+from agents.reliability import ProviderAttemptAuditError, current_generation_phase
 from character_intelligence.draft_errors import CharacterDraftMappingError
+from character_intelligence.planner.character_concept_v2 import CharacterConceptV2Error
+from character_intelligence.planner.character_planner_v2 import CharacterPlannerV1Error
 from persistence.errors import (
+    CharacterDraftProposalNotFoundError,
+    CharacterDraftProposalRevisionConflictError,
     CharacterRevisionConflictError,
     CharacterSkillPersistenceConflictError,
     PersistenceContractUnsupportedError,
     PersistenceIntegrityError,
     PersistenceRecordNotFoundError,
     PersistenceWriteConflictError,
+)
+
+from .generation_diagnostics import (
+    GenerationFailureDiagnostic,
+    ProviderCallStatus,
+    build_generation_failure_diagnostic,
+    log_generation_failure,
+    provider_audit_reference,
+)
+
+_SAFE_REASON_CODE = re.compile(r"[A-Za-z0-9_.:-]{1,96}\Z")
+_SENSITIVE_REASON_TEXT = re.compile(
+    r"(?:authorization|bearer|api[_-]?key|secret|password|token)", re.IGNORECASE
 )
 
 
@@ -47,6 +66,7 @@ class WebApplicationError(Exception):
         details: dict[str, Any] | None = None,
         model_invocations: Sequence[ModelInvocationAudit] = (),
         context_failure_reason: str | None = None,
+        failure_diagnostic: GenerationFailureDiagnostic | None = None,
     ) -> None:
         super().__init__()
         self.code = code
@@ -57,6 +77,7 @@ class WebApplicationError(Exception):
         self.details = dict(details or {})
         self.model_invocations = tuple(model_invocations)
         self.context_failure_reason = context_failure_reason
+        self.failure_diagnostic = failure_diagnostic
 
 
 def model_invocations_from_error(error: BaseException) -> tuple[ModelInvocationAudit, ...]:
@@ -137,10 +158,78 @@ def _action_termination_details(error: BaseException) -> dict[str, Any]:
 
 
 def map_generation_exception(error: BaseException) -> WebApplicationError:
+    """Map a generation failure and retain a safe, content-free diagnostic."""
+
+    mapped = _map_generation_exception(error)
+    return attach_failure_diagnostic(mapped, error)
+
+
+def attach_failure_diagnostic(
+    mapped: WebApplicationError,
+    error: BaseException,
+    *,
+    failed_phase: str | None = None,
+    provider_call_status: ProviderCallStatus | None = None,
+) -> WebApplicationError:
+    """Attach one internal diagnostic without changing the mapped failure contract."""
+
+    if mapped.failure_diagnostic is not None:
+        return mapped
+    audits = model_invocations_from_error(error)
+    diagnostic = build_generation_failure_diagnostic(
+        error,
+        reason_code=_diagnostic_reason_code(error, mapped),
+        audit_reference=_provider_attempt_reference(audits),
+        model_invocations=audits,
+        failed_phase=failed_phase,
+        provider_call_status=provider_call_status,
+    )
+    log_generation_failure(diagnostic)
+    mapped.details.update(diagnostic.to_error_details())
+    mapped.details.setdefault("reason_code", diagnostic.reason_code)
+    mapped.failure_diagnostic = diagnostic
+    return mapped
+
+
+def _diagnostic_reason_code(
+    error: BaseException,
+    mapped: WebApplicationError,
+) -> str:
+    existing_reason = mapped.details.get("reason_code")
+    if (
+        isinstance(existing_reason, str)
+        and _SAFE_REASON_CODE.fullmatch(existing_reason)
+        and not _SENSITIVE_REASON_TEXT.search(existing_reason)
+    ):
+        return existing_reason
+    if isinstance(error, CharacterPlannerV1Error):
+        return "planner_response_contract_invalid"
+    if isinstance(error, ModelMalformedResponseError):
+        return "model_response_invalid"
+    if isinstance(error, ProviderAttemptAuditError):
+        return error.reason_code
+    if mapped.code == "INTERNAL_ERROR":
+        return "unhandled_generation_exception"
+    if mapped.code.startswith("PROVIDER_"):
+        return "provider_failure"
+    return mapped.code.lower()
+
+
+def _map_generation_exception(error: BaseException) -> WebApplicationError:
     """Map domain/provider failures without copying exception text."""
 
     audits = model_invocations_from_error(error)
     details = _provider_details(audits)
+    if isinstance(error, ProviderAttemptAuditError):
+        return WebApplicationError(
+            "LIVE_ACCEPTANCE_AUDIT_FAILED",
+            "A Provider attempt occurred, but its safe audit could not be completed.",
+            status_code=503,
+            stage="acceptance_audit",
+            retryable=False,
+            details={"reason_code": error.reason_code},
+            model_invocations=audits,
+        )
     if isinstance(error, ModelAuthenticationError):
         return WebApplicationError(
             "PROVIDER_AUTHENTICATION_FAILED",
@@ -270,6 +359,11 @@ def map_generation_exception(error: BaseException) -> WebApplicationError:
         finalization = _finalization_details(error)
         if finalization:
             failure_details["finalization"] = finalization
+        response_format = getattr(error, "response_format", None)
+        if isinstance(response_format, str) and response_format:
+            failure_details["response_contract"] = response_format
+            if audits and audits[-1].response_contract:
+                failure_details["response_mode"] = audits[-1].response_contract
         if getattr(error, "phase", None) == "action_termination":
             action_termination = _action_termination_details(error)
             if action_termination:
@@ -278,7 +372,50 @@ def map_generation_exception(error: BaseException) -> WebApplicationError:
             "MODEL_RESPONSE_INVALID",
             "The model returned a response that did not satisfy the runtime contract.",
             status_code=502,
-            stage=getattr(error, "phase", "generation"),
+            stage=getattr(error, "phase", None) or "generation",
+            retryable=False,
+            details=failure_details,
+            model_invocations=audits,
+        )
+    if isinstance(error, CharacterConceptV2Error) and error.response_format:
+        failure_details = dict(details)
+        failure_details["reason_code"] = error.reason_code
+        failure_details["response_contract"] = error.response_format
+        response_mode = audits[-1].response_contract if audits else None
+        if response_mode:
+            failure_details["response_mode"] = response_mode
+        if error.field_path:
+            failure_details["field_path"] = error.field_path
+        return WebApplicationError(
+            "MODEL_RESPONSE_INVALID",
+            "The model returned a response that did not satisfy the concept contract.",
+            status_code=502,
+            stage=(
+                error.failed_phase
+                or current_generation_phase()
+                or "concept_search"
+            ),
+            retryable=False,
+            details=failure_details,
+            model_invocations=audits,
+        )
+    if isinstance(error, CharacterPlannerV1Error):
+        failure_details = dict(details)
+        failure_details["reason_code"] = error.reason_code
+        failure_details["response_contract"] = "character_planner_proposal"
+        if error.field_path:
+            failure_details["field_path"] = error.field_path
+        if error.validation_stage:
+            failure_details["validation_stage"] = error.validation_stage
+        if error.validation_rule_id:
+            failure_details["validation_rule_id"] = error.validation_rule_id
+        if audits and audits[-1].response_contract:
+            failure_details["response_mode"] = audits[-1].response_contract
+        return WebApplicationError(
+            "MODEL_RESPONSE_INVALID",
+            "The model returned a response that did not satisfy the runtime contract.",
+            status_code=502,
+            stage="planner.naming" if error.validation_stage == "naming" else "planner",
             retryable=False,
             details=failure_details,
             model_invocations=audits,
@@ -355,6 +492,18 @@ def map_generation_exception(error: BaseException) -> WebApplicationError:
     )
 
 
+def _provider_attempt_reference(
+    audits: Sequence[ModelInvocationAudit],
+) -> str | None:
+    if not audits:
+        return None
+    latest = audits[-1]
+    invocation_index = latest.logical_invocation_index or latest.turn_number
+    if invocation_index < 1:
+        return None
+    return provider_audit_reference(latest.session_id, invocation_index)
+
+
 def map_validation_exception(error: BaseException) -> WebApplicationError:
     """Map edited-draft parsing/context failures without copying exception text."""
 
@@ -386,6 +535,27 @@ def map_validation_exception(error: BaseException) -> WebApplicationError:
 def map_persistence_exception(error: BaseException) -> WebApplicationError:
     """Map persistence failures to safe Saved Character HTTP errors."""
 
+    if isinstance(error, CharacterDraftProposalNotFoundError):
+        return WebApplicationError(
+            "CHARACTER_PROPOSAL_NOT_FOUND",
+            "Saved character proposal not found.",
+            status_code=404,
+            stage="proposal_persistence",
+            retryable=False,
+        )
+    if isinstance(error, CharacterDraftProposalRevisionConflictError):
+        return WebApplicationError(
+            "CHARACTER_PROPOSAL_CONFLICT",
+            "This proposal changed since it was opened. Reload the latest saved revision before saving again.",
+            status_code=409,
+            stage="proposal_persistence",
+            retryable=False,
+            details={
+                "proposal_id": error.proposal_id,
+                "expected_revision": error.expected_revision,
+                "current_revision": error.current_revision,
+            },
+        )
     if isinstance(error, PersistenceRecordNotFoundError):
         return WebApplicationError(
             "SAVED_CHARACTER_NOT_FOUND",
@@ -455,6 +625,7 @@ def map_persistence_exception(error: BaseException) -> WebApplicationError:
 
 __all__ = [
     "WebApplicationError",
+    "attach_failure_diagnostic",
     "map_generation_exception",
     "map_validation_exception",
     "map_persistence_exception",

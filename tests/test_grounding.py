@@ -22,19 +22,17 @@ from agents import (
     ToolCall,
 )
 from story import StoryRuntime
-
-
-STORY_ID = "story_after_the_show_001"
+from synthetic_story_world import STORY_ID, build_synthetic_story_repository
 
 
 @pytest.fixture
 def story_setup():
-    runtime = StoryRuntime()
+    runtime = StoryRuntime(build_synthetic_story_repository())
     state = runtime.initial_state(STORY_ID)
     for transition_id in (
-        "transition_start_route_conflict",
-        "transition_record_incident",
-        "transition_open_case",
+        "transition_accept_commission",
+        "transition_form_working_hypothesis",
+        "transition_enter_last_changeover",
     ):
         state = runtime.transition(state, transition_id)
     return runtime, state
@@ -197,7 +195,7 @@ class RecordingModel:
         return outcome
 
 
-def unsupported_candidate(text: str = "纪衡擅自改变路线并导致了次生冲突。") -> ModelTurn:
+def unsupported_candidate(text: str = "唐栖擅自拆除旧布景并导致了舞台异常。") -> ModelTurn:
     return ModelTurn(
         segments=(
             segment(
@@ -213,7 +211,7 @@ def valid_repair() -> ModelTurn:
     return ModelTurn(
         segments=(
             segment(
-                "我参与的是现场处理。",
+                "我负责的是这次协调委托。",
                 evidence_ids=("runtime:participation",),
                 segment_id="participation",
             ),
@@ -230,12 +228,12 @@ def test_failed_candidate_is_not_committed_and_repair_disables_tools(story_setup
     runtime, state = story_setup
     model = RecordingModel([unsupported_candidate(), valid_repair()])
     agent = NpcConversationAgent(model, story_repository=runtime.repository)
-    session = agent.create_session("repair", "char_launch_007", STORY_ID)
+    session = agent.create_session("repair", "char_launch_001", STORY_ID)
 
-    response = agent.chat(session, state, "内部报告如何认定？")
+    response = agent.chat(session, state, "内部记录如何认定？")
 
     assert "擅自改变路线" not in response.text
-    assert "我参与的是现场处理" in response.text
+    assert "我负责的是这次协调委托" in response.text
     assert all("擅自改变路线" not in str(item.content) for item in session.messages)
     assert model.prompts[1].available_tools == ()
     assert model.prompts[1].messages == ()
@@ -262,7 +260,7 @@ def test_repair_failure_uses_deterministic_fallback(story_setup, repair_outcome)
     runtime, state = story_setup
     model = RecordingModel([unsupported_candidate(), repair_outcome, valid_repair()])
     agent = NpcConversationAgent(model, story_repository=runtime.repository)
-    session = agent.create_session("fallback", "char_launch_007", STORY_ID)
+    session = agent.create_session("fallback", "char_launch_001", STORY_ID)
 
     response = agent.chat(session, state, "请给出没有依据的责任结论")
 
@@ -272,30 +270,30 @@ def test_repair_failure_uses_deterministic_fallback(story_setup, repair_outcome)
     assert not response.grounding.repair_succeeded
 
 
-def test_jiheng_mixed_fact_and_hallucination_regression(story_setup):
+def test_tangqi_mixed_fact_and_hallucination_regression(story_setup):
     runtime, state = story_setup
     mixed = ModelTurn(
         segments=(
             segment(
-                "我参与的是现场处理。",
+                "我负责的是这次协调委托。",
                 evidence_ids=("runtime:participation",),
                 segment_id="real_participation",
             ),
-            segment("事故后来已经完全恢复秩序。", evidence_ids=("runtime:participation",), segment_id="invented_recovery"),
-            segment("没有新增伤员。", evidence_ids=("runtime:participation",), segment_id="invented_injuries"),
-            segment("我第一时间确认了疏散通道。", evidence_ids=("runtime:participation",), segment_id="invented_evacuation"),
-            segment("我的评估晚了几分钟。", evidence_ids=("runtime:participation",), segment_id="invented_delay"),
+            segment("小剧场后来已经永久停业。", evidence_ids=("runtime:participation",), segment_id="invented_closure"),
+            segment("余弦和Milo签了长期合作。", evidence_ids=("runtime:participation",), segment_id="invented_relationship"),
+            segment("我第一时间确认了异常的真实成因。", evidence_ids=("runtime:participation",), segment_id="invented_cause"),
+            segment("衡信承担了全部赔偿。", evidence_ids=("runtime:participation",), segment_id="invented_compensation"),
         )
     )
     model = RecordingModel([mixed, valid_repair()])
     agent = NpcConversationAgent(model, story_repository=runtime.repository)
     response = agent.chat(
-        agent.create_session("jiheng", "char_launch_007", STORY_ID),
+        agent.create_session("jiheng", "char_launch_001", STORY_ID),
         state,
-        "纪衡是不是应该负全责？",
+        "唐栖是不是应该负全部责任？",
     )
-    assert "我参与的是现场处理" in response.text
-    for unsupported in ("完全恢复秩序", "没有新增伤员", "第一时间确认", "晚了几分钟"):
+    assert "我负责的是这次协调委托" in response.text
+    for unsupported in ("永久停业", "长期合作", "真实成因", "全部赔偿"):
         assert unsupported not in response.text
     assert response.source_lore_ids == ()
 
@@ -306,9 +304,9 @@ def test_story_state_unchanged_during_repair(story_setup):
     model = RecordingModel([unsupported_candidate(), valid_repair()])
     agent = NpcConversationAgent(model, story_repository=runtime.repository)
     agent.chat(
-        agent.create_session("repair-readonly", "char_launch_007", STORY_ID),
+        agent.create_session("repair-readonly", "char_launch_001", STORY_ID),
         state,
-        "给出事故责任结论",
+        "给出舞台异常的责任结论",
     )
     assert state.to_dict() == before
 
@@ -345,7 +343,7 @@ def test_evidence_and_story_state_are_request_local(story_setup):
     )
     agent = NpcConversationAgent(model, story_repository=runtime.repository)
     agent.chat(
-        agent.create_session("session-a", "char_launch_007", STORY_ID),
+        agent.create_session("session-a", "char_launch_001", STORY_ID),
         state,
         "读取 lore_023",
     )

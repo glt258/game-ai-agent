@@ -2,17 +2,19 @@ from __future__ import annotations
 
 import json
 from collections import deque
+from dataclasses import replace
 from typing import Any
 
 import pytest
 
 from agents import (
-    KNOWN_OPENCODE_GO_MODEL_PROFILES,
+    PROVIDER_PROFILES,
     AgentPrompt,
     AgentToolError,
     ConversationMessage,
     LiveLLMAdapter,
     ModelMalformedResponseError,
+    ModelOutputTruncatedError,
     ModelUsage,
     NpcCharacterView,
     NpcConversationAgent,
@@ -21,10 +23,11 @@ from agents import (
     ProviderToolCall,
     ToolDefinition,
 )
+from character_intelligence.combat_skillkit_creative_ir import COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2
 from knowledge import KnowledgeResolver
 from story import StoryRuntime
+from synthetic_story_world import STORY_ID, build_synthetic_story_repository
 
-STORY_ID = "story_after_the_show_001"
 PUBLIC_STATEMENT = "临洲公共安全联席体系是警务、消防、急救和大型活动安全之间的协作机制，不是独立的能力管理机关。"
 
 
@@ -161,7 +164,12 @@ def test_authoring_finish_reason_matrix_uses_structured_calls_as_authority(
         turn = adapter.generate(prompt)
         assert turn.tool_calls or turn.text == "plain"
     else:
-        with pytest.raises(ModelMalformedResponseError):
+        expected_error = (
+            ModelOutputTruncatedError
+            if completion.finish_reason == "length"
+            else ModelMalformedResponseError
+        )
+        with pytest.raises(expected_error):
             adapter.generate(prompt)
 
 
@@ -215,14 +223,259 @@ class FakeProviderClient:
         return outcome
 
 
+def _planner_prompt() -> AgentPrompt:
+    return AgentPrompt(
+        system_contract="Return one Planner proposal JSON object.",
+        character=NpcCharacterView(
+            character_id="planner_test_character",
+            display_name="Planner Test",
+            occupation="character design fixture",
+            surface_traits=(),
+            values=(),
+            knowledge_style="bounded",
+            speech_style="plain",
+            communication_habits=(),
+            default_information_behavior="state only the supplied proposal",
+            public_address="Planner Test",
+        ),
+        runtime=NpcRuntimeView(
+            story_id=STORY_ID,
+            story_title="Planner response adapter test",
+            participation_role=None,
+            active_case_ids=(),
+            active_incident_ids=(),
+        ),
+        messages=(ConversationMessage("user", "Return the requested proposal."),),
+        available_tools=(),
+        session_id="planner_response_adapter_test",
+        turn_number=1,
+        response_format="character_planner_proposal",
+        invocation_purpose="character_planner_v1",
+    )
+
+
+def test_planner_proposal_response_is_parsed_as_a_structured_object():
+    proposal = {"character_naming": {"candidates": []}}
+    raw_response = json.dumps(proposal, ensure_ascii=False)
+    client = FakeProviderClient([ProviderCompletion(text=raw_response)])
+    adapter = LiveLLMAdapter(
+        client,
+        provider="deepseek",
+        model="deepseek-flash",
+        max_retries=0,
+    )
+
+    turn = adapter.generate(_planner_prompt())
+
+    assert turn.structured_output == proposal
+    assert turn.segments == ()
+    assert turn.text == raw_response
+    assert len(client.requests) == 1
+    assert client.requests[0]["response_contract"]["name"] == "character_planner_proposal"
+    assert client.requests[0]["response_contract"]["mode"] == "json_object"
+
+
+@pytest.mark.parametrize(
+    ("response_format", "invocation_purpose"),
+    [
+        ("combat_skillkit_concept_ir_v1", "combat_skillkit_core_concept"),
+        ("combat_skillkit_skill_ir_v1", "combat_skillkit_skill_mechanics"),
+        ("combat_skillkit_numeric_ir_v1", "combat_skillkit_numeric_constellations"),
+        ("combat_skillkit_numeric_ir_v2", "combat_skillkit_numeric_constellations"),
+        (COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2, "combat_skillkit_numeric_authoring"),
+    ],
+)
+def test_combat_creative_ir_contracts_bypass_grounded_segments(
+    response_format: str,
+    invocation_purpose: str,
+) -> None:
+    proposal = {"schema_version": response_format, "proposal": {"decision": "fixture"}}
+    raw_response = json.dumps(proposal, ensure_ascii=False)
+    prompt = replace(
+        _planner_prompt(),
+        response_format=response_format,
+        invocation_purpose=invocation_purpose,
+    )
+    client = FakeProviderClient([ProviderCompletion(text=raw_response)])
+    adapter = LiveLLMAdapter(
+        client,
+        provider="deepseek",
+        model="deepseek-flash",
+        max_retries=0,
+    )
+
+    turn = adapter.generate(prompt)
+
+    assert turn.structured_output == proposal
+    assert turn.segments == ()
+    assert client.requests[0]["response_contract"]["name"] == response_format
+    assert client.requests[0]["response_contract"]["mode"] == "json_object"
+    system_prompt = client.requests[0]["messages"][0]["content"]
+    assert "Authoritative JSON Schema for the root response" in system_prompt
+    assert '"schema_version"' in system_prompt
+
+
+def test_planner_prompt_uses_its_json_object_contract_not_grounded_segments():
+    prompt = replace(
+        _planner_prompt(),
+        authoring_payload={"character_naming": {"candidates": []}},
+    )
+
+    system_message = LiveLLMAdapter._provider_messages(prompt)[0]["content"]
+
+    assert "root JSON object" in system_message
+    assert "Do not use the grounded-response `segments` envelope." in system_message
+    assert "non-empty `segments` array" not in system_message
+
+
+def test_live_draft_proposal_v1_uses_json_object_and_preserves_optional_root_shape():
+    proposal = {
+        "proposal_version": "character_draft_proposal_v1",
+        "name": "Alice",
+        "design_pitch": "Creates a safe handoff under pressure.",
+    }
+    prompt = replace(
+        _planner_prompt(),
+        system_contract="Return an optional-field CharacterDraft proposal.",
+        response_format="character_draft_proposal_v1",
+        invocation_purpose="generation",
+    )
+    client = FakeProviderClient(
+        [ProviderCompletion(text=json.dumps(proposal, ensure_ascii=False))]
+    )
+    adapter = LiveLLMAdapter(
+        client,
+        provider="deepseek",
+        model="deepseek-flash",
+        max_retries=0,
+    )
+
+    turn = adapter.generate(prompt)
+
+    assert turn.structured_output == proposal
+    assert turn.segments == ()
+    assert client.requests[0]["response_contract"]["name"] == "character_draft_proposal_v1"
+    assert client.requests[0]["response_contract"]["mode"] == "json_object"
+
+
+def test_malformed_or_truncated_draft_proposal_json_retains_finish_reason():
+    prompt = replace(
+        _planner_prompt(),
+        response_format="character_draft_proposal_v1",
+        invocation_purpose="generation",
+    )
+    client = FakeProviderClient(
+        [ProviderCompletion(text='{"proposal_version":', finish_reason="length")]
+    )
+    adapter = LiveLLMAdapter(
+        client,
+        provider="deepseek",
+        model="deepseek-flash",
+        max_retries=0,
+    )
+
+    with pytest.raises(ModelOutputTruncatedError) as captured:
+        adapter.generate(prompt)
+
+    assert captured.value.audit.finish_reason == "length"
+    assert captured.value.private_raw_response == '{"proposal_version":'
+    assert captured.value.audit.usage is None
+    assert captured.value.audit.outcome == "output_truncated"
+    assert len(client.requests) == 1
+
+
+def test_structural_recovery_response_keeps_its_partial_draft_object_contract():
+    recovery = {"occupation": "临时场景协调员"}
+    prompt = replace(
+        _planner_prompt(),
+        system_contract="Return one partial CharacterDraft recovery JSON object.",
+        response_format="character_draft_recovery",
+        invocation_purpose="structural_recovery",
+        authoring_payload={"missing_fields": ["occupation"]},
+    )
+    client = FakeProviderClient(
+        [ProviderCompletion(text=json.dumps(recovery, ensure_ascii=False))]
+    )
+    adapter = LiveLLMAdapter(
+        client,
+        provider="deepseek",
+        model="deepseek-flash",
+        max_retries=0,
+    )
+
+    turn = adapter.generate(prompt)
+    system_message = LiveLLMAdapter._provider_messages(prompt)[0]["content"]
+
+    assert turn.structured_output == recovery
+    assert turn.segments == ()
+    assert "root JSON object" in system_message
+    assert "Do not use the grounded-response `segments` envelope." in system_message
+    assert client.requests[0]["response_contract"]["mode"] == "text"
+
+
+def test_malformed_planner_proposal_json_is_rejected_by_object_parser():
+    client = FakeProviderClient([ProviderCompletion(text="{not-json")])
+    adapter = LiveLLMAdapter(
+        client,
+        provider="deepseek",
+        model="deepseek-flash",
+        max_retries=0,
+    )
+
+    with pytest.raises(ModelMalformedResponseError, match="Planner proposal"):
+        adapter.generate(_planner_prompt())
+
+    assert len(client.requests) == 1
+
+
+def test_combat_skillkit_malformed_json_keeps_safe_provider_attempt_diagnostics(caplog):
+    usage = ModelUsage(input_tokens=17111, output_tokens=222, total_tokens=17333)
+    client = FakeProviderClient(
+        [
+            ProviderCompletion(
+                text="{invalid-json-secret-marker",
+                finish_reason="stop",
+                usage=usage,
+                request_id="ds-req-safe-001",
+                http_status=200,
+            )
+        ]
+    )
+    adapter = LiveLLMAdapter(
+        client,
+        provider="deepseek",
+        model="deepseek-flash",
+        max_retries=0,
+    )
+    prompt = replace(_planner_prompt(), response_format="combat_skillkit_v2")
+
+    with pytest.raises(ModelMalformedResponseError) as captured:
+        adapter.generate(prompt)
+
+    error = captured.value
+    audit = error.audit
+    assert error.reason_code == "INVALID_JSON"
+    assert audit is not None
+    assert audit.finish_reason == "stop"
+    assert audit.usage == usage
+    assert audit.provider_request_id == "ds-req-safe-001"
+    assert len(audit.attempts) == 1
+    assert audit.attempts[0].http_status == 200
+    assert len(client.requests) == 1
+    assert "response_contract=combat_skillkit_v2" in caplog.text
+    assert "http_status=200" in caplog.text
+    assert "output_tokens=222" in caplog.text
+    assert "invalid-json-secret-marker" not in caplog.text
+
+
 @pytest.fixture
 def story_setup():
-    runtime = StoryRuntime()
+    runtime = StoryRuntime(build_synthetic_story_repository())
     state = runtime.initial_state(STORY_ID)
     for transition_id in (
-        "transition_start_route_conflict",
-        "transition_record_incident",
-        "transition_open_case",
+        "transition_accept_commission",
+        "transition_form_working_hypothesis",
+        "transition_enter_last_changeover",
     ):
         state = runtime.transition(state, transition_id)
     return runtime, state
@@ -275,7 +528,7 @@ def test_fake_live_text_response_is_normalized_and_audited(story_setup):
 
 
 def test_deepseek_tool_turn_disables_thinking_but_finalization_stays_unmodified():
-    profile = KNOWN_OPENCODE_GO_MODEL_PROFILES["deepseek-v4.1-flash"]
+    profile = PROVIDER_PROFILES["deepseek"]
     client = FakeProviderClient(
         [
             ProviderCompletion(text="not a tool call"),
@@ -284,8 +537,8 @@ def test_deepseek_tool_turn_disables_thinking_but_finalization_stays_unmodified(
     )
     adapter = LiveLLMAdapter(
         client,
-        provider="opencode_go",
-        model="deepseek-v4.1-flash",
+        provider="deepseek",
+        model="deepseek-flash",
         profile=profile,
         sleep=lambda _: None,
     )
@@ -325,8 +578,8 @@ def test_deepseek_tool_turn_disables_thinking_but_finalization_stays_unmodified(
     )
     later_adapter = LiveLLMAdapter(
         later_client,
-        provider="opencode_go",
-        model="deepseek-v4.1-flash",
+        provider="deepseek",
+        model="deepseek-flash",
         profile=profile,
         sleep=lambda _: None,
     )
@@ -348,7 +601,7 @@ def test_deepseek_tool_turn_disables_thinking_but_finalization_stays_unmodified(
 
 def test_live_grounding_repair_uses_only_safe_evidence_and_no_tools(story_setup):
     candidate = grounded_json(
-        "纪衡违反命令并对事故负全责。",
+        "唐栖擅自拆除旧布景并对舞台异常负全责。",
         kind="supported_claim",
         evidence_ids=("runtime:participation",),
     )
@@ -358,7 +611,7 @@ def test_live_grounding_repair_uses_only_safe_evidence_and_no_tools(story_setup)
                 {
                     "segment_id": "participation",
                     "kind": "supported_claim",
-                    "text": "我参与的是现场处理。",
+                    "text": "我负责的是这次协调委托。",
                     "evidence_ids": ["runtime:participation"],
                 },
                 {
@@ -376,17 +629,17 @@ def test_live_grounding_repair_uses_only_safe_evidence_and_no_tools(story_setup)
         story_setup,
     )
     _, state = story_setup
-    session = agent.create_session("live-repair", "char_launch_007", STORY_ID)
+    session = agent.create_session("live-repair", "char_launch_001", STORY_ID)
 
-    response = agent.chat(session, state, "纪衡是不是应该负全责？")
+    response = agent.chat(session, state, "唐栖是不是应该负全部责任？")
 
-    assert "负全责" not in response.text
+    assert "负全部责任" not in response.text
     assert response.grounding is not None and response.grounding.repair_succeeded
     assert client.requests[1]["tools"] == []
     assert client.requests[1]["response_contract"]["mode"] == "json_object"
     repair_payload = json.dumps(client.requests[1], ensure_ascii=False)
     assert "character_view" not in repair_payload
-    assert "纪衡是不是应该负全责" not in repair_payload
+    assert "唐栖是不是应该负全部责任" not in repair_payload
 
 
 def test_captured_deepseek_numeric_id_reaches_grounding_repair(story_setup):

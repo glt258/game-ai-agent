@@ -85,7 +85,7 @@ class HybridExperimentIdentity:
     model_facing_contract_digest: str = ""
     compiler_version: str = "skillkit-compiler/0.1.0"
     canonical_schema_version: str = "skill-kit-candidate/0.1.1"
-    provider: str = "opencode_go"
+    provider: str = "deepseek"
     model: str = "deepseek-v4-pro"
     case_id: str = "case_13"
     context_projection_version: str = ""
@@ -200,8 +200,8 @@ class HybridProviderInvocationError(RuntimeError):
         super().__init__(outcome)
 
 
-class OpenCodeGoHybridProvider:
-    """Shared OpenAI-compatible transport adapter for the Hybrid seam."""
+class OpenAICompatibleHybridProvider:
+    """Shared Chat Completions adapter for one configured Hybrid route."""
 
     def __init__(
         self,
@@ -209,7 +209,7 @@ class OpenCodeGoHybridProvider:
         *,
         model: str,
         timeout_seconds: int,
-        provider: str = "opencode_go",
+        provider: str = "deepseek",
         max_transport_retries: int = 0,
         route: object | None = None,
         backoff_seconds: float = 0.5,
@@ -1026,27 +1026,24 @@ def _default_hybrid_provider_factory(*, model: str = "deepseek-v4-pro") -> Hybri
     from agents.model_factory import LiveLLMSettings, resolve_provider_route
     from agents.openai_provider import OpenAIChatClient
 
-    api_key = os.environ.get("NPC_LLM_API_KEY", "").strip()
     environment = {
         "NPC_AGENT_MODEL": "live",
-        "NPC_LLM_PROVIDER": "opencode_go",
+        "NPC_LLM_PROVIDER": "deepseek",
         "NPC_LLM_MODEL": model,
-        "NPC_LLM_TRANSPORT": "openai_chat_completions",
-        "NPC_LLM_STRUCTURED_OUTPUT": "json_object",
         "NPC_LLM_TIMEOUT_SECONDS": "60",
         "NPC_LLM_MAX_RETRIES": "0",
-        "NPC_LLM_API_KEY": api_key,
+        "DEEPSEEK_API_KEY": os.environ.get("DEEPSEEK_API_KEY", "").strip(),
     }
     route = resolve_provider_route("skill_generation", environment=environment)
     settings = LiveLLMSettings.from_environment(environment, operation="skill_generation")
     client = OpenAIChatClient(
         api_key=settings.api_key,
-        provider=getattr(settings, "provider", "opencode_go"),
+        provider=settings.provider,
         base_url=settings.base_url,
         timeout_seconds=settings.timeout_seconds,
         request_options=settings.profile.provider_options,
     )
-    return OpenCodeGoHybridProvider(
+    return OpenAICompatibleHybridProvider(
         client,
         model=settings.model,
         timeout_seconds=int(settings.timeout_seconds),
@@ -1105,7 +1102,7 @@ def live_hybrid_provider_from_environment(
         timeout_seconds=settings.timeout_seconds,
         request_options=settings.profile.provider_options,
     )
-    return OpenCodeGoHybridProvider(
+    return OpenAICompatibleHybridProvider(
         client,
         model=settings.model,
         timeout_seconds=int(settings.timeout_seconds),
@@ -1415,7 +1412,7 @@ __all__ = [
     "HybridProvider",
     "HybridProviderInvocationError",
     "HybridSemanticIRRunner",
-    "OpenCodeGoHybridProvider",
+    "OpenAICompatibleHybridProvider",
     "live_hybrid_provider_from_environment",
     "SafeIRDiagnostics",
     "build_hybrid_run_id",

@@ -5,5 +5,13 @@ incidents:
     name: 南栈演出散场与撤场动线冲突事故
     faction_ids: [faction_005, faction_006]
     lore_refs: [lore_023]
-    story_refs: [story_after_the_show_001]
+    story_refs: []
     related_case_ids: [case_nanzhan_postshow_coordination_001]
+    status: historical
+
+  - id: incident_nanzhan_theater_reenactment_001
+    name: 南栈小剧场旧舞台片段异常重现
+    faction_ids: [faction_001]
+    lore_refs: [lore_001]
+    story_refs: [story_after_the_show_001]
+    related_case_ids: [case_nanzhan_theater_anomaly_investigation_001]

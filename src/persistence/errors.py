@@ -57,6 +57,23 @@ class CharacterRevisionConflictError(PersistenceWriteConflictError):
         )
 
 
+class CharacterDraftProposalNotFoundError(PersistenceRecordNotFoundError):
+    """Raised when a saved editable proposal is unavailable."""
+
+
+class CharacterDraftProposalRevisionConflictError(PersistenceWriteConflictError):
+    """Raised when a proposal edit is based on a stale saved revision."""
+
+    def __init__(self, proposal_id: str, expected_revision: int, current_revision: int) -> None:
+        self.proposal_id = proposal_id
+        self.expected_revision = expected_revision
+        self.current_revision = current_revision
+        super().__init__(
+            "proposal changed "
+            f"(expected_revision={expected_revision}, current_revision={current_revision})"
+        )
+
+
 class CharacterSkillPersistenceConflictError(PersistenceWriteConflictError):
     """Raised when Character or current Kit state is stale for a mutation."""
 
@@ -78,5 +95,7 @@ __all__ = [
     "CharacterNotFoundError",
     "CharacterRevisionNotFoundError",
     "CharacterRevisionConflictError",
+    "CharacterDraftProposalNotFoundError",
+    "CharacterDraftProposalRevisionConflictError",
     "CharacterSkillPersistenceConflictError",
 ]

@@ -33,11 +33,18 @@ def load_story_repository(data_dir: Resource | str | None = None) -> StoryReposi
     faction_ids = {record["id"] for record in raw["factions"]}
     case_ids = registry_ids(raw["cases"], "cases")
     incident_ids = registry_ids(raw["incidents"], "incidents")
+    player_protagonist = raw.get("player_protagonist")
+    player_protagonist_ids = (
+        {player_protagonist["id"]}
+        if isinstance(player_protagonist, Mapping) and isinstance(player_protagonist.get("id"), str)
+        else set()
+    )
     canon = validate_story_canon(
         raw["story_canon"],
         city_ids={record["id"] for record in cities},
         faction_ids=faction_ids,
         character_ids=character_ids,
+        player_protagonist_ids=player_protagonist_ids,
     )
     definitions = validate_story_definitions(
         raw["story_definitions"],

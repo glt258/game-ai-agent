@@ -17,7 +17,8 @@ def test_v2_cli_generates_offline_draft_and_preserves_explicit_name(capsys) -> N
     assert exit_code == 0
     assert response["draft"]["name"] == "Alice"
     assert response["draft"]["gender"] == "女性"
-    assert response["draft"]["age"] == 25
+    assert response["draft"]["legal_age_status"] == "unknown"
+    assert not {"age", "age_range", "age_band"} & response["draft"].keys()
     assert response["cli"]["route"] == "CHARACTER_GENERATION_V2"
     assert [item["id"] for item in response["pipeline"]] == [
         "concept_search",

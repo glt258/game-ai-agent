@@ -15,7 +15,7 @@ from character_intelligence.hybrid_ir import (
     HybridGenerationContext,
     HybridProviderInvocationError,
     HybridSemanticIRRunner,
-    OpenCodeGoHybridProvider,
+    OpenAICompatibleHybridProvider,
     build_hybrid_run_id,
     run_fake_pipeline,
     validate_hybrid_evidence,
@@ -111,7 +111,7 @@ class CountingProvider:
         return self.response
 
 
-def test_shared_opencode_transport_adapter_is_single_attempt_and_json_object() -> None:
+def test_shared_chat_adapter_is_single_attempt_and_json_object() -> None:
     from agents.provider_protocol import ProviderCompletion
 
     class Client:
@@ -123,7 +123,7 @@ def test_shared_opencode_transport_adapter_is_single_attempt_and_json_object() -
             return ProviderCompletion(text='{"status":"ok"}')
 
     client = Client()
-    provider = OpenCodeGoHybridProvider(client, model="deepseek-v4-pro", timeout_seconds=60)
+    provider = OpenAICompatibleHybridProvider(client, model="deepseek-v4-pro", timeout_seconds=60)
     assert provider.complete("frozen request") == '{"status":"ok"}'
     assert provider.calls == 1 and provider.transport_attempts == 1
     assert provider.outcome == "SUCCESS"
@@ -132,14 +132,14 @@ def test_shared_opencode_transport_adapter_is_single_attempt_and_json_object() -
     assert client.calls[0]["response_contract"].mode.value == "json_object"
 
 
-def test_shared_opencode_transport_adapter_maps_timeout_without_raw_error() -> None:
+def test_shared_chat_adapter_maps_timeout_without_raw_error() -> None:
     from agents.provider_protocol import ProviderClientError
 
     class Client:
         def complete(self, **_: object) -> object:
             raise ProviderClientError("timeout", retryable=False)
 
-    provider = OpenCodeGoHybridProvider(Client(), model="deepseek-v4-pro", timeout_seconds=60)
+    provider = OpenAICompatibleHybridProvider(Client(), model="deepseek-v4-pro", timeout_seconds=60)
     with pytest.raises(HybridProviderInvocationError, match="TIMEOUT"):
         provider.complete("frozen request")
     assert provider.calls == 1 and provider.transport_attempts == 1

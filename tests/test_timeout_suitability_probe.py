@@ -137,7 +137,7 @@ def test_live_settings_for_probe_are_exactly_60s_and_two_retries() -> None:
     model = character_model_from_environment(
         environment={
             "NPC_AGENT_MODEL": "live",
-            "NPC_LLM_PROVIDER": "opencode_go",
+            "NPC_LLM_PROVIDER": "deepseek",
             "NPC_LLM_MODEL": "deepseek-v4-flash",
             "NPC_LLM_API_KEY": "placeholder-test-key",
             "NPC_LLM_TRANSPORT": "openai_chat_completions",

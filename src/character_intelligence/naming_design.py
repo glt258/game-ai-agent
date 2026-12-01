@@ -15,6 +15,113 @@ from typing import Any
 class NamingDesignError(ValueError):
     """Raised when a Planner naming proposal cannot be used safely."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason_code: str = "naming_contract_invalid",
+        field_path: str = "character_naming",
+        validation_rule_id: str = "NAMING.CONTRACT",
+        missing_fields: Sequence[str] | None = None,
+        extra_fields: Sequence[str] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+        self.field_path = field_path
+        self.validation_rule_id = validation_rule_id
+        self.missing_fields = tuple(missing_fields) if missing_fields is not None else None
+        self.extra_fields = tuple(extra_fields) if extra_fields is not None else None
+
+
+class NamingIntent(str, Enum):
+    """Creative responsibility, independent of identity/Canon authority."""
+
+    NEW = "NEW"
+    REDESIGN = "REDESIGN"
+    POLISH = "POLISH"
+
+
+def naming_generation_guidance(intent: NamingIntent) -> str:
+    """Shared creative contract; domain-specific identity/structure rules still apply."""
+    common = (
+        "提供 3–5 个真正不同的命名构思，每个简述表达角度及人物/效果依据；"
+        "不是换词、调序或沿用同一句式。可用生活细节、隐喻、叙事、文学、幽默等，"
+        "但不强制类别、字数、语言或文化来源。保留人物与设计关联，不必逐字解释机制。"
+        "用户拒绝的候选不得再次提供。"
+    )
+    instructions = {
+        NamingIntent.NEW: "新名称生成：没有原名，从实际创作上下文提出独立候选。",
+        NamingIntent.REDESIGN: "重新设计名称，不是润色：换用新的表达角度，不重复原名、机械重排、添加修饰或表面同义改写。原名只供比较和排除锚定，不是正面模仿样本。",
+        NamingIntent.POLISH: "名称润色：仅因用户明确要求保留原意象或风格，才允许接近原名；说明保留与改善之处。",
+    }
+    return instructions[NamingIntent(intent)] + common
+
+
+def naming_candidate_diagnostics(
+    name: str,
+    *,
+    intent: NamingIntent = NamingIntent.NEW,
+    original_name: str = "",
+    rejected_names: Sequence[str] = (),
+    other_names: Sequence[str] = (),
+    field_path: str = "name",
+) -> list[dict[str, str]]:
+    """Reject demonstrable edits only; lexical similarity cannot prove a creative idea.
+
+    Character identity and combat separator rules remain in their domain validators.
+    In particular a shared bigram or approximate similarity NEVER becomes a hard error.
+    """
+    intent = NamingIntent(intent)
+    key = _name_key(unicodedata.normalize("NFKC", name))
+    original = _name_key(unicodedata.normalize("NFKC", original_name))
+    issues: list[dict[str, str]] = []
+
+    def report(severity: str, code: str, message: str) -> None:
+        issues.append({"severity": severity, "rule_code": code, "field_path": field_path, "message": message})
+
+    if not key:
+        report("HARD_ERROR", "NAME_EMPTY", "名称没有可展示的文字。")
+    elif key in {_name_key(unicodedata.normalize("NFKC", item)) for item in rejected_names if item.strip()}:
+        report("HARD_ERROR", "NAME_PREVIOUSLY_REJECTED", "该名称已被用户明确拒绝；请提出新构思。")
+    elif intent == NamingIntent.REDESIGN and original:
+        # Only exact block rotations (both blocks >=2 characters), or reordered
+        # explicit words, provide deterministic evidence of mechanical rearrangement.
+        original_words = re.findall(r"[^\W_]+", original_name.casefold())
+        candidate_words = re.findall(r"[^\W_]+", name.casefold())
+        word_reorder = len(original_words) > 1 and Counter(original_words) == Counter(candidate_words)
+        block_reorder = any(key == original[index:] + original[:index] for index in range(2, len(original) - 1))
+        decorative = ("新", "新版", "全新", "改", "改版", "强化", "加强", "升级", "真", "超", "new", "ex", "v2")
+        if key == original:
+            report("HARD_ERROR", "NAME_UNCHANGED", "重新设计候选与当前名称完全相同。")
+        elif word_reorder or block_reorder:
+            report("HARD_ERROR", "NAME_MECHANICAL_REORDER", "候选仅将原名的完整词组机械调序。")
+        elif any(key in {affix + original, original + affix} for affix in decorative):
+            report("HARD_ERROR", "NAME_DECORATIVE_AFFIX", "候选仅给原名添加版本或强化修饰。")
+        elif _names_need_creative_review(key, original):
+            report("DESIGN_WARNING", "NAME_CLOSE_TO_ORIGINAL", "与当前名共享词片段或表达形式；可能是浅层改写，也可能是不同构思，请比较命名理由。")
+    similar = [item for item in other_names if _names_need_creative_review(key, _name_key(item))]
+    if similar:
+        report("DESIGN_WARNING", "NAME_POOL_SIMILARITY", "与其他候选或已确定名称共享词片段/形式，请审阅构思差异：" + "、".join(similar[:5]))
+    return issues
+
+
+def _names_need_creative_review(left: str, right: str) -> bool:
+    """A review signal, deliberately unable to judge synonyms or literary intent."""
+    return bool(left and right) and (
+        SequenceMatcher(None, left, right).ratio() >= 0.65
+        or any(left[index:index + 2] in right for index in range(len(left) - 1))
+    )
+
+
+_RATIONALE_FIELDS = frozenset({
+    "identity_rationale", "naming_style", "cultural_inspiration",
+    "phonetic_rationale", "character_alignment", "tradeoffs",
+})
+# Internal-only shape created by the versioned Proposal adapter; it is not a wire schema.
+_VALIDATED_NAMING_INPUT_FIELDS = frozenset(
+    {"candidates", "selected_candidate_id", "selection_reasons", "rejected_candidates"}
+)
+
 
 class CharacterNamingOwner(str, Enum):
     PLANNER = "PLANNER"
@@ -48,14 +155,18 @@ class NamingCandidateV1:
         for field_name in self.__dataclass_fields__:
             if field_name == "identity_kind":
                 continue
-            value = getattr(self, field_name)
-            if not isinstance(value, str) or not value.strip():
-                raise NamingDesignError(f"candidate {field_name} must be a non-empty string")
-            object.__setattr__(self, field_name, value.strip())
+            path = f"character_naming.candidates[*].{field_name}"
+            cleaner = _explanation_text if field_name in _RATIONALE_FIELDS else _required_text
+            object.__setattr__(self, field_name, cleaner(getattr(self, field_name), path))
         try:
             object.__setattr__(self, "identity_kind", CharacterNameKind(self.identity_kind))
         except (TypeError, ValueError) as error:
-            raise NamingDesignError("candidate identity_kind is unsupported") from error
+            raise NamingDesignError(
+                "candidate identity_kind is unsupported",
+                reason_code="naming_identity_kind_invalid",
+                field_path="character_naming.candidates[*].identity_kind",
+                validation_rule_id="NAMING.IDENTITY_KIND",
+            ) from error
 
     def to_dict(self) -> dict[str, str]:
         return {
@@ -76,10 +187,9 @@ class NamingCandidateRejectionV1:
 
     def __post_init__(self) -> None:
         for field_name in self.__dataclass_fields__:
-            value = getattr(self, field_name)
-            if not isinstance(value, str) or not value.strip():
-                raise NamingDesignError(f"rejected candidate {field_name} must be non-empty")
-            object.__setattr__(self, field_name, value.strip())
+            path = f"character_naming.rejected_candidates[*].{field_name}"
+            cleaner = _explanation_text if field_name == "reason" else _required_text
+            object.__setattr__(self, field_name, cleaner(getattr(self, field_name), path))
 
     def to_dict(self) -> dict[str, str]:
         return {field_name: getattr(self, field_name) for field_name in self.__dataclass_fields__}
@@ -101,7 +211,7 @@ class NamingQualityObservationV1:
 
 @dataclass(frozen=True)
 class CharacterNamingDesignV1:
-    """Selected display-name authority plus a small audit trail; never a CharacterDraft."""
+    """Freeze name authority, not quality approval; observations retain human review."""
 
     candidates: tuple[NamingCandidateV1, ...]
     selected_name: str
@@ -116,13 +226,35 @@ class CharacterNamingDesignV1:
         object.__setattr__(self, "candidates", tuple(self.candidates))
         object.__setattr__(self, "rejected_candidates", tuple(self.rejected_candidates))
         object.__setattr__(self, "quality_observations", tuple(self.quality_observations))
-        object.__setattr__(self, "owner", CharacterNamingOwner(self.owner))
+        try:
+            object.__setattr__(self, "owner", CharacterNamingOwner(self.owner))
+        except (TypeError, ValueError) as error:
+            raise NamingDesignError(
+                "naming owner is unsupported",
+                reason_code="naming_owner_invalid",
+                field_path="character_naming.owner",
+                validation_rule_id="NAMING.OWNER",
+            ) from error
         if not 3 <= len(self.candidates) <= 5:
-            raise NamingDesignError("naming design must retain three to five valid candidates")
-        if not self.selected_name.strip() or not self.selected_candidate_id.strip():
-            raise NamingDesignError("selected name and candidate identity must be non-empty")
+            raise NamingDesignError(
+                "naming design must retain three to five valid candidates",
+                reason_code="naming_valid_candidate_count_invalid",
+                field_path="character_naming.candidates",
+                validation_rule_id="NAMING.VALID_CANDIDATE_COUNT",
+            )
+        for field_name in ("selected_name", "selected_candidate_id"):
+            object.__setattr__(
+                self,
+                field_name,
+                _required_text(getattr(self, field_name), f"character_naming.{field_name}"),
+            )
         if self.hard_validation != "PASS":
-            raise NamingDesignError("a frozen naming design must pass hard validation")
+            raise NamingDesignError(
+                "a frozen naming design must pass hard validation",
+                reason_code="naming_hard_validation_failed",
+                field_path="character_naming.hard_validation",
+                validation_rule_id="NAMING.FROZEN_HARD_STATUS",
+            )
         object.__setattr__(self, "selection_reasons", _clean_strings(self.selection_reasons))
 
     def to_dict(self) -> dict[str, Any]:
@@ -139,6 +271,12 @@ class CharacterNamingDesignV1:
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> "CharacterNamingDesignV1":
+        if not isinstance(value, Mapping):
+            raise NamingDesignError(
+                "naming design must be an object",
+                reason_code="naming_object_type_invalid",
+                validation_rule_id="NAMING.OBJECT_TYPE",
+            )
         allowed = {
             "candidates",
             "selected_name",
@@ -151,23 +289,36 @@ class CharacterNamingDesignV1:
         }
         unknown = set(value) - allowed
         if unknown:
-            raise NamingDesignError(f"naming design has unknown fields: {sorted(unknown)}")
+            raise NamingDesignError(
+                "naming design has unknown fields",
+                reason_code="naming_object_fields_invalid",
+                validation_rule_id="NAMING.OBJECT_FIELDS",
+                missing_fields=(),
+                extra_fields=sorted(unknown),
+            )
         candidates = _mapping_sequence(value.get("candidates"), "candidates")
         rejected = _mapping_sequence(value.get("rejected_candidates", ()), "rejected_candidates")
-        observations = _mapping_sequence(value.get("quality_observations", ()), "quality_observations")
+        observations = _mapping_sequence(
+            value.get("quality_observations", ()), "quality_observations"
+        )
         return cls(
-            candidates=tuple(NamingCandidateV1(**_exact_mapping(item, NamingCandidateV1.__dataclass_fields__)) for item in candidates),
+            candidates=tuple(
+                _candidate_from_mapping(item, index) for index, item in enumerate(candidates)
+            ),
             selected_name=_required_text(value.get("selected_name"), "selected_name"),
-            selected_candidate_id=_required_text(value.get("selected_candidate_id"), "selected_candidate_id"),
-            owner=CharacterNamingOwner(value.get("owner")),
+            selected_candidate_id=_required_text(
+                value.get("selected_candidate_id"), "selected_candidate_id"
+            ),
+            owner=value.get("owner"),
             selection_reasons=_clean_strings(value.get("selection_reasons")),
             rejected_candidates=tuple(
-                NamingCandidateRejectionV1(**_exact_mapping(item, NamingCandidateRejectionV1.__dataclass_fields__))
-                for item in rejected
+                _rejection_from_mapping(item, index) for index, item in enumerate(rejected)
             ),
             hard_validation=_required_text(value.get("hard_validation"), "hard_validation"),
             quality_observations=tuple(
-                NamingQualityObservationV1(**_exact_mapping(item, NamingQualityObservationV1.__dataclass_fields__))
+                NamingQualityObservationV1(
+                    **_exact_mapping(item, NamingQualityObservationV1.__dataclass_fields__)
+                )
                 for item in observations
             ),
         )
@@ -251,70 +402,6 @@ _NAMING_STYLE_FAMILY_ALIASES = (
 _STYLE_LABEL_SEPARATORS = " ：:，,-—（(["
 
 
-def naming_design_schema() -> dict[str, Any]:
-    """Return the closed Planner wire schema for Naming Design v1."""
-
-    text = {"type": "string", "minLength": 1, "pattern": r"\S"}
-    candidate_fields = (
-        "candidate_id",
-        "name",
-        "identity_kind",
-        "identity_rationale",
-        "naming_style",
-        "cultural_inspiration",
-        "phonetic_rationale",
-        "character_alignment",
-        "tradeoffs",
-    )
-    rejection_fields = ("candidate_id", "name", "reason")
-
-    def object_schema(fields: Sequence[str]) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "additionalProperties": False,
-            "properties": {
-                field_name: (
-                    {
-                        "type": "string",
-                        "enum": [kind.value for kind in CharacterNameKind],
-                    }
-                    if field_name == "identity_kind"
-                    else text
-                )
-                for field_name in fields
-            },
-            "required": sorted(fields),
-        }
-
-    return {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {
-            "candidates": {
-                "type": "array",
-                "minItems": 3,
-                "maxItems": 5,
-                "items": object_schema(candidate_fields),
-            },
-            "selected_candidate_id": text,
-            "selection_reasons": {
-                "type": "array",
-                "minItems": 1,
-                "maxItems": 4,
-                "items": text,
-            },
-            "rejected_candidates": {
-                "type": "array",
-                "maxItems": 5,
-                "items": object_schema(rejection_fields),
-            },
-        },
-        "required": sorted(
-            ["candidates", "selected_candidate_id", "selection_reasons", "rejected_candidates"]
-        ),
-    }
-
-
 def validate_character_naming_design(
     value: object,
     *,
@@ -323,82 +410,141 @@ def validate_character_naming_design(
     reference_names: Sequence[str],
     occupation_context: Sequence[str] = (),
 ) -> CharacterNamingDesignV1:
-    """Validate one Planner proposal against user, Canon, and reference ownership."""
+    """Validate normalized Naming input against user, Canon, and reference ownership."""
 
     if not isinstance(value, Mapping):
-        raise NamingDesignError("character_naming must be an object")
-    expected = {"candidates", "selected_candidate_id", "selection_reasons", "rejected_candidates"}
-    if set(value) != expected:
-        raise NamingDesignError("character_naming has missing or unsupported fields")
+        raise NamingDesignError(
+            "character_naming must be an object",
+            reason_code="naming_object_type_invalid",
+            validation_rule_id="NAMING.OBJECT_TYPE",
+        )
+    expected = set(_VALIDATED_NAMING_INPUT_FIELDS)
+    missing = expected - set(value)
+    extra = set(value) - expected
+    if missing or extra:
+        raise NamingDesignError(
+            "character_naming has missing or unsupported fields",
+            reason_code="naming_object_fields_invalid",
+            validation_rule_id="NAMING.OBJECT_FIELDS",
+            missing_fields=sorted(missing),
+            extra_fields=sorted(extra),
+        )
+    value = {field: value[field] for field in expected}
     raw_candidates = _mapping_sequence(value["candidates"], "candidates")
     if not 3 <= len(raw_candidates) <= 5:
-        raise NamingDesignError("Planner must propose three to five naming candidates")
+        raise NamingDesignError(
+            "Planner must propose three to five naming candidates",
+            reason_code="naming_candidate_count_invalid",
+            field_path="character_naming.candidates",
+            validation_rule_id="NAMING.CANDIDATE_COUNT",
+        )
     raw_rejected = _mapping_sequence(value["rejected_candidates"], "rejected_candidates")
     if len(raw_rejected) > 5:
-        raise NamingDesignError("Planner rejected-candidate list exceeds its bound")
+        raise NamingDesignError(
+            "Planner rejected-candidate list exceeds its bound",
+            reason_code="naming_rejection_limit_exceeded",
+            field_path="character_naming.rejected_candidates",
+            validation_rule_id="NAMING.REJECTION_LIMIT",
+        )
     reasons = _clean_strings(value["selection_reasons"])
-    if not 1 <= len(reasons) <= 4:
-        raise NamingDesignError("selection_reasons must contain one to four concise reasons")
+    if len(reasons) > 4:
+        raise NamingDesignError(
+            "selection_reasons exceeds its bound",
+            reason_code="naming_reason_limit_exceeded",
+            field_path="character_naming.selection_reasons",
+            validation_rule_id="NAMING.REASON_LIMIT",
+        )
 
     candidate_values = tuple(
-        NamingCandidateV1(**_exact_mapping(item, NamingCandidateV1.__dataclass_fields__))
-        for item in raw_candidates
+        _candidate_from_mapping(candidate, index)
+        for index, candidate in enumerate(raw_candidates)
     )
     rejected_values = tuple(
-        NamingCandidateRejectionV1(**_exact_mapping(item, NamingCandidateRejectionV1.__dataclass_fields__))
-        for item in raw_rejected
+        _rejection_from_mapping(item, index) for index, item in enumerate(raw_rejected)
     )
     ids = [item.candidate_id for item in candidate_values]
     if len(ids) != len(set(ids)):
-        raise NamingDesignError("candidate IDs must be unique")
+        index = next(index for index, item in enumerate(ids) if item in ids[:index])
+        raise NamingDesignError(
+            "candidate IDs must be unique",
+            reason_code="naming_candidate_id_duplicate",
+            field_path=f"character_naming.candidates[{index}].candidate_id",
+            validation_rule_id="NAMING.CANDIDATE_ID_UNIQUE",
+        )
     selected_id = _required_text(value["selected_candidate_id"], "selected_candidate_id")
     no_valid_candidate_selected = selected_id == "NO_VALID_CANDIDATE"
     if not no_valid_candidate_selected and selected_id not in ids:
-        raise NamingDesignError("selected_candidate_id must identify one proposed candidate")
+        raise NamingDesignError(
+            "selected_candidate_id must identify one proposed candidate",
+            reason_code="naming_selected_candidate_missing",
+            field_path="character_naming.selected_candidate_id",
+            validation_rule_id="NAMING.SELECTED_CANDIDATE",
+        )
 
     protected = {_name_key(name) for name in canon_names if isinstance(name, str) and name.strip()}
-    references = {_name_key(name) for name in reference_names if isinstance(name, str) and name.strip()}
+    references = {
+        _name_key(name) for name in reference_names if isinstance(name, str) and name.strip()
+    }
     occupation_text = " ".join(
         item for item in (*user_texts, *occupation_context) if isinstance(item, str)
     )
     explicit_names = extract_explicit_character_names(user_texts)
     if len({_name_key(name) for name in explicit_names}) > 1:
-        raise NamingDesignError("user request contains conflicting explicit character names")
+        raise NamingDesignError(
+            "user request contains conflicting explicit character names",
+            reason_code="naming_user_name_conflict",
+            field_path="character_naming.selected_name",
+            validation_rule_id="NAMING.USER_NAME_CONFLICT",
+        )
     explicit_name = explicit_names[0] if explicit_names else None
     if explicit_name is not None:
-        user_reason = _hard_name_invalid_reason(
+        user_error = _hard_name_error(
             explicit_name,
             identity_kind=None,
             occupation_text=occupation_text,
             canon_keys=protected,
             reference_keys=references,
+            field_path="character_naming.selected_name",
         )
-        if user_reason:
-            raise NamingDesignError("explicit user name conflicts with a hard naming rule: " + user_reason)
+        if user_error:
+            raise user_error
     valid: list[NamingCandidateV1] = []
     rejected = list(rejected_values)
-    selected_reason: str | None = None
-    for candidate in candidate_values:
-        reason = _hard_name_invalid_reason(
+    selected_error: NamingDesignError | None = None
+    for index, candidate in enumerate(candidate_values):
+        violation = _hard_name_error(
             candidate.name,
             identity_kind=candidate.identity_kind,
             occupation_text=occupation_text,
             canon_keys=protected,
             reference_keys=references,
+            field_path=f"character_naming.candidates[{index}].name",
         )
-        if reason:
-            rejected.append(NamingCandidateRejectionV1(candidate.candidate_id, candidate.name, reason))
+        if violation:
+            rejected.append(
+                NamingCandidateRejectionV1(candidate.candidate_id, candidate.name, str(violation))
+            )
             if candidate.candidate_id == selected_id:
-                selected_reason = reason
+                selected_error = violation
         else:
             valid.append(candidate)
+    if explicit_name is None and selected_error is not None:
+        raise selected_error
     if len(valid) < 3:
-        raise NamingDesignError("fewer than three valid and distinct naming candidates remain")
+        raise NamingDesignError(
+            "fewer than three valid and distinct naming candidates remain",
+            reason_code="naming_valid_candidate_count_invalid",
+            field_path="character_naming.candidates",
+            validation_rule_id="NAMING.VALID_CANDIDATE_COUNT",
+        )
     _validate_meaningful_diversity(valid)
 
     if no_valid_candidate_selected:
         raise NamingDesignError(
-            "Planner reported no valid name although three candidates passed hard validation"
+            "Planner reported no valid name although three candidates passed hard validation",
+            reason_code="naming_no_valid_selection",
+            field_path="character_naming.selected_candidate_id",
+            validation_rule_id="NAMING.NO_VALID_SELECTION",
         )
 
     if explicit_name is not None:
@@ -409,21 +555,33 @@ def validate_character_naming_design(
         rejected.append(
             NamingCandidateRejectionV1(
                 candidate_id=value["selected_candidate_id"],
-                name=next(item.name for item in candidate_values if item.candidate_id == value["selected_candidate_id"]),
+                name=next(
+                    item.name
+                    for item in candidate_values
+                    if item.candidate_id == value["selected_candidate_id"]
+                ),
                 reason="用户已明确指定角色名，Planner 候选不拥有最终命名权。",
             )
         )
     else:
-        selected_candidate = next(item for item in candidate_values if item.candidate_id == selected_id)
-        if selected_reason is not None:
-            raise NamingDesignError("selected Planner name fails hard validation: " + selected_reason)
+        selected_candidate = next(
+            item for item in candidate_values if item.candidate_id == selected_id
+        )
         selected_name = selected_candidate.name
         owner = CharacterNamingOwner.PLANNER
 
     selected_valid_candidate = next((item for item in valid if item.name == selected_name), None)
     if owner is CharacterNamingOwner.PLANNER and selected_valid_candidate is None:
-        raise NamingDesignError("selected name is absent from the valid candidate set")
-    observations = _quality_observations(valid, selected_valid_candidate)
+        raise NamingDesignError(
+            "selected name is absent from the valid candidate set",
+            reason_code="naming_selected_name_mismatch",
+            field_path="character_naming.selected_name",
+            validation_rule_id="NAMING.SELECTED_NAME_MATCH",
+        )
+    observations = (
+        *_quality_observations(valid, selected_valid_candidate),
+        *_explanation_warnings(valid, reasons, rejected),
+    )
     return CharacterNamingDesignV1(
         candidates=tuple(valid),
         selected_name=selected_name,
@@ -463,39 +621,78 @@ def is_occupation_as_name(name: str, occupation: str) -> bool:
     return False
 
 
-def _hard_name_invalid_reason(
+def _hard_name_error(
     name: str,
     *,
     identity_kind: CharacterNameKind | None,
     occupation_text: str,
     canon_keys: set[str],
     reference_keys: set[str],
-) -> str | None:
+    field_path: str,
+) -> NamingDesignError | None:
     key = _name_key(name)
     if not key or not name.strip():
-        return "名字为空。"
-    if identity_kind is CharacterNameKind.PLACEHOLDER or key in _PLACEHOLDERS or re.fullmatch(
-        r"(?:npc|character|角色)[-_# ]*\w+", key
+        return NamingDesignError(
+            "名字为空。",
+            reason_code="naming_name_empty",
+            field_path=field_path,
+            validation_rule_id="NAMING.NAME_EMPTY",
+        )
+    if (
+        identity_kind is CharacterNameKind.PLACEHOLDER
+        or key in _PLACEHOLDERS
+        or re.fullmatch(r"(?:npc|character|角色)[-_# ]*\w+", key)
     ):
-        return "占位符不能作为正式角色名。"
+        return NamingDesignError(
+            "占位符不能作为正式角色名。",
+            reason_code="naming_placeholder",
+            field_path=field_path,
+            validation_rule_id="NAMING.PLACEHOLDER",
+        )
     if identity_kind is CharacterNameKind.OCCUPATION_DESCRIPTION:
-        return "候选被归类为职业或岗位描述，不能作为独立人物名。"
+        return NamingDesignError(
+            "候选被归类为职业或岗位描述，不能作为独立人物名。",
+            reason_code="naming_occupation_description",
+            field_path=field_path,
+            validation_rule_id="NAMING.OCCUPATION_KIND",
+        )
     if is_occupation_as_name(name, occupation_text):
-        return "名字仍包含当前职业或岗位称谓；地点、等级、期限或事件修饰不会把岗位描述变成人名。"
+        return NamingDesignError(
+            "名字仍包含当前职业或岗位称谓；地点、等级、期限或事件修饰不会把岗位描述变成人名。",
+            reason_code="naming_occupation_collision",
+            field_path=field_path,
+            validation_rule_id="NAMING.OCCUPATION_COLLISION",
+        )
     if key in canon_keys:
-        return "名字与受保护的现有 Canon 角色标识冲突。"
+        return NamingDesignError(
+            "名字与受保护的现有 Canon 角色标识冲突。",
+            reason_code="naming_canon_collision",
+            field_path=field_path,
+            validation_rule_id="NAMING.CANON_COLLISION",
+        )
     if key in reference_keys:
-        return "名字与 Reference Corpus 角色重名，不能直接复制。"
+        return NamingDesignError(
+            "名字与 Reference Corpus 角色重名，不能直接复制。",
+            reason_code="naming_reference_collision",
+            field_path=field_path,
+            validation_rule_id="NAMING.REFERENCE_COLLISION",
+        )
     return None
 
 
 def _validate_meaningful_diversity(candidates: Sequence[NamingCandidateV1]) -> None:
+    """Reject duplicate identities; similar creative forms remain review warnings."""
     for left_index, left in enumerate(candidates):
         for right in candidates[left_index + 1 :]:
             left_key = _name_key(left.name)
             right_key = _name_key(right.name)
-            if _one_character_or_affix_variant(left_key, right_key):
-                raise NamingDesignError("候选名字存在只替换一个字符、前缀或尾音的伪多样性")
+            if left_key == right_key:
+                raise NamingDesignError(
+                    "候选名字重复。",
+                    reason_code="naming_name_duplicate",
+                    field_path="character_naming.candidates",
+                    validation_rule_id="NAMING.NAME_UNIQUE",
+                )
 
 
 def _repeated_candidate_form(
@@ -610,11 +807,14 @@ def _quality_observations(
         f"{left.name} / {right.name}"
         for index, left in enumerate(candidates)
         for right in candidates[index + 1 :]
-        if SequenceMatcher(None, _name_key(left.name), _name_key(right.name)).ratio() >= 0.65
+        if _one_character_or_affix_variant(_name_key(left.name), _name_key(right.name))
+        or SequenceMatcher(None, _name_key(left.name), _name_key(right.name)).ratio() >= 0.65
     ]
     distinctiveness = (
         NamingQualityObservationV1(
-            "distinctiveness", "REVIEW", "拼写相近的候选需要人工比较：" + "；".join(near_pairs)
+            "distinctiveness",
+            "DESIGN_WARNING",
+            "拼写相近的候选需要人工比较：" + "；".join(near_pairs),
         )
         if near_pairs
         else NamingQualityObservationV1(
@@ -644,7 +844,9 @@ def _quality_observations(
         )
     elif len(declared_families) == 1:
         family_status = "SINGLE_FAMILY_DECLARED"
-        family_summary = f"候选均声明为“{declared_families[0]}”；如范围受设定限制，应核对其具体依据。"
+        family_summary = (
+            f"候选均声明为“{declared_families[0]}”；如范围受设定限制，应核对其具体依据。"
+        )
     else:
         family_status = "MULTIPLE_FAMILIES_DECLARED"
         family_summary = "候选声明了不同风格家族：“" + "、".join(declared_families) + "”。"
@@ -658,10 +860,12 @@ def _quality_observations(
     return (
         NamingQualityObservationV1(
             "character_alignment",
-            "RATIONALE_PROVIDED" if selected is not None and selected.character_alignment else "NOT_ASSESSED",
+            "RATIONALE_PROVIDED"
+            if selected is not None and selected.character_alignment
+            else "NOT_ASSESSED",
             "选定候选提供了与角色设定的关联理由；这是可审阅理由，不是客观评分。"
-            if selected is not None
-            else "用户指定了最终名字；候选契合度仍可人工审阅。",
+            if selected is not None and selected.character_alignment
+            else "尚无可审阅的选定候选关联理由，或最终名字由用户指定；需人工审阅。",
         ),
         NamingQualityObservationV1(
             "person_identity",
@@ -677,10 +881,50 @@ def _quality_observations(
         ),
         NamingQualityObservationV1(
             "worldbuilding_fit",
-            "RATIONALE_PROVIDED",
+            "RATIONALE_PROVIDED"
+            if all(item.cultural_inspiration for item in candidates)
+            else "NOT_ASSESSED",
             "文化灵感以 Planner 的简短说明呈现，系统不验证或补造姓名出处。",
         ),
     )
+
+
+def _explanation_warnings(
+    candidates: Sequence[NamingCandidateV1],
+    reasons: Sequence[str],
+    rejected: Sequence[NamingCandidateRejectionV1],
+) -> tuple[NamingQualityObservationV1, ...]:
+    """Keep absent prose visible without inventing rationale or approving quality."""
+
+    warnings = []
+    for index, candidate in enumerate(candidates):
+        for field_name in sorted(_RATIONALE_FIELDS):
+            if not getattr(candidate, field_name):
+                warnings.append(
+                    NamingQualityObservationV1(
+                        f"character_naming.candidates[{index}].{field_name}",
+                        "DESIGN_WARNING",
+                        "命名说明为空，需人工补充和审阅；系统没有补造依据。",
+                    )
+                )
+    if not reasons or any(not reason for reason in reasons):
+        warnings.append(
+            NamingQualityObservationV1(
+                "character_naming.selection_reasons",
+                "DESIGN_WARNING",
+                "命名选择理由不足，尚未完成质量审查。",
+            )
+        )
+    for index, item in enumerate(rejected):
+        if not item.reason:
+            warnings.append(
+                NamingQualityObservationV1(
+                    f"character_naming.rejected_candidates[{index}].reason",
+                    "DESIGN_WARNING",
+                    "未提供该候选的排除理由，需人工审阅。",
+                )
+            )
+    return tuple(warnings)
 
 
 def extract_explicit_character_names(texts: Sequence[str]) -> tuple[str, ...]:
@@ -783,39 +1027,113 @@ def _name_key(value: str) -> str:
 
 def _required_text(value: object, field_name: str) -> str:
     if not isinstance(value, str) or not value.strip():
-        raise NamingDesignError(f"{field_name} must be a non-empty string")
+        raise NamingDesignError(
+            f"{field_name} must be a non-empty string",
+            reason_code="naming_required_text_invalid",
+            field_path=_field_path(field_name),
+            validation_rule_id="NAMING.REQUIRED_TEXT",
+        )
     return value.strip()
+
+
+def _explanation_text(value: object, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise NamingDesignError(
+            "naming explanations must be strings",
+            reason_code="naming_text_type_invalid",
+            field_path=_field_path(field_name),
+            validation_rule_id="NAMING.TEXT_TYPE",
+        )
+    return value.strip()
+
+
+def _field_path(field_name: str) -> str:
+    return (
+        field_name
+        if field_name.startswith("character_naming")
+        else f"character_naming.{field_name}"
+    )
 
 
 def _clean_strings(value: object) -> tuple[str, ...]:
     if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
-        raise NamingDesignError("expected a non-empty array of strings")
+        raise NamingDesignError(
+            "expected an array of strings",
+            reason_code="naming_array_type_invalid",
+            field_path="character_naming.selection_reasons",
+            validation_rule_id="NAMING.ARRAY_TYPE",
+        )
     result: list[str] = []
-    for item in value:
-        if not isinstance(item, str) or not item.strip():
-            raise NamingDesignError("string arrays cannot contain empty values")
-        cleaned = item.strip()
+    for index, item in enumerate(value):
+        cleaned = _explanation_text(item, f"character_naming.selection_reasons[{index}]")
         if cleaned not in result:
             result.append(cleaned)
-    if not result:
-        raise NamingDesignError("expected at least one concise string")
     return tuple(result)
 
 
 def _mapping_sequence(value: object, field_name: str) -> tuple[Mapping[str, Any], ...]:
     if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
-        raise NamingDesignError(f"{field_name} must be an array")
+        raise NamingDesignError(
+            f"{field_name} must be an array",
+            reason_code="naming_array_type_invalid",
+            field_path=_field_path(field_name),
+            validation_rule_id="NAMING.ARRAY_TYPE",
+        )
     result = tuple(value)
     if not all(isinstance(item, Mapping) for item in result):
-        raise NamingDesignError(f"{field_name} entries must be objects")
+        index = next(index for index, item in enumerate(result) if not isinstance(item, Mapping))
+        raise NamingDesignError(
+            f"{field_name} entries must be objects",
+            reason_code="naming_array_item_type_invalid",
+            field_path=f"{_field_path(field_name)}[{index}]",
+            validation_rule_id="NAMING.ARRAY_ITEM_TYPE",
+        )
     return result
 
 
-def _exact_mapping(value: Mapping[str, Any], fields: Mapping[str, object]) -> dict[str, Any]:
+def _exact_mapping(
+    value: Mapping[str, Any],
+    fields: Mapping[str, object],
+    *,
+    field_path: str = "character_naming.quality_observations",
+) -> dict[str, Any]:
     expected = set(fields)
     if set(value) != expected:
-        raise NamingDesignError("candidate fields do not match the Naming Design contract")
+        missing = sorted(expected - set(value))
+        extra = sorted(set(value) - expected)
+        raise NamingDesignError(
+            "candidate fields do not match the Naming Design contract",
+            reason_code="naming_fields_invalid",
+            field_path=f"{field_path}.{missing[0]}" if missing else field_path,
+            validation_rule_id="NAMING.OBJECT_FIELDS",
+            missing_fields=missing,
+            extra_fields=extra,
+        )
     return dict(value)
+
+
+def _candidate_from_mapping(value: Mapping[str, Any], index: int) -> NamingCandidateV1:
+    path = f"character_naming.candidates[{index}]"
+    try:
+        return NamingCandidateV1(
+            **_exact_mapping(value, NamingCandidateV1.__dataclass_fields__, field_path=path)
+        )
+    except NamingDesignError as error:
+        error.field_path = error.field_path.replace("character_naming.candidates[*]", path)
+        raise
+
+
+def _rejection_from_mapping(value: Mapping[str, Any], index: int) -> NamingCandidateRejectionV1:
+    path = f"character_naming.rejected_candidates[{index}]"
+    try:
+        return NamingCandidateRejectionV1(
+            **_exact_mapping(
+                value, NamingCandidateRejectionV1.__dataclass_fields__, field_path=path
+            )
+        )
+    except NamingDesignError as error:
+        error.field_path = error.field_path.replace("character_naming.rejected_candidates[*]", path)
+        raise
 
 
 __all__ = [
@@ -826,8 +1144,10 @@ __all__ = [
     "NamingCandidateV1",
     "NamingDesignError",
     "NamingQualityObservationV1",
+    "NamingIntent",
+    "naming_candidate_diagnostics",
+    "naming_generation_guidance",
     "extract_explicit_character_names",
     "is_occupation_as_name",
-    "naming_design_schema",
     "validate_character_naming_design",
 ]

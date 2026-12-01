@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from agents.canon_checker import CanonChecker
 from agents.character_generation import (
+    CharacterAuthoringToolbox,
     CharacterDesignRequest,
 )
 from agents.character_generation_v2_workflow import (
@@ -31,17 +32,24 @@ from agents.evaluation.runner import EvaluationRunner
 from agents.model_factory import LiveLLMSettings, character_model_from_environment
 from agents.model_protocol import AgentModel
 from agents.models import AgentPrompt, ModelInvocationAudit, ModelTurn
+from agents.provider_profiles import ProviderRoute
 from agents.reliability import (
     OperationDeadline,
     current_invocation_context,
     current_live_execution_progress,
     default_invocation_context,
+    generation_diagnostic_scope,
+    generation_phase,
     invocation_context,
 )
 from character_intelligence.character_draft import CharacterDraft
 from character_intelligence.context import (
     CharacterPlanningContextV2,
     assemble_character_planning_context_v2,
+)
+from character_intelligence.draft_proposal_v1 import (
+    CHARACTER_DRAFT_PROPOSAL_V1,
+    CharacterDraftProposalV1,
 )
 from character_intelligence.field_authorization import (
     CharacterGenerationField,
@@ -62,9 +70,7 @@ from character_intelligence.generator_v2 import (
     CharacterGenerationV2Status,
 )
 from character_intelligence.intent import (
-    ExplicitAgeRequirement,
     parse_character_design_intent,
-    parse_explicit_age_requirement,
     parse_explicit_gender_requirement,
 )
 from character_intelligence.naming_design import CharacterNamingDesignV1
@@ -72,12 +78,22 @@ from character_intelligence.planner import CharacterDesignPlan
 from character_intelligence.planner.character_generation_spec import (
     CHARACTER_GENERATION_V2_ROUTE,
 )
+from character_intelligence.planner.naming_proposal_v2 import NAMING_PROPOSAL_V2_VERSION
 from combat_semantics import CombatRoleProfile
 from knowledge.resolver import KnowledgeResolver
 
-from ..errors import WebApplicationError, map_generation_exception
+from ..errors import (
+    WebApplicationError,
+    attach_failure_diagnostic,
+    map_generation_exception,
+)
+from ..schemas.character_proposals import CharacterEditSuggestionJobRequestDTO
 from ..schemas.characters import CharacterGenerationRequestDTO
 from .live_jobs import LiveJobRegistry, LiveJobSnapshot
+from .llm_provider_settings import (
+    LLMProviderSettingsError,
+    ResolvedLiveProviderConfiguration,
+)
 
 
 class CharacterGenerationRoute(str, Enum):
@@ -92,7 +108,30 @@ DEFAULT_NEW_DESIGN_FIELDS = (
     CharacterGenerationField.DESIGN_PITCH,
     CharacterGenerationField.BACKGROUND,
     CharacterGenerationField.STORY_HOOK,
+    CharacterGenerationField.WEAPON_DESIGN,
 )
+
+
+class _UnconfiguredLiveProviderModel:
+    """Live placeholder that refuses to generate instead of falling back offline.
+
+    WHY: in live mode a missing credential must not stop the Studio from
+    starting — the provider settings page lives in this same app, so aborting
+    assembly would leave the user with no way to fix the configuration. Falling
+    back to ``OfflineCharacterGenerationV2Model`` is equally unacceptable: the
+    generation would look successful while nothing was ever sent to a provider.
+    The failure is therefore deferred to the real model call, where it surfaces as
+    a configuration error (503) with no generated content.
+    """
+
+    def __init__(self, reason: str) -> None:
+        self._reason = reason
+
+    def generate(self, prompt: AgentPrompt) -> ModelTurn:
+        raise ModelConfigurationError(
+            "Live Provider 配置不可用，已拒绝生成而不是回退到离线演示模型。"
+            f"原始原因：{self._reason}"
+        )
 
 
 class OfflineCharacterGenerationV2Model:
@@ -139,36 +178,24 @@ class OfflineCharacterGenerationV2Model:
 
     _NAME_CANDIDATES = (
         {
-            "candidate_id": "c1",
             "name": "Qavren",
             "identity_kind": "PERSONAL_NAME",
             "identity_rationale": "这是独立人名形式，能识别她本人而不依赖任何岗位。",
-            "naming_style": "原创幻想式",
-            "cultural_inspiration": "原创构词，无具体出处主张",
-            "phonetic_rationale": "辅音起音清楚，短尾音利落。",
-            "character_alignment": "适合克制但可靠的角色气质。",
+            "form": "原创幻想式",
             "tradeoffs": "陌生语感需要剧情帮助记忆。",
         },
         {
-            "candidate_id": "c2",
             "name": "Iscalen",
             "identity_kind": "PERSONAL_NAME",
             "identity_rationale": "这是人物自己的名字；即使离开当前工作也仍然称呼她。",
-            "naming_style": "跨文化幻想式",
-            "cultural_inspiration": "原创构词，借鉴开放音节节奏",
-            "phonetic_rationale": "三拍节奏从轻到重，读音有延展感。",
-            "character_alignment": "与温和、独立的角色方向相容。",
+            "form": "跨文化幻想式",
             "tradeoffs": "比短代号更长。",
         },
         {
-            "candidate_id": "c3",
             "name": "Nymora",
             "identity_kind": "PERSONAL_NAME",
             "identity_rationale": "这是个人身份名，不是在陈述她承担的职责。",
-            "naming_style": "简洁幻想式",
-            "cultural_inspiration": "原创构词，没有文化出处主张",
-            "phonetic_rationale": "辅音与开口元音交替，发音连贯。",
-            "character_alignment": "有较强记忆点，适合情感支点。",
+            "form": "简洁幻想式",
             "tradeoffs": "意象较抽象。",
         },
     )
@@ -182,6 +209,17 @@ class OfflineCharacterGenerationV2Model:
         "story_hook": "A new emergency forces her to trust a teammate with the final decision.",
         "ability_concept": "Redirects pressure to create a brief team handoff window.",
         "knowledge_scope": "Local routes and the limits of her own field experience.",
+        "weapon_design": {
+            "name": "待审核的签名武器",
+            "form": "仅用于离线流程验证的合成武器形态。",
+            "category": "原创战斗媒介",
+            "operation": "通过清晰、可读的动作使用该媒介。",
+            "combat_expression": "呈现符合人物定位的具体攻击或支援动作，不包含数值。",
+            "special_properties": "不新增未经确认的世界规则或能力机制。",
+            "character_connection": "仅为合成数据，供离线流程测试。",
+            "limitations": "不提供无限能力、固定数值或额外战斗规则。",
+            "design_status": "UNREVIEWED",
+        },
     }
 
     def generate(self, prompt: AgentPrompt) -> ModelTurn:
@@ -206,12 +244,40 @@ class OfflineCharacterGenerationV2Model:
                     "mechanic_identity_direction": "A short response window rewards deliberate timing.",
                 },
                 "character_naming": {
+                    "proposal_version": NAMING_PROPOSAL_V2_VERSION,
                     "candidates": [dict(item) for item in self._NAME_CANDIDATES],
-                    "selected_candidate_id": "c1",
-                    "selection_reasons": ["The compact sound fits the restrained character direction."],
+                    "selected_candidate_index": 1,
+                    "selection_rationale": "The compact sound fits the restrained character direction.",
                     "rejected_candidates": [],
                 },
             }
+        elif prompt.response_format == CHARACTER_DRAFT_PROPOSAL_V1:
+            draft = self._draft_output(prompt)
+            output = {
+                "proposal_version": CHARACTER_DRAFT_PROPOSAL_V1,
+                "name": draft["name"],
+                "legal_age_status": draft["legal_age_status"],
+                "relationship_ideas": [
+                    "A teammate must decide when to carry part of another person's risk."
+                ],
+                "visual_direction": "A compact silhouette with a bright crossing-line motif.",
+            }
+            output.update(
+                {
+                    field_name: draft[field_name]
+                    for field_name in (
+                        "occupation",
+                        "social_role",
+                        "design_pitch",
+                        "personality",
+                        "background",
+                        "story_hook",
+                        "ability_concept",
+                        "knowledge_scope",
+                    )
+                    if draft[field_name]
+                }
+            )
         elif prompt.response_format in {"character_draft", "character_draft_recovery"}:
             output = self._draft_output(prompt)
         else:
@@ -244,14 +310,6 @@ class OfflineCharacterGenerationV2Model:
         naming = spec.get("naming_design")
         if not isinstance(naming, Mapping) or not isinstance(naming.get("selected_name"), str):
             raise ValueError("V2 offline spec has no frozen name")
-        age_requirement_data = spec.get("age_requirement")
-        age_requirement = None
-        if age_requirement_data is not None:
-            if not isinstance(age_requirement_data, Mapping):
-                raise ValueError("V2 offline spec has an invalid age requirement")
-            age_requirement = ExplicitAgeRequirement.from_mapping(
-                age_requirement_data
-            )
         requested_affiliation_id = spec.get("requested_affiliation_id")
         if requested_affiliation_id is not None and not isinstance(
             requested_affiliation_id, str
@@ -267,12 +325,7 @@ class OfflineCharacterGenerationV2Model:
             "status": "draft",
             "name": naming["selected_name"],
             "canonical_character_id": None,
-            "age": age_requirement.preferred_age if age_requirement else None,
-            "age_range": (
-                f"{age_requirement.minimum_age}-{age_requirement.maximum_age}"
-                if age_requirement and age_requirement.approximate
-                else None
-            ),
+            "legal_age_status": "unknown",
             "gender": self._gender_value(spec.get("gender_requirement")),
             "faction_id": requested_affiliation_id,
             "occupation": "",
@@ -286,6 +339,7 @@ class OfflineCharacterGenerationV2Model:
             "relationships": [],
             "ability_concept": "",
             "knowledge_scope": "",
+            "weapon_design": None,
             "canon_basis": [],
             "new_design_elements": [],
             "open_questions": [],
@@ -350,6 +404,44 @@ class CharacterGenerationApplicationResult:
         return tuple((*planning, *generation, *repair))
 
 
+@dataclass(frozen=True)
+class CharacterGenerationProposalApplicationResult:
+    """Generated Live proposal before formal draft validation or approval."""
+
+    request: CharacterDesignRequest
+    generator_result: CharacterGenerationV2Result
+    proposal: CharacterDraftProposalV1
+    design_plan: CharacterDesignPlan
+    workflow_audit: CharacterGenerationV2WorkflowAudit
+    call_accounting: CharacterGenerationCallAccounting
+    naming_design: CharacterNamingDesignV1
+    route: CharacterGenerationRoute = CharacterGenerationRoute.CHARACTER_GENERATION_V2
+
+    @property
+    def model_invocations(self) -> tuple[ModelInvocationAudit, ...]:
+        return tuple(
+            (*self.workflow_audit.planning_model_invocations, *self.generator_result.audit.model_invocations)
+        )
+
+
+@dataclass(frozen=True)
+class PreparedCharacterGenerationJob:
+    """Provider route and work closure prepared without invoking the provider."""
+
+    provider: str
+    model: str
+    work: Callable[[], object]
+
+
+@dataclass(frozen=True)
+class PreparedCharacterEditSuggestionJob:
+    """Current provider route and one existing-character patch operation."""
+
+    provider: str
+    model: str
+    work: Callable[[], object]
+
+
 class _CompletedDraftSource:
     """Adapt only a completed shared draft to the existing authoring workflow."""
 
@@ -370,17 +462,21 @@ class CharacterGenerationApplication:
         repair_agent: CharacterRepairAgent | None = None,
         checker: CanonChecker | None = None,
         evaluation_runner: EvaluationRunner | None = None,
+        model_factory: Callable[..., AgentModel] | None = None,
         generation_mode: str = "offline",
         environment: Mapping[str, str] | None = None,
         default_new_design_fields: tuple[CharacterGenerationField, ...] = DEFAULT_NEW_DESIGN_FIELDS,
         operation_deadline_seconds: float = 90.0,
+        live_provider_resolver: Callable[[], ResolvedLiveProviderConfiguration] | None = None,
         v2_workflow: CharacterGenerationV2Workflow,
     ) -> None:
         if generation_mode not in {"offline", "live"}:
             raise ValueError("generation_mode must be 'offline' or 'live'")
         self.generation_mode = generation_mode
         self.environment = dict(environment) if environment is not None else None
+        self.model_factory = model_factory
         self.default_new_design_fields = tuple(default_new_design_fields)
+        self.live_provider_resolver = live_provider_resolver
         self.checker = checker or CanonChecker()
         self.evaluation_runner = evaluation_runner or EvaluationRunner()
         if not isinstance(v2_workflow, CharacterGenerationV2Workflow):
@@ -424,25 +520,29 @@ class CharacterGenerationApplication:
         *,
         route: CharacterGenerationRoute = CharacterGenerationRoute.CHARACTER_GENERATION_V2,
         field_authorization_request: CharacterFieldAuthorizationRequest | None = None,
-    ) -> CharacterGenerationApplicationResult:
-        try:
-            if route is not CharacterGenerationRoute.CHARACTER_GENERATION_V2:
-                raise ValueError("only Character Generation V2 is available in production")
-            request = self.to_domain_request(payload)
-            with default_invocation_context(
-                budget_seconds=self.operation_deadline_seconds,
-            ) if self.generation_mode == "live" else nullcontext():
-                return self._generate_v2(request, field_authorization_request)
-        except WebApplicationError:
-            raise
-        except Exception as error:
-            raise map_generation_exception(error) from error
+    ) -> CharacterGenerationApplicationResult | CharacterGenerationProposalApplicationResult:
+        with generation_diagnostic_scope():
+            try:
+                if route is not CharacterGenerationRoute.CHARACTER_GENERATION_V2:
+                    raise ValueError("only Character Generation V2 is available in production")
+                with generation_phase("request_validation"):
+                    request = self.to_domain_request(payload)
+                with default_invocation_context(
+                    budget_seconds=self.operation_deadline_seconds,
+                ) if self.generation_mode == "live" else nullcontext():
+                    with generation_phase("v2_generation"):
+                        return self._generate_v2(request, field_authorization_request)
+            except WebApplicationError as error:
+                attach_failure_diagnostic(error, error)
+                raise
+            except Exception as error:
+                raise map_generation_exception(error) from error
 
     def _generate_v2(
         self,
         request: CharacterDesignRequest,
         field_authorization_request: CharacterFieldAuthorizationRequest | None,
-    ) -> CharacterGenerationApplicationResult:
+    ) -> CharacterGenerationApplicationResult | CharacterGenerationProposalApplicationResult:
         if self.v2_workflow is None:
             raise ValueError("the explicit V2 route is not configured")
 
@@ -495,22 +595,43 @@ class CharacterGenerationApplication:
         generated = workflow_result.generator_result
         if generated.status is not CharacterGenerationV2Status.COMPLETED:
             failure = generated.failure_reason
+            details: dict[str, object] = {
+                "reason_code": failure.value if failure is not None else "unknown_failure",
+                "failure_stage": "v2_generation",
+            }
+            if generated.audit.proposal_version is not None:
+                details["response_contract"] = generated.audit.proposal_version
+            if generated.audit.proposal_failure_code is not None:
+                details.update(
+                    {
+                        "reason_code": generated.audit.proposal_failure_code,
+                        "field_path": generated.audit.proposal_failure_path,
+                    }
+                )
             raise WebApplicationError(
                 "CHARACTER_GENERATION_V2_FAILED",
-                "Character Generation V2 could not produce a valid draft.",
+                "Character Generation V2 could not produce a valid draft proposal.",
                 status_code=502,
                 stage="generation",
                 retryable=False,
-                details={
-                    "reason_code": failure.value if failure is not None else "unknown_failure",
-                },
+                details=details,
                 model_invocations=(
                     *workflow_result.audit.planning_model_invocations,
                     *generated.audit.model_invocations,
                 ),
             )
+        if generated.proposal is not None:
+            return CharacterGenerationProposalApplicationResult(
+                request=request,
+                generator_result=generated,
+                proposal=generated.proposal,
+                design_plan=workflow_result.evaluation_design_plan,
+                workflow_audit=workflow_result.audit,
+                call_accounting=workflow_result.call_accounting,
+                naming_design=workflow_result.naming_design,
+            )
         if generated.draft is None:
-            raise RuntimeError("completed V2 generation returned no CharacterDraft")
+            raise RuntimeError("completed V2 generation returned no draft or proposal")
 
         parent_invocation = current_invocation_context()
         repair_context = nullcontext()
@@ -582,15 +703,16 @@ class CharacterGenerationApplication:
         request: CharacterDesignRequest,
     ) -> EvaluationResult:
         progress = current_live_execution_progress()
-        if progress is not None:
-            progress.mark_phase("EVALUATION")
-        evaluation = self.evaluation_runner.run(
-            subject,
-            evaluation_id=f"evaluation:{request.request_id}",
-        )
-        if progress is not None:
-            progress.mark_phase("EVALUATION", stage="EVALUATION_COMPLETED")
-        return evaluation
+        with generation_phase("evaluation"):
+            if progress is not None:
+                progress.mark_phase("EVALUATION")
+            evaluation = self.evaluation_runner.run(
+                subject,
+                evaluation_id=f"evaluation:{request.request_id}",
+            )
+            if progress is not None:
+                progress.mark_phase("EVALUATION", stage="EVALUATION_COMPLETED")
+            return evaluation
 
     def submit_live_job(
         self,
@@ -599,38 +721,178 @@ class CharacterGenerationApplication:
     ) -> LiveJobSnapshot:
         """Submit this same V2 workflow to the shared live registry."""
 
+        prepared = self.prepare_live_job(payload)
+        return registry.submit(
+            kind="character_generation",
+            provider=prepared.provider,
+            model=prepared.model,
+            work=prepared.work,
+        )
+
+    def prepare_live_job(
+        self,
+        payload: CharacterGenerationRequestDTO,
+    ) -> PreparedCharacterGenerationJob:
+        """Resolve the current Live route and prepare the shared V2 work closure."""
+
+        resolved_configuration: ResolvedLiveProviderConfiguration | None = None
         try:
-            settings = LiveLLMSettings.from_environment(self.environment)
+            if self.live_provider_resolver is not None:
+                resolved_configuration = self.live_provider_resolver()
+                settings = LiveLLMSettings.from_environment(
+                    self.environment,
+                    runtime_route=resolved_configuration.route,
+                    api_key_override=resolved_configuration.api_key,
+                )
+            else:
+                settings = LiveLLMSettings.from_environment(self.environment)
+        except LLMProviderSettingsError as error:
+            raise WebApplicationError(
+                error.code,
+                error.message,
+                status_code=error.status_code,
+                stage="routing",
+                retryable=False,
+            ) from error
         except ModelConfigurationError as error:
             raise WebApplicationError(
                 "CHARACTER_LIVE_CONFIGURATION_INVALID",
-                "The backend live provider is not configured for this request.",
+                "The backend live provider configuration is invalid for this request.",
                 status_code=503,
                 stage="routing",
                 retryable=False,
             ) from error
         service = self
-        if self.generation_mode != "live":
+        if self.generation_mode != "live" or resolved_configuration is not None:
             try:
                 service = build_character_generation_v2_application(
                     environment=self.environment,
+                    model_factory=self.model_factory,
                     generation_mode="live",
+                    live_provider_route=(
+                        resolved_configuration.route
+                        if resolved_configuration is not None
+                        else None
+                    ),
+                    live_api_key=(
+                        resolved_configuration.api_key
+                        if resolved_configuration is not None
+                        else None
+                    ),
+                    live_provider_resolver=self.live_provider_resolver,
                 )
+            except LLMProviderSettingsError as error:
+                raise WebApplicationError(
+                    error.code,
+                    error.message,
+                    status_code=error.status_code,
+                    stage="routing",
+                    retryable=False,
+                ) from error
             except ModelConfigurationError as error:
                 raise WebApplicationError(
                     "CHARACTER_LIVE_CONFIGURATION_INVALID",
-                    "The backend live provider is not configured for this request.",
+                    "The backend live provider configuration is invalid for this request.",
                     status_code=503,
                     stage="routing",
                     retryable=False,
                 ) from error
         from ..mappers.character_generation import to_character_generation_response
 
-        return registry.submit(
-            kind="character_generation",
+        def work():
+            with generation_phase("response_mapping"):
+                result = service.generate(payload)
+                return to_character_generation_response(payload, result)
+
+        return PreparedCharacterGenerationJob(
             provider=settings.provider,
             model=settings.model,
-            work=lambda: to_character_generation_response(payload, service.generate(payload)),
+            work=work,
+        )
+
+    def prepare_edit_suggestion_job(
+        self,
+        proposal_service,
+        proposal_id: str,
+        payload: CharacterEditSuggestionJobRequestDTO,
+    ) -> PreparedCharacterEditSuggestionJob:
+        """Resolve the live route and bind it to the edit-specific response contract."""
+
+        resolved_configuration: ResolvedLiveProviderConfiguration | None = None
+        try:
+            if self.live_provider_resolver is not None:
+                resolved_configuration = self.live_provider_resolver()
+                settings = LiveLLMSettings.from_environment(
+                    self.environment,
+                    runtime_route=resolved_configuration.route,
+                    api_key_override=resolved_configuration.api_key,
+                )
+            else:
+                settings = LiveLLMSettings.from_environment(self.environment)
+        except LLMProviderSettingsError as error:
+            raise WebApplicationError(
+                error.code,
+                error.message,
+                status_code=error.status_code,
+                stage="routing",
+                retryable=False,
+            ) from error
+        except ModelConfigurationError as error:
+            raise WebApplicationError(
+                "CHARACTER_LIVE_CONFIGURATION_INVALID",
+                "实时模型配置无效，未生成角色修改建议。",
+                status_code=503,
+                stage="routing",
+                retryable=False,
+            ) from error
+
+        service = self
+        if self.generation_mode != "live" or resolved_configuration is not None:
+            try:
+                service = build_character_generation_v2_application(
+                    environment=self.environment,
+                    model_factory=self.model_factory,
+                    generation_mode="live",
+                    live_provider_route=(
+                        resolved_configuration.route
+                        if resolved_configuration is not None
+                        else None
+                    ),
+                    live_api_key=(
+                        resolved_configuration.api_key
+                        if resolved_configuration is not None
+                        else None
+                    ),
+                    live_provider_resolver=self.live_provider_resolver,
+                )
+            except LLMProviderSettingsError as error:
+                raise WebApplicationError(
+                    error.code,
+                    error.message,
+                    status_code=error.status_code,
+                    stage="routing",
+                    retryable=False,
+                ) from error
+            except ModelConfigurationError as error:
+                raise WebApplicationError(
+                    "CHARACTER_LIVE_CONFIGURATION_INVALID",
+                    "实时模型配置无效，未生成角色修改建议。",
+                    status_code=503,
+                    stage="routing",
+                    retryable=False,
+                ) from error
+
+        def work():
+            return proposal_service.generate_edit_suggestion(
+                proposal_id,
+                payload,
+                service.v2_workflow.model,
+            )
+
+        return PreparedCharacterEditSuggestionJob(
+            provider=settings.provider,
+            model=settings.model,
+            work=work,
         )
 
 
@@ -639,8 +901,13 @@ def build_character_generation_v2_application(
     environment: Mapping[str, str] | None = None,
     model_factory: Callable[..., AgentModel] | None = None,
     generation_mode: str = "offline",
+    live_provider_route: ProviderRoute | None = None,
+    live_api_key: str | None = None,
+    live_provider_resolver: Callable[[], ResolvedLiveProviderConfiguration] | None = None,
     default_new_design_fields: tuple[CharacterGenerationField, ...] = DEFAULT_NEW_DESIGN_FIELDS,
-    optional_new_design_fields: tuple[CharacterGenerationField, ...] = (),
+    optional_new_design_fields: tuple[CharacterGenerationField, ...] = (
+        CharacterGenerationField.WEAPON_DESIGN,
+    ),
 ) -> CharacterGenerationApplication:
     """Build the one production V2 Application in offline or live mode."""
 
@@ -661,17 +928,30 @@ def build_character_generation_v2_application(
     optional_field_set = frozenset(optional_fields)
 
     if model_factory is not None:
-        generation_model = model_factory(
-            environment=environment,
-            mode_override=generation_mode,
-        )
+        model_options: dict[str, object] = {
+            "environment": environment,
+            "mode_override": generation_mode,
+        }
+        if live_provider_route is not None or live_api_key is not None:
+            model_options["runtime_route"] = live_provider_route
+            model_options["api_key_override"] = live_api_key
+        generation_model = model_factory(**model_options)
     elif generation_mode == "offline":
         generation_model = OfflineCharacterGenerationV2Model()
     else:
-        generation_model = character_model_from_environment(
-            environment=environment,
-            mode_override="live",
-        )
+        try:
+            generation_model = character_model_from_environment(
+                environment=environment,
+                mode_override="live",
+                runtime_route=live_provider_route,
+                api_key_override=live_api_key,
+            )
+        except ModelConfigurationError as error:
+            # INVARIANT: live 模式绝不回退到离线演示模型，也不在装配期阻止启动。
+            # WHY: 装配期抛出会让设置页面不可达（它在同一个 app 里），而回退到
+            # OfflineCharacterGenerationV2Model 会让用户误以为生成成功。改成"调用
+            # 即失败"的占位模型，失败点落在真正的生成请求上。
+            generation_model = _UnconfiguredLiveProviderModel(str(error))
 
     resolver = KnowledgeResolver()
     checker = CanonChecker(resolver=resolver)
@@ -691,7 +971,6 @@ def build_character_generation_v2_application(
         parsed_intent = replace(
             parsed_intent,
             raw_request=request.brief,
-            age_requirement=parse_explicit_age_requirement(intent_text),
             gender_requirement=parse_explicit_gender_requirement(intent_text),
         )
         plan = CharacterDesignPlan.from_intent(
@@ -728,10 +1007,22 @@ def build_character_generation_v2_application(
             return spec_inputs
         return replace(spec_inputs, required_generation_fields=required_fields)
 
+    world_rules_view = CharacterAuthoringToolbox.world_rules_view()
+    world_rules_result = world_rules_view.get("result")
+    if world_rules_view.get("status") != "ok" or not isinstance(
+        world_rules_result, Mapping
+    ):
+        raise ValueError("World Rules projection did not return a valid result.")
+    authoring_guideline = world_rules_result.get("authoring_guideline")
+    if not isinstance(authoring_guideline, Mapping):
+        raise ValueError("World Rules projection is missing authoring guidance.")
+
     workflow = CharacterGenerationV2Workflow(
         model=generation_model,
         context_builder=build_context,
         spec_inputs_provider=build_spec_inputs,
+        authoring_guideline=authoring_guideline,
+        proposal_mode=generation_mode == "live",
     )
     repair_model: AgentModel = (
         DeterministicCharacterRepairModel()
@@ -741,9 +1032,11 @@ def build_character_generation_v2_application(
     return CharacterGenerationApplication(
         repair_agent=CharacterRepairAgent(repair_model, checker=checker),
         checker=checker,
+        model_factory=model_factory,
         generation_mode=generation_mode,
         environment=environment,
         default_new_design_fields=new_design_fields,
+        live_provider_resolver=live_provider_resolver,
         v2_workflow=workflow,
     )
 

@@ -4,49 +4,340 @@ stories:
   - id: story_after_the_show_001
     title: 散场之后
     canon_status: established
+    content_status:
+      narrative: approved_story_canon
+      runtime: five_node_linear_progression
+      level_and_combat_mechanics: design_only_not_implemented
     setting:
       city_id: city_linzhou
       district_name: 南栈街区
-      venue_type: small_commercial_community_performance_venue
-      time_context: evening_performance_and_following_days
-    involved_faction_ids: [faction_001, faction_005, faction_006]
-    featured_character_ids: [char_launch_001, char_launch_004, char_launch_007]
-    premise: 一次小型商业与社区联合晚间演出正常结束后，观众离场动线与临时装卸、撤场动线在共享窄点发生冲突。
+      venue_type: unnamed_small_theater
+      time_context: after_recent_evening_performances
+    involved_faction_ids: [faction_001]
+    featured_character_ids: [char_launch_001, char_launch_004, char_launch_005]
+    premise: 南栈街区一间小剧场在演出结束后，旧布景开始自行重现过去的舞台片段；玩家接下委托，调查异常并帮助剧场恢复演出。
+    commission:
+      display_name: 我们剧场好像闹鬼了？
+      source: 南栈街区·某小剧场
+      copy_status: approved_verbatim
+      approved_copy: |-
+        ### 新委托｜「我们剧场好像闹鬼了？」
+
+        **来自：南栈街区·某小剧场**
+
+        那个……请问你们接闹鬼的委托吗？
+
+        我们剧场最近出了点怪事。
+
+        明明已经散场了，舞台上的灯却总会自己亮起来。有时候还能听见有人在后台搬东西，可进去一看，一个人都没有。
+
+        本来以为是设备老化，就把负责维修的人找来了。
+
+        结果昨天晚上，他亲眼看见一扇拆下来的道具门自己打开了。
+
+        更麻烦的是，我们下周还有演出，总不能一直关门吧……
+
+        总之，能不能麻烦你们过来看看？
+
+        **P.S.** 如果到了以后听见有人鼓掌，千万别急着进去谢幕。我们已经吃过一次亏了。
+    opening_dialogue:
+      - speaker: 唐栖
+        line: 闹鬼不在我们的业务分类里。
+      - speaker: 主角
+        line: 那这单怎么接？
+      - speaker: 唐栖
+        line: ……先按设备异常登记吧。
     objective_facts:
-      - 演出本身正常结束，事故发生在散场与撤场交接阶段。
-      - 散场窗口与撤场启动时间交接不清，器材车在观众流完全结束前进入共享区域。
-      - 动线冲突造成短时间拥堵和现场流程暂停，没有升级为重大灾难。
-      - 一名撤场工作人员在避让时跌倒并轻度扭伤脚踝，接受正常现场处置与后续交接，无重伤或死亡。
-      - 事故原因是普通的时间交接和路线分离失败，不是任何人的能力暴走。
-      - 公共安全体系对事故完成正式记录，后续争议集中于事实表述、流程责任、轻伤处置费用、撤场安排与整改要求。
-      - 协理联合会登记并转介后续协调委托；协理工作不替代行政、医疗、保险或司法判断。
-    organization_facts:
-      incident_response_faction_id: faction_005
-      community_coordination_faction_id: faction_006
-      case_registration_faction_id: faction_001
+      - 玩家主角在协理事务所收到来自南栈街区某小剧场的委托；故事从接单开始，不以前情演出、谢幕、首次异常或设备检查作为独立开场。
+      - 玩家与唐栖接受委托并前往剧场；抵达时剧场已暂时停止演出，余弦与 Milo 正在讨论异常舞台的处理方式。
+      - 余弦希望先查清重现的旧布景承载的创作经历，不愿在调查前一概拆除；Milo 优先确认现实舞台结构和设备安全。双方立场各有依据。
+      - 首次探索时，玩家从特定方向打开一扇原本通往道具仓库的舞台门，看见门后出现一排空荡荡的观众席；舞台灯光亮起，不存在的观众鼓掌，随后响起报幕声“下一场演出，即将开始。”
+      - 后续舞台异常混合不同年代、排练记录和演出版本的片段；部分布景确实移动，部分变化表现为空间参照与视觉感知错位。
+      - 玩家通过真实舞台结构、旧演出资料、现场观察和角色提供的信息逐步判断异常规律；故事不把所有谜题压缩成寻找并破坏三个固定锚点。
+      - 余弦认出一段未曾正式公演的旧舞台场景，并试图重现其中动作；Milo 认为继续尝试会再次触发危险换景结构，要求她停止。玩家需要基于现场证据参与判断。
+      - 最后的局部遭遇以“换景客”为本故事中的暂用称呼；该称呼不建立通用异偏物种或跨故事怪物分类。
+      - 异常停止后，剧场恢复正常运作。余弦承认部分旧连接存在安全问题，Milo 也承认旧布景承载着创作经历；二人只形成有限共识和一次排练邀请，不确立恋爱关系或固定搭档关系。
+    investigation_conclusion:
+      status: supported_but_incomplete_in_story
+      complete_causal_mechanism_proven: false
+      summary: 剧情中的初步调查认为，长期使用的定位标记、旧布景、换景装置及相关能力使用痕迹可能形成相互兼容的余差；近期设备变动重新连接部分原本分离的结构，不同异常响应因而逐渐形成反馈。此为逐步得到支持但未完全证明的调查结论，不是城市级通用形成定律。
+    chapters:
+      - act: 1
+        id: act_nanzhan_commission
+        title: 来自南栈的委托
+        runtime_node_id: node_commission
+        story_beats:
+          - 玩家阅读已批准委托文案，与唐栖完成短对白并接单前往剧场。
+          - 抵达后认识余弦与 Milo，并介入二人对旧布景处理方式的分歧。
+          - 玩家首次探索舞台门、空观众席、灯光、掌声和报幕声。
+        gameplay_design:
+          - 接取委托并前往南栈。
+          - 调查异常舞台，第一次遭遇超自然换景。
+      - act: 2
+        id: act_unlisted_performance
+        title: 不在节目单上的演出
+        runtime_node_id: node_anomaly_investigation
+        story_beats:
+          - 玩家遭遇来自不同年代、排练记录和演出版本的混合场景。
+          - 调查区分真实布景移动与空间参照、视觉感知错位。
+        gameplay_design:
+          - 辨认舞台门与真实出口，调查道具布局、旧走位标记、光照和视角。
+          - 结合舞台结构、旧演出资料及角色偏置判断现场；不将谜题统一成破坏锚点。
+      - act: 3
+        id: act_who_decides_the_performance
+        title: 谁决定一场演出应该是什么样子？
+        runtime_node_id: node_stage_dispute
+        story_beats:
+          - 玩家发现异常重新组合多年间未正式上演、废弃或被修改的舞台片段，并逐步形成未完全证实的调查结论。
+          - 余弦和 Milo 围绕未公演场景是否应当重现发生争执；玩家根据现场信息作出判断，不用一句抽象道理替代行动。
+        key_dialogue:
+          - speaker: Milo
+            line: 你知道这扇门后面根本没有房间。
+          - speaker: 余弦
+            line: 可它以前确实通向那个房间。
+          - speaker: Milo
+            line: 那是在戏里。
+          - speaker: 余弦
+            line: 我知道。
+      - act: 4
+        id: act_last_changeover
+        title: 最后一次换景
+        runtime_node_id: node_last_changeover
+        story_beats:
+          - 玩家面对由旧舞台门、折叠布景、幕布、移动平台和换景装置构成、外形近似无固定面容换景员的高大拟人异常体。
+          - 异常体随舞台变化重新组合；场景和动作设计强调二次元动作游戏 Boss 的辨识度与冲击力。
+          - 最后一次换景中所有舞台门同时打开，门后是完全空白的舞台；灯光逐渐熄灭，异常停止。
+        encounter_design:
+          canon_scope: this_story_only
+          temporary_name: 换景客
+          global_species_canon: false
+          implementation_status: design_only_not_runtime_implemented
+          phases:
+            - name: 错场
+              function: 移动布景、舞台门和滑动平台改变战场；玩家通过战斗与观察适应场地变化。
+            - name: 对位
+              function: 旧演出站位标记成为异常触发条件；玩家判断何时借用参照点、何时主动打破旧走位。余弦可帮助队友重新确认现实位置，但不强迫移动或控制异常。
+            - name: 拆景
+              function: Milo 找到能让换景结构持续响应的现实连接；玩家通过战斗或场景互动创造安全处理窗口，Milo 可用设备知识和自身偏置短时稳定兼容连接。
+          resolution_options:
+            - 击溃当前活动结构
+            - 通过场景互动改变换景规律
+            - 配合队友能力制造破绽
+          constraints:
+            - 不要求依次破坏三个固定机关。
+            - Milo 的能力不凭空修复设备、不连接不相容结构，也不自动切断异偏。
+      - act: 5
+        id: act_theater_reopens
+        title: 剧场还会继续开门
+        runtime_node_id: node_theater_reopens
+        story_beats:
+          - 异常解除，剧场恢复正常运作，不升级为重大城市灾难，也不揭露隐藏反派或秘密实验。
+          - 余弦与 Milo 对旧布景的安全和创作价值形成有限共识；两人没有突然变成亲密好友或固定搭档。
+          - 余弦邀请 Milo 来看不依赖大型换景装置的新形式排练，Milo 最终答应收下时间安排。
+        ending_dialogue:
+          - speaker: stage_direction
+            line: 希望下一次演出尝试一种不需要大型换景装置的舞台形式。
+          - speaker: Milo
+            line: 已经确定方案了吗？
+          - speaker: 余弦
+            line: 没有。
+          - speaker: Milo
+            line: 那先别找我报价。
+          - speaker: 余弦
+            line: 所以我是在邀请你来看看排练。
+          - speaker: stage_direction
+            line: Milo 沉默片刻。
+          - speaker: Milo
+            line: 排练和维修，是两回事。
+          - speaker: 余弦
+            line: 那你来不来？
+          - speaker: Milo
+            line: ……时间发我。
+        relationship_change:
+          scope: this_story_only
+          facts:
+            - 余弦开始把 Milo 视作可能理解创作劳动的观众，而不只是设备维护者。
+            - Milo 愿意以排练观众身份了解新的舞台尝试，但没有承诺维修、固定合作或私人关系。
     character_facts:
       - character_id: char_launch_001
-        participation: case_assignee
-        boundary: 仅为运行时协调委托，不形成静态 faction、role、responsibility 或 knowledge grant。
+        participation: commission_colleague_and_field_support
+        boundary: 唐栖与玩家共同前往现场并提供同事协助；玩家始终是调查、判断、交互和战斗的行动主体。唐栖的偏置只涉及她亲自走通并确认过的现实节点组成的短行动链，不是万能导航、空间改变或证据全知。
       - character_id: char_launch_004
-        participation: stage_worker_and_witness
-        boundary: witness 不是 incident assignment，也不是内部复盘 assignment。
-      - character_id: char_launch_007
-        participation: onsite_incident_handler
-        boundary: 仅负责现场急救、活动安全处置和事实交接，不是 incident_professional_lead 或内部复盘成员。
+        participation: performer_and_stage_worker
+        boundary: 余弦可通过自己站定并让相关者理解的现实参照点，帮助明确注意、站位和行动关系；不能控制思想、强迫移动、跨越距离或制造物体。异常舞台可独立移动布景；参照点偶然符合旧走位时可能间接加强响应，但余弦没有制造异偏或失控。
+      - character_id: char_launch_005
+        participation: equipment_maintainer_and_investigation_partner
+        boundary: Milo 必须理解现实兼容连接并亲手正确扣合，才能短时稳定同类连接；不能连接不相容对象、修复彻底失去结构的物品或自动修好设备，也不能仅凭能力切断异偏。
     ability_facts:
-      - 余弦在人员停止继续涌入后，以现实参照点帮助临时等候和引导；她没有强迫任何人移动。
-      - 纪衡只在伤员经现实处置进入可观察、相对稳定状态后配合持续观察和交接；他的偏置没有治疗或恢复损伤。
+      - 唐栖仅能短时维持本人亲自走通、确认过的一组现实节点顺序；未亲自确认的路径不能当作已知路线。
+      - 余弦的能力作用于现实参照点附近的注意、站位和行动关系，不操纵意志或空间；她选择的点可能与异常旧走位重合，但这只是局部交互。
+      - Milo 的偏置只在他理解连接并亲手正确完成一次扣合后，短时增强兼容连接的稳定性；能力不等于自动维修或异偏解除。
     player_participation:
       present: true
-      narrative_function: 新入职正式协理人随协调委托参与初步事实整理。
+      narrative_function: 玩家主角是整段剧情的主要行动者，拥有调查、判断、场景交互和战斗参与空间；唐栖、余弦和 Milo 提供各自有限的协作。
       player_identity_integration: deferred
       character_id: null
     exclusions:
-      - ability_rampage
-      - terrorism
-      - secret_experiment
-      - hidden_conspiracy
-      - mysterious_agency
-      - government_coverup
-      - world_truth_reveal
+      - ordinary_postshow_route_conflict_is_not_a_required_event
+      - no_ankle_injury_or_public_safety_casework_in_this_story
+      - no_hidden_villain_or_secret_experiment
+      - no_city_scale_disaster
+      - no_new_large_organization
+      - no_global_species_canon_for_the_stage_anomaly
+      - no_forced_romance_or_fixed_duo
+      - no_player_prophecy_lineage_or_savior_identity
+
+  - id: story_zero_exit_prologue_001
+    title: 第零号出口
+    canon_status: established
+    content_status:
+      narrative: approved_story_canon
+      runtime: five_node_linear_progression
+      gameplay_and_combat_mechanics: not_defined
+    narrative_detail_reference:
+      path: docs/along_street_zero_exit_guide_mission_v0.1.md
+      status: DESIGN_PROPOSAL / PENDING_HUMAN_REVIEW
+      scope: 灾难现场具体地点与过程、现场新增人物、临洲线索媒介及具体内容、介绍函格式与签发授权、标题的现场解释。
+    setting:
+      city_id: city_linzhou
+      district_name: 未指定（仅确认故事进入临洲市）
+      venue_type: 灾难现场、临洲材料核验、联合会职业推荐签署与事务所门口
+      time_context: 故事序章；具体日期 UNKNOWN
+    involved_faction_ids: [faction_001, faction_007, faction_008]
+    featured_character_ids: [char_launch_001]
+    premise: 玩家主角曾作为受训协理人参与名为“第零号出口”的重大异常灾难现场协作，并在事后留下记录或证言。本 Story 按事件发生顺序展开，从灾难正在发生的现场开场；主角随后因临洲近期的疑似关联线索主动赴临洲，接受官方初步核验，并经协理人联合会的合法职业推荐渠道联系城市协理事务所。玩家在介绍函本人签名环节为既有玩家角色输入姓名。Story 于唐栖开门欢迎主角时结束；正式报到和正常委托属于后续任务，不在本 Story 内发生。
+    task_metadata:
+      task_title: 第零号出口｜主角主线序章
+      prerequisites:
+        - 主角曾参与第零号出口现场协作并留有相关记录或证言。
+        - 主角发现临洲近期存在疑似关联的异常线索；线索具体形态 UNKNOWN。
+      participants:
+        player_entity_id: player_defined_protagonist
+        faction_ids: [faction_008, faction_001, faction_007]
+        character_ids: [char_launch_001]
+      objectives:
+        - 以顺叙方式让玩家直接参与灾难现场，区分主角所见、当时判断、他人说法与经核验事实。
+        - 依法提交并核验材料，确认当前证据不足以证明两地事件相关。
+        - 在 node_association_referral 的职业推荐介绍函本人签名环节录入玩家自选姓名，姓名归属于既有 player_defined_protagonist。
+        - 让主角抵达事务所门前，由唐栖开门欢迎；此刻结束本 Story，不执行正式报到。
+        - 将继续核验线索、维持合法材料补充渠道设为后续主线目标。
+      completion_conditions:
+        - 主角到达 faction_007 城市协理事务所门前，唐栖开门欢迎；node_office_onboarding 为本 Story 的终端节点。
+        - 主角与 faction_008 的合法材料补充渠道仍可使用。
+        - 第零号出口调查及其与临洲异常的关联仍未解决。
+      next_story_entry:
+        objective: 后续任务从门口欢迎之后继续，处理事务所正式报到与彼此认识；之后再通过正常协理委托建立工作关系并追踪可核验线索。
+        story_id_status: not_registered
+        boundary: 不自动映射到 story_after_the_show_001 或提前激活其他 Story。
+        unresolved_status: open
+    objective_facts:
+      - 主角的既有经历：主角曾作为受训协理人参与第零号出口重大异常灾难的现场协作；事件后留下相关记录或证言。具体日期、所在地、机制、伤亡与失联情况均 UNKNOWN。
+      - 第一单元直接从灾难正在发生的现场开始，按事件发生顺序推进，不以未来资料页、回忆倒叙或梦境开场；主角记忆、本人记录或证言与官方核实事实仍须区分。
+      - 临洲近期出现的部分异常线索使主角怀疑它们可能与第零号出口有关；线索的具体形态及其因果意义在序章开始时均未确定。
+      - 主角主动前往临洲，主要目的是核验上述可能联系；求职不是其来临洲的首要原因。
+      - 主角先向 faction_008 临洲市应急管理局提交补充材料，请求依法受理并核对身份及旧事件参与记录。
+      - 应急管理局按既有职责核验主角提交的材料；初步核验仍不足以确认临洲异常与第零号出口之间存在联系。该结果不等于否定关联。
+      - 现有 division_020 可承担报告接收和职责范围内初筛；division_022 可在权限及材料范围内核对异常事件相关事实；仅在涉及外部记录且获授权时由 division_026 开展跨区域协作。不得新增“重大事件协作科”等正式单位。
+      - 官方核验不授予主角内部档案自由查阅权、警务调查权、行政执法权、政府特殊指挥权或核心调查人员的无条件接触权。主角可继续通过合法渠道补充材料，但不能要求公开调查结果。
+      - 短期内无法据初步核验推进关联调查后，主角为了在临洲正常生活和工作并继续接触真实城市事件，通过 faction_001 协理人联合会的合法职业推荐渠道联系塞维琳负责的 faction_007 城市协理事务所。
+      - node_association_referral 中，玩家在联合会职业推荐介绍函的本人签名栏输入并签署自选姓名；姓名写入 player_defined_protagonist.identity.name.value。介绍函具体格式、授权签发岗位和签发人仍未确定。
+      - 主角抵达 faction_007 门前，char_launch_001 唐栖开门欢迎，Story 在此终止。主角此时尚未办理正式报到，也未开始事务所委托；正式报到属于后续任务。
+      - 主角入职不代表事务所成员自动知晓第零号出口详情；每名角色的知情范围必须由后续明确剧情和实际接触的材料决定。
+    chapters:
+      - act: 1
+        id: act_zero_exit
+        title: 第零号出口
+        runtime_node_id: node_zero_exit
+        narrative_source_boundary:
+          memory: 主角亲历并记得的片段；具体场景细节未预先固定。
+          record_or_testimony: 主角事后留下的材料；内容以已登记事实为限。
+          official_fact: 仅限序章中实际核验的身份、参与记录及程序结果。
+        story_beats:
+          - 游戏从主角参与的灾难现场直接开始，玩家按顺序控制其完成现场协作。
+          - 通过主角的行动、选择及现场后果表现其亲历者身份；不以旁白或资料整理代替现场事件。
+          - 区分主角当时所见、其个人判断、他人陈述与事后核验事实，不展示或断言灾难完整真相。
+        objectives: [呈现主角亲历灾难的现场行动, 保留主观认知与官方事实边界]
+        evidence_boundary: 不给旧事件添加具体日期、地点、灾难机制、伤亡数字、失联者身份或幕后原因。
+      - act: 2
+        id: act_letter_from_linzhou
+        title: 临洲来信
+        runtime_node_id: node_linzhou_clue
+        story_beats:
+          - 主角注意到临洲近期出现的部分异常线索，认为它们可能与旧事件相关。
+          - 主角主动前往临洲，并决定先向有法定职责的市应急局补充材料。
+          - “来信”作为章节标题，不指定线索通过实体信件、通信账号或其他媒介送达。
+        objectives: [抵达临洲, 准备并提交补充材料]
+        evidence_boundary: 线索的内容、来源、发送者和关联强度均 UNKNOWN；主角的怀疑不是因果证明。
+      - act: 3
+        id: act_unconfirmed_testimony
+        title: 无法确认的证言
+        runtime_node_id: node_official_review
+        story_beats:
+          - 主角通过正规渠道提交补充材料，并配合身份与旧事件参与记录核验。
+          - 工作人员仅核对依法受理范围内、由主角提供或可合法核验的事实材料。
+          - 初步核验认为材料尚不足以确认临洲异常与第零号出口有关；工作人员不宣布完整调查结论。
+          - 主角保留继续补充材料的合法渠道，但没有额外政府权限。
+        objectives: [完成初次材料核验, 确认关联仍未证实, 保留合法补充渠道]
+        evidence_boundary: 不指定工作人员姓名、部门负责人或未授权接触的内部档案；不令普通工作人员掌握全部秘密。
+      - act: 4
+        id: act_new_work
+        title: 新的工作
+        runtime_node_id: node_association_referral
+        story_beats:
+          - 主角结束官方会面，认识到当前材料不足以直接推进关联调查。
+          - 主角需要在临洲维持正常生活与工作，同时继续寻找可核验线索。
+          - 主角通过 faction_001 的合法职业推荐渠道联系塞维琳负责的 faction_007 事务所。
+          - 玩家在职业推荐介绍函的本人签名环节选择并签署姓名，写入既有 player_defined_protagonist.identity.name.value。
+          - 介绍函签发岗位、授权签名人和具体版式保持未定；本节点不完成录用或正式报到。
+        objectives: [通过合法推荐渠道联系事务所, 在本人签名环节录入姓名]
+        evidence_boundary: 不把求职改写为主角来临洲的首要动机；不推定事务所收到或阅读过官方材料；不确定介绍函签发权限细节。
+      - act: 5
+        id: act_along_the_street
+        title: 沿街而行
+        runtime_node_id: node_office_onboarding
+        story_beats:
+          - 主角走到城市协理事务所门前，完成最后的接近或敲门交互。
+          - 唐栖开门欢迎主角；玩家在欢迎发生时完成本 Story。
+          - 镜头不进入事务所，不播放报到、入职流程、委托浏览或下一条正式委托。
+        objectives: [抵达事务所门前, 完成唐栖开门欢迎, 在门口结束序章]
+        follow_up: 后续任务再完成正式报到与彼此了解；具体 Story ID 尚未登记。第零号出口调查仍开放。
+    character_facts:
+      - character_id: char_launch_001
+        participation: first_welcome_at_office_door
+        boundary: 唐栖在本 Story 最后于事务所门口开门欢迎主角；双方此前无既定私人关系。正式报到与后续同事关系留给之后任务。
+    player_participation:
+      present: true
+      narrative_function: 主角是旧事件参与者、材料提交者和主动赴临洲调查者；玩家作出现场协作、移动、核验、姓名签署和抵达事务所门口的选择。本 Story 结束时主角尚未正式报到。
+      player_identity_integration: deferred
+      player_entity_id: player_defined_protagonist
+      character_id: null
+      name_input:
+        player_entity_id: player_defined_protagonist
+        profile_field: identity.name.value
+        story_node_id: node_association_referral
+        trigger: 玩家在职业推荐介绍函的本人签名栏输入并签署自选姓名。
+        storage_boundary: 姓名属于独立玩家角色资料；StoryState 不新增角色身份字段。
+    case_refs: []
+    incident_refs: []
+    evidence_and_knowledge_boundaries:
+      official_verification: 只确认主角依法提交并接受材料核验，以及初步核验不能确认两地事件关联。
+      protagonist_memory: 不自动成为其他角色、事务所或官方机构已知事实。
+      office_knowledge: 新成员与事务所建立职业关系，不自动共享其全部个人经历或官方材料。
+    unresolved_questions:
+      - 第零号出口的真正成因、具体机制、发生时间与地点。
+      - 灾难最终死亡或失踪人数，以及任何失联者的身份、生死状态与下落。
+      - 临洲异常与旧灾难是否存在因果联系。
+      - 官方掌握的完整信息及主角所见异常的客观完整形态。
+      - 是否存在人为干预，以及主角调查最终将指向什么。
+    exclusions:
+      - no_protagonist_name_birthplace_or_family_invention
+      - no_numeric_age
+      - no_prologue_onboarding_or_office_commission_before_the_door_welcome
+      - no_approved_weapon_combat_role_element_or_skill_assignment
+      - no_special_bloodline_or_rule_exempt_power
+      - no_unconfirmed_causal_link_as_fact
+      - no_unbounded_government_access_or_authority
+      - no_automatic_office_secret_disclosure
+      - no_new_government_division
+      - no_hidden_villain_or_secret_ruling_organization
+      - no_resolution_of_zero_exit_mystery_in_prologue

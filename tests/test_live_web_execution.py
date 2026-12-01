@@ -273,8 +273,8 @@ def _wait_for_character_terminal(client: TestClient, job_id: str) -> dict[str, o
 
 def test_character_live_job_returns_quickly_and_preserves_planner_result(monkeypatch) -> None:
     monkeypatch.setenv("NPC_LLM_API_KEY", "test-only-placeholder")
-    monkeypatch.setenv("NPC_LLM_PROVIDER", "opencode_go")
-    monkeypatch.setenv("NPC_LLM_MODEL", "deepseek-v4-pro")
+    monkeypatch.setenv("NPC_LLM_PROVIDER", "deepseek")
+    monkeypatch.setenv("NPC_LLM_MODEL", "deepseek-flash")
     client = _character_client()
 
     response = client.post("/api/characters/generate/jobs", json=_character_payload())
@@ -284,14 +284,17 @@ def test_character_live_job_returns_quickly_and_preserves_planner_result(monkeyp
     assert accepted["kind"] == "character_generation"
     result = _wait_for_character_terminal(client, accepted["job_id"])
     assert result["status"] == "SUCCEEDED"
-    assert result["result"]["schema_version"] == "web-character-generation/0.1"
-    assert result["result"]["draft"]["draft_id"].startswith("draft_live_character_job")
+    proposal = result["result"]
+    assert proposal["schema_version"] == "web-character-generation-proposal/0.1"
+    assert proposal["status"] == "review_required"
+    assert proposal["proposal"]["draft_id"].startswith("draft_")
+    assert proposal["proposal"]["review_status"] == "REVIEW_REQUIRED"
 
 
 def test_character_live_job_failure_is_safe_and_unknown_job_is_explicit(monkeypatch) -> None:
     monkeypatch.setenv("NPC_LLM_API_KEY", "test-only-placeholder")
-    monkeypatch.setenv("NPC_LLM_PROVIDER", "opencode_go")
-    monkeypatch.setenv("NPC_LLM_MODEL", "deepseek-v4-pro")
+    monkeypatch.setenv("NPC_LLM_PROVIDER", "deepseek")
+    monkeypatch.setenv("NPC_LLM_MODEL", "deepseek-flash")
     class ExplodingModel:
         def generate(self, _prompt):
             raise AgentExecutionError("S1E_SUPER_SECRET_TEST_VALUE Authorization: Bearer token")
@@ -322,8 +325,8 @@ def test_web_live_provider_default_matches_the_benchmark_timeout_baseline(monkey
     monkeypatch.delenv("NPC_LLM_TIMEOUT_SECONDS", raising=False)
     monkeypatch.delenv("NPC_LLM_MAX_RETRIES", raising=False)
     monkeypatch.setenv("NPC_LLM_API_KEY", "test-only-placeholder")
-    monkeypatch.setenv("NPC_LLM_PROVIDER", "opencode_go")
-    monkeypatch.setenv("NPC_LLM_MODEL", "deepseek-v4-pro")
+    monkeypatch.setenv("NPC_LLM_PROVIDER", "deepseek")
+    monkeypatch.setenv("NPC_LLM_MODEL", "deepseek-flash")
     monkeypatch.setattr(
         "agents.openai_provider.OpenAIChatClient",
         lambda **_kwargs: object(),

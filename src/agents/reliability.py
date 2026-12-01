@@ -343,8 +343,48 @@ class InvocationContext:
     deadline: OperationDeadline
     cancellation: CancellationToken
     policy: InvocationPolicy
+    # Internal correlation ID for live attempt diagnostics; it is not sent to Providers.
     provider_session_id: str
     progress: LiveExecutionProgress
+    transport_budget: "ProviderTransportBudget | None" = None
+
+
+class TransportAttemptBudgetExceeded(Exception):
+    """Raised before dispatch when a persisted Run has no transport slot left."""
+
+    def __init__(self, *, used: int, limit: int) -> None:
+        super().__init__("CALL_BUDGET_EXHAUSTED")
+        self.used = used
+        self.limit = limit
+
+
+class ProviderTransportBudget(Protocol):
+    """Durable Run-level authorization for each individual Provider transport."""
+
+    def reserve_attempt(
+        self,
+        *,
+        transport_attempt_id: str,
+        logical_invocation_id: str,
+        attempt_index: int,
+        provider: str,
+        model: str,
+        response_contract: str | None,
+    ) -> None: ...
+
+    def mark_dispatched(self, *, transport_attempt_id: str) -> None: ...
+
+    def complete_attempt(
+        self,
+        *,
+        transport_attempt_id: str,
+        outcome: str,
+        http_status: int | None,
+        request_id: str | None,
+        input_tokens: int | None,
+        output_tokens: int | None,
+        total_tokens: int | None,
+    ) -> None: ...
 
 
 class ProviderAttemptObserver(Protocol):
@@ -355,12 +395,19 @@ class ProviderAttemptObserver(Protocol):
         *,
         attempt_index: int,
         effective_attempt_timeout_ms: float,
+        invocation_id: str,
+        provider: str,
+        model: str,
+        response_contract: str | None,
+        response_mode: str | None,
+        invocation_purpose: str,
     ) -> None: ...
 
     def record_attempt_completed(
         self,
         *,
         attempt_index: int,
+        invocation_id: str,
         elapsed_ms: float,
         outcome: str,
         error_category: str | None,
@@ -370,7 +417,21 @@ class ProviderAttemptObserver(Protocol):
         incomplete_reason: str | None,
         usage: object | None,
         retry_reason: str | None,
+        provider_request_id: str | None,
     ) -> None: ...
+
+
+class ProviderAttemptAuditError(Exception):
+    """A durable provider-attempt audit event could not be recorded."""
+
+    def __init__(self, reason_code: str) -> None:
+        if reason_code not in {
+            "ATTEMPT_START_NOT_PERSISTED",
+            "ATTEMPT_COMPLETION_NOT_PERSISTED",
+        }:
+            raise ValueError("provider attempt audit reason must be a known code")
+        super().__init__(reason_code)
+        self.reason_code = reason_code
 
 
 _CURRENT_CONTEXT: contextvars.ContextVar[InvocationContext | None] = contextvars.ContextVar(
@@ -379,6 +440,24 @@ _CURRENT_CONTEXT: contextvars.ContextVar[InvocationContext | None] = contextvars
 _CURRENT_PROVIDER_ATTEMPT_OBSERVER: contextvars.ContextVar[
     ProviderAttemptObserver | None
 ] = contextvars.ContextVar("provider_attempt_observer", default=None)
+_GENERATION_PHASES = {
+    "request_validation",
+    "v2_generation",
+    "concept_search",
+    "selector",
+    "planner",
+    "generator",
+    "canon_check",
+    "repair",
+    "evaluation",
+    "response_mapping",
+}
+_CURRENT_GENERATION_PHASE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "character_generation_phase", default=None
+)
+_FAILED_GENERATION_PHASE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "character_generation_failed_phase", default=None
+)
 
 
 def current_invocation_context() -> InvocationContext | None:
@@ -394,6 +473,47 @@ def current_provider_attempt_observer() -> ProviderAttemptObserver | None:
     """Return the task-local audit sink for the current transport attempt."""
 
     return _CURRENT_PROVIDER_ATTEMPT_OBSERVER.get()
+
+
+@contextmanager
+def generation_diagnostic_scope() -> Iterator[None]:
+    """Isolate phase diagnostics to one character-generation operation."""
+
+    phase_token = _CURRENT_GENERATION_PHASE.set(None)
+    failure_token = _FAILED_GENERATION_PHASE.set(None)
+    try:
+        yield
+    finally:
+        _FAILED_GENERATION_PHASE.reset(failure_token)
+        _CURRENT_GENERATION_PHASE.reset(phase_token)
+
+
+@contextmanager
+def generation_phase(phase: str) -> Iterator[None]:
+    """Record the narrowest failing V2 stage without changing domain errors."""
+
+    if phase not in _GENERATION_PHASES:
+        raise ValueError("character generation phase must be finite")
+    phase_token = _CURRENT_GENERATION_PHASE.set(phase)
+    _FAILED_GENERATION_PHASE.set(None)
+    try:
+        yield
+    except BaseException:
+        if _FAILED_GENERATION_PHASE.get() is None:
+            _FAILED_GENERATION_PHASE.set(phase)
+        raise
+    else:
+        # A caught exception in an earlier phase must not be attributed to a
+        # later failure after the workflow has continued successfully.
+        _FAILED_GENERATION_PHASE.set(None)
+    finally:
+        _CURRENT_GENERATION_PHASE.reset(phase_token)
+
+
+def current_generation_phase() -> str | None:
+    """Return the failing phase, or the active phase while work is running."""
+
+    return _FAILED_GENERATION_PHASE.get() or _CURRENT_GENERATION_PHASE.get()
 
 
 @contextmanager
@@ -416,8 +536,16 @@ def invocation_context(
     cancellation: CancellationToken,
     policy: InvocationPolicy,
     progress: LiveExecutionProgress | None = None,
+    transport_budget: ProviderTransportBudget | None = None,
 ) -> Iterator[InvocationContext]:
-    context = InvocationContext(deadline, cancellation, policy, uuid4().hex, progress or LiveExecutionProgress(deadline=deadline))
+    context = InvocationContext(
+        deadline,
+        cancellation,
+        policy,
+        uuid4().hex,
+        progress or LiveExecutionProgress(deadline=deadline),
+        transport_budget,
+    )
     token = _CURRENT_CONTEXT.set(context)
     try:
         yield context
@@ -432,10 +560,24 @@ def default_invocation_context(
     max_attempts: int = 3,
     attempt_timeout_cap: float = 30.0,
     retry_backoff_seconds: float = 0.5,
+    transport_budget: ProviderTransportBudget | None = None,
 ) -> Iterator[InvocationContext]:
     existing = current_invocation_context()
     if existing is not None:
-        yield existing
+        if transport_budget is None:
+            yield existing
+        else:
+            # INVARIANT: a Run-level caller must not inherit an outer context
+            # without its durable transport gate. Preserve the caller's deadline,
+            # cancellation, retry policy, and progress while adding the gate.
+            with invocation_context(
+                deadline=existing.deadline,
+                cancellation=existing.cancellation,
+                policy=existing.policy,
+                progress=existing.progress,
+                transport_budget=transport_budget,
+            ) as context:
+                yield context
         return
     with invocation_context(
         deadline=OperationDeadline(budget_seconds),
@@ -446,6 +588,7 @@ def default_invocation_context(
             retry_backoff_seconds=retry_backoff_seconds,
             operation_deadline_seconds=budget_seconds,
         ),
+        transport_budget=transport_budget,
     ) as context:
         yield context
 
@@ -470,7 +613,10 @@ __all__ = [
     "LiveExecutionProgressSnapshot",
     "OperationDeadline",
     "current_invocation_context",
+    "current_generation_phase",
     "current_live_execution_progress",
     "default_invocation_context",
+    "generation_diagnostic_scope",
+    "generation_phase",
     "invocation_context",
 ]

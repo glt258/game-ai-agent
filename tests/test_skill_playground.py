@@ -520,7 +520,7 @@ def test_cli_flash_model_is_passed_and_safe_debug_is_accurate(monkeypatch):
         output=output,
     ) == 0
     assert captured["model"] == "deepseek-v4.1-flash"
-    assert "Provider: opencode_go / deepseek-v4.1-flash" in output.getvalue()
+    assert "Provider: deepseek / deepseek-v4.1-flash" in output.getvalue()
     assert "deepseek-v4-pro" not in output.getvalue()
 
 
@@ -529,6 +529,7 @@ def test_default_factory_forwards_model_to_existing_provider_config(monkeypatch)
 
     class StubSettings:
         api_key = "test-only"
+        provider = "deepseek"
         base_url = None
         timeout_seconds = 60
         model = "deepseek-v4.1-flash"
@@ -547,29 +548,29 @@ def test_default_factory_forwards_model_to_existing_provider_config(monkeypatch)
     monkeypatch.setattr("agents.openai_provider.OpenAIChatClient", StubClient)
     provider = hybrid_runner._default_hybrid_provider_factory(model="deepseek-v4.1-flash")
 
-    assert captured["NPC_LLM_PROVIDER"] == "opencode_go"
+    assert captured["NPC_LLM_PROVIDER"] == "deepseek"
     assert captured["NPC_LLM_MODEL"] == "deepseek-v4.1-flash"
     assert provider._model == "deepseek-v4.1-flash"
     assert provider.calls == 0
     assert provider.transport_attempts == 0
 
 
-def test_sync_hybrid_provider_reuses_session_affinity_across_retry_and_rotates_jobs():
+def test_sync_hybrid_provider_reuses_invocation_context_across_retry():
     class CaptureClient:
         def __init__(self, *, fail_first=True):
             self.calls = 0
-            self.session_ids = []
+            self.context_ids = []
             self.fail_first = fail_first
 
         def complete(self, **_request):
             self.calls += 1
-            self.session_ids.append(current_invocation_context().provider_session_id)
+            self.context_ids.append(id(current_invocation_context()))
             if self.fail_first and self.calls == 1:
                 raise ProviderClientError("rate_limit", retryable=True, status_code=429)
             return ProviderCompletion(text="{}")
 
     first_client = CaptureClient()
-    first_provider = hybrid_runner.OpenCodeGoHybridProvider(
+    first_provider = hybrid_runner.OpenAICompatibleHybridProvider(
         first_client,
         model="deepseek-v4.1-flash",
         timeout_seconds=5,
@@ -578,7 +579,7 @@ def test_sync_hybrid_provider_reuses_session_affinity_across_retry_and_rotates_j
     first_provider.complete("request")
 
     second_client = CaptureClient(fail_first=False)
-    second_provider = hybrid_runner.OpenCodeGoHybridProvider(
+    second_provider = hybrid_runner.OpenAICompatibleHybridProvider(
         second_client,
         model="deepseek-v4.1-flash",
         timeout_seconds=5,
@@ -586,8 +587,8 @@ def test_sync_hybrid_provider_reuses_session_affinity_across_retry_and_rotates_j
     )
     second_provider.complete("request")
 
-    assert first_client.session_ids[0] == first_client.session_ids[1]
-    assert first_client.session_ids[0] != second_client.session_ids[0]
+    assert first_client.context_ids[0] == first_client.context_ids[1]
+    assert first_client.context_ids[0] != second_client.context_ids[0]
 
 
 def test_manual_execution_does_not_write_formal_evidence():

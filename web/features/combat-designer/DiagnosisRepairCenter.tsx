@@ -1,0 +1,262 @@
+"use client";
+
+import {useMemo, useState} from "react";
+
+import type {CombatSkillKitGenerationRunV2} from "../../lib/api/types";
+import {
+  buildRepairCenterModel,
+  issueSection,
+  skillLabel,
+  type RepairCenterSection,
+  type RepairCenterStatus,
+  type RepairDiagnostic,
+  type CurrentDraftValidation,
+} from "./diagnostics";
+
+type RepairEvent = {status: RepairCenterStatus; message: string};
+
+export function DiagnosisRepairCenter({
+  run,
+  onClose,
+  onLocate,
+  onManualRepair,
+  onAiRepair,
+  repairEvents,
+  capabilityGaps = [],
+  gapReadMessage,
+  currentDraftValidation = null,
+}: {
+  run: CombatSkillKitGenerationRunV2;
+  onClose: () => void;
+  onLocate: (issue: RepairDiagnostic) => void;
+  onManualRepair: (issue: RepairDiagnostic) => void;
+  onAiRepair: (issue: RepairDiagnostic) => void;
+  repairEvents: Record<string, RepairEvent>;
+  capabilityGaps?: Array<Record<string, unknown>>;
+  gapReadMessage?: string | null;
+  currentDraftValidation?: CurrentDraftValidation | null;
+}) {
+  const model = useMemo(() => buildRepairCenterModel(run, capabilityGaps, currentDraftValidation), [run, capabilityGaps, currentDraftValidation]);
+  const automaticIssues = model.issues.filter((issue) => issue.repairStatus.includes("自动纠错") || ["SUCCEEDED", "IN_PROGRESS"].includes(issue.repairStatus));
+  const gapIssues = model.issues.filter((issue) => issueSection(issue) === "gaps");
+  const openIssues = model.issues.filter((issue) => issue.scope !== "MECHANISM_GAP" && issue.scope !== "REPAIR_HISTORY"
+    && !issue.repairStatus.includes("已尝试并通过阶段校验")
+    && issue.repairStatus !== "SUCCEEDED");
+  const firstOpenIssue = openIssues[0];
+  const selectionKey = `${run.run_id}:${openIssues.length}:${firstOpenIssue?.id ?? ""}`;
+  const [selection, setSelection] = useState<{
+    key: string;
+    section: RepairCenterSection;
+    selectedId: string;
+    selectedGroupId: string | null;
+  }>(() => ({
+    key: selectionKey,
+    section: "open",
+    selectedId: firstOpenIssue?.id ?? "",
+    selectedGroupId: null,
+  }));
+  const selectionIsCurrent = selection.key === selectionKey;
+  const section = selectionIsCurrent ? selection.section : "open";
+  const selectedId = selectionIsCurrent ? selection.selectedId : firstOpenIssue?.id ?? "";
+  const selectedGroupId = selectionIsCurrent ? selection.selectedGroupId : null;
+  const updateSelection = (patch: Partial<Omit<typeof selection, "key">>) => {
+    setSelection((current) => {
+      const base = current.key === selectionKey
+        ? current
+        : {
+            key: selectionKey,
+            section: "open" as RepairCenterSection,
+            selectedId: firstOpenIssue?.id ?? "",
+            selectedGroupId: null,
+          };
+      return {...base, ...patch};
+    });
+  };
+  const setSection = (value: RepairCenterSection) => updateSelection({section: value});
+  const setSelectedId = (value: string) => updateSelection({selectedId: value});
+  const setSelectedGroupId = (value: string | null) => updateSelection({selectedGroupId: value});
+
+  const currentGroup = model.groups.find((group) => group.id === selectedGroupId) ?? null;
+  const visibleIssues = section === "open"
+    ? openIssues
+    : section === "automatic"
+      ? automaticIssues
+      : section === "gaps"
+        ? gapIssues
+        : model.history;
+  const currentIssue = [...model.issues, ...model.history].find((issue) => issue.id === selectedId)
+    ?? (section === "history" ? model.history[0] : visibleIssues[0]);
+  const groupedIds = new Set(model.groups.flatMap((group) => group.issueIds));
+  const canRequestAi = (issue: RepairDiagnostic) =>
+    ["FAILED_PROPOSAL", "CURRENT_DRAFT"].includes(issue.scope)
+    && ["stage_b", "authoring"].includes(issue.target.source)
+    && Boolean(issue.target.slot)
+    && issue.repairEligibility !== "SYSTEM_ONLY"
+    && issue.repairEligibility !== "NONE";
+
+  function selectIssue(issue: RepairDiagnostic) {
+    setSelectedGroupId(null);
+    setSelectedId(issue.id);
+    setSection(issueSection(issue));
+  }
+
+  function targetLabel(issue: RepairDiagnostic): string {
+    if (issue.target.source === "task") return "任务级问题";
+    if (issue.target.slot) {
+      const skill = skillLabel(issue.target.slot);
+      if (issue.target.kind === "action" && issue.target.index !== undefined) return `${skill} · 第 ${issue.target.index + 1} 个动作`;
+      if (issue.target.kind === "condition" && issue.target.index !== undefined) return `${skill} · 第 ${issue.target.index + 1} 个触发条件`;
+      return skill;
+    }
+    if (issue.target.kind === "constellation" && issue.target.index !== undefined) return `C${issue.target.index + 1} 命座`;
+    if (issue.target.kind === "number") return "数值与成长参数";
+    return "任务级问题";
+  }
+
+  return (
+    <aside className="combat-diagnosis-center" aria-label="问题诊断与修复中心" data-testid="combat-diagnosis-center">
+      <header className="combat-diagnosis-header">
+        <div>
+          <p className="section-label">诊断来源 · 最近一次生成任务</p>
+          <h2>问题诊断与修复中心</h2>
+          <p>{currentDraftValidation
+            ? `当前草稿修订 ${currentDraftValidation.revision} 的校验与历史生成任务分开显示。`
+            : "这组诊断属于失败提案，不代表当前已保存草稿校验失败。"}</p>
+        </div>
+        <button className="button-ghost" type="button" aria-label="关闭问题诊断与修复中心" onClick={onClose}>关闭</button>
+      </header>
+
+      <div className="combat-diagnosis-layout">
+        <nav className="combat-diagnosis-navigation" aria-label="问题分类">
+          <button type="button" data-active={section === "open"} onClick={() => { setSection("open"); setSelectedId(openIssues[0]?.id ?? ""); }}>
+            当前待处理 <span>{openIssues.length}</span>
+          </button>
+          <button type="button" data-active={section === "automatic"} onClick={() => { setSection("automatic"); setSelectedId(automaticIssues[0]?.id ?? ""); }}>
+            自动纠错记录 <span>{automaticIssues.length}</span>
+          </button>
+          <button type="button" data-active={section === "gaps"} onClick={() => { setSection("gaps"); setSelectedId(gapIssues[0]?.id ?? ""); }}>
+            机制 GAP <span>{gapIssues.length}</span>
+          </button>
+          <button type="button" data-active={section === "history"} onClick={() => { setSection("history"); setSelectedId(model.history[0]?.id ?? ""); }}>
+            本任务修复历史 <span>{model.history.length}</span>
+          </button>
+
+          {section === "open" && model.groups.map((group) => (
+            <section className="combat-diagnosis-group" key={group.id}>
+              <button type="button" className="combat-diagnosis-group-heading" onClick={() => {
+                const first = model.issues.find((issue) => group.issueIds.includes(issue.id));
+                if (first) {
+                  setSelectedGroupId(group.id);
+                  setSelectedId(first.id);
+                  setSection("open");
+                }
+              }}>
+                <strong>{group.title}</strong>
+                <span>{group.summary}</span>
+              </button>
+              <ul aria-label={`${group.title}的字段问题`}>
+                {model.issues.filter((issue) => group.issueIds.includes(issue.id)).map((issue) => (
+                  <li key={issue.id}>
+                    <button type="button" data-active={selectedId === issue.id} onClick={() => selectIssue(issue)}>
+                      <span>{issue.target.slot ? skillLabel(issue.target.slot) : issue.target.kind === "task" ? "任务诊断" : issue.title}</span>
+                      <small>{issue.title}</small>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ))}
+
+          <ul className="combat-diagnosis-issue-list" aria-label={section === "history" ? "本任务历史记录" : "问题列表"}>
+            {visibleIssues.filter((issue) => !groupedIds.has(issue.id) || section !== "open").map((issue) => (
+              <li key={issue.id}>
+                <button type="button" data-active={selectedId === issue.id} onClick={() => selectIssue(issue)}>
+                  <span>{issue.target.slot ? skillLabel(issue.target.slot) : issue.target.kind === "task" ? "任务诊断" : issue.title}</span>
+                  <small>{issue.title}</small>
+                </button>
+              </li>
+            ))}
+          </ul>
+          {visibleIssues.length === 0 && <p className="combat-diagnosis-empty">{section === "open" ? "当前草稿没有待修复的结构问题。历史失败记录可在“本任务修复历史”中查看。" : "当前分类没有记录。"}</p>}
+        </nav>
+
+        <section className="combat-diagnosis-detail" aria-label="当前问题详情">
+          {currentGroup && <section className="combat-diagnosis-root-cause" data-testid="diagnostic-root-cause-group">
+            <p className="section-label">根因归组 · 疑似判断</p>
+            <h3>{currentGroup.title}</h3>
+            <p>{currentGroup.summary}</p>
+            <h4>可能原因</h4>
+            <p>{currentGroup.possibleCause}</p>
+            <p>以下关联字段仍可逐项展开；分组不会删除或覆盖任何原始诊断。</p>
+          </section>}
+          {gapReadMessage && section !== "open" && <p className="combat-diagnosis-repair-event" role="status">{gapReadMessage}</p>}
+          {currentIssue ? <>
+            <div className="combat-diagnosis-title-row">
+              <div>
+                <p className="section-label">{currentIssue.scope === "SYSTEM" ? "系统诊断" : currentIssue.scope === "MECHANISM_GAP" ? "机制能力状态" : currentIssue.scope === "REPAIR_HISTORY" ? "本任务历史记录" : "生成提案诊断"}</p>
+                <h3>{currentIssue.title}</h3>
+                <span className="combat-diagnosis-target">{targetLabel(currentIssue)}</span>
+              </div>
+              <span className="combat-diagnosis-severity" data-severity={currentIssue.severity}>
+                {currentIssue.severity === "ERROR" ? "需要处理" : currentIssue.severity === "GAP" ? "GAP · 未验证" : "历史状态"}
+              </span>
+            </div>
+
+            <section className="combat-diagnosis-copy">
+              <h4>发生了什么</h4>
+              <p>{currentIssue.explanation}</p>
+            </section>
+            <section className="combat-diagnosis-copy">
+              <h4>可能原因</h4>
+              <p>{currentIssue.possibleCause}</p>
+            </section>
+            <section className="combat-diagnosis-copy">
+              <h4>对草稿的影响</h4>
+              <p>{currentIssue.draftImpact}</p>
+            </section>
+            <section className="combat-diagnosis-copy" data-testid="diagnostic-auto-repair-status">
+              <h4>自动修复</h4>
+              <p><strong>{currentIssue.repairStatus}</strong></p>
+              <p>{currentIssue.autoRepairReason}</p>
+            </section>
+            <section className="combat-diagnosis-copy">
+              <h4>建议处理方式</h4>
+              <ul>{currentIssue.suggestedActions.map((action) => <li key={action}>{action}</li>)}</ul>
+            </section>
+            {repairEvents[currentIssue.id] && <p className="combat-diagnosis-repair-event" role="status" data-repair-status={repairEvents[currentIssue.id].status}>
+              {repairEvents[currentIssue.id].message}
+            </p>}
+
+            <div className="combat-diagnosis-actions">
+              <button className="button-secondary" type="button" onClick={() => onLocate(currentIssue)}>定位到问题</button>
+              {currentIssue.repairEligibility === "MANUAL_STAGE_B" && <button className="button-secondary" type="button" onClick={() => onManualRepair(currentIssue)}>打开可视化技能修复</button>}
+              {currentIssue.repairEligibility === "MANUAL_AUTHORING" && <button className="button-secondary" type="button" onClick={() => onManualRepair(currentIssue)}>打开可视化创作草稿</button>}
+              {currentIssue.repairEligibility === "MANUAL_STAGE_C" && <button className="button-secondary" type="button" onClick={() => onManualRepair(currentIssue)}>打开数值与命座修复</button>}
+              {canRequestAi(currentIssue) && <button className="button-primary" type="button" onClick={() => onAiRepair(currentIssue)}>
+                AI 生成此技能的修复建议
+              </button>}
+            </div>
+            {canRequestAi(currentIssue) && <p className="combat-diagnosis-cost-note">只在点击后调用现有局部技能提案流程；本操作最多使用一次初始请求和一次有界自动纠错。打开诊断中心不会调用模型。提案需要你接受后才会保存。</p>}
+
+            <details className="combat-diagnosis-technical">
+              <summary>查看开发者技术详情</summary>
+              <dl>
+                <dt>原始字段路径</dt><dd>{String(currentIssue.technicalDetails.field_path ?? "未记录；这是任务级诊断")}</dd>
+                <dt>错误类型 / 规则</dt><dd>{String(currentIssue.technicalDetails.error_type ?? "未记录")} · {String(currentIssue.technicalDetails.rule_code ?? "未分类")}</dd>
+                <dt>响应契约</dt><dd>{String(currentIssue.technicalDetails.response_contract ?? "未记录")}</dd>
+                <dt>任务阶段</dt><dd>{run.error?.stage ?? run.current_stage}</dd>
+                {typeof currentIssue.technicalDetails.expected_type === "string" && <><dt>期望</dt><dd>{currentIssue.technicalDetails.expected_type}</dd></>}
+                {typeof currentIssue.technicalDetails.actual_type === "string" && <><dt>实际</dt><dd>{currentIssue.technicalDetails.actual_type}</dd></>}
+                {typeof currentIssue.technicalDetails.error_code === "string" && <><dt>错误码</dt><dd>{currentIssue.technicalDetails.error_code}</dd></>}
+                {typeof currentIssue.technicalDetails.reason_code === "string" && <><dt>内部原因码</dt><dd>{currentIssue.technicalDetails.reason_code}</dd></>}
+                <dt>任务编号</dt><dd>{run.run_id}</dd>
+              </dl>
+            </details>
+          </> : <p className="combat-diagnosis-empty">{section === "open"
+            ? "当前草稿没有待修复的结构问题。机制 GAP 单独展示，不会阻止继续创作。"
+            : "选择左侧问题查看解释和可执行操作。"}</p>}
+        </section>
+      </div>
+    </aside>
+  );
+}

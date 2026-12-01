@@ -7,7 +7,13 @@ import pytest
 
 from agents.character_generation import CharacterDraft
 from persistence import PersistenceConfigurationError, PersistenceUnitOfWork
-from runtime_paths import RuntimePathError, resolve_app_data_directory, resolve_database_path
+from runtime_paths import (
+    RuntimePathError,
+    physical_file_identity,
+    resolve_app_data_directory,
+    resolve_database_path,
+    resolve_database_source_mode,
+)
 
 
 def test_explicit_database_override_wins_and_preserves_native_path_semantics(
@@ -20,6 +26,51 @@ def test_explicit_database_override_wins_and_preserves_native_path_semantics(
     assert resolve_database_path(
         "~/custom/studio.db", environ={"GAME_AI_AGENT_DB_PATH": "ignored.db"}
     ) == Path("~/custom/studio.db")
+
+
+@pytest.mark.parametrize(
+    ("environ", "explicit_path", "expected"),
+    (
+        (
+            {"GAME_AI_AGENT_DB_SOURCE_MODE": "scheduled_snapshot", "GAME_AI_AGENT_DB_PATH": ""},
+            None,
+            "scheduled_snapshot",
+        ),
+        ({"GAME_AI_AGENT_DB_SOURCE_MODE": "not-a-mode"}, "C:/x/a.db", "explicit"),
+        (
+            {"GAME_AI_AGENT_DB_SOURCE_MODE": "scheduled_snapshot", "GAME_AI_AGENT_DB_PATH": "env.db"},
+            "flag.db",
+            "scheduled_snapshot",
+        ),
+        ({"GAME_AI_AGENT_DB_PATH": ""}, "C:/x/flag.db", "explicit"),
+        ({"GAME_AI_AGENT_DB_PATH": ""}, "", "explicit"),
+        ({"GAME_AI_AGENT_DB_PATH": ""}, Path("relative.db"), "explicit"),
+        (
+            {"GAME_AI_AGENT_DB_PATH": ""},
+            "C:/Users/x/AppData/Local/Temp/game-ai-agent-studio-runtime/snapshot.sqlite3",
+            "explicit",
+        ),
+        (
+            {"GAME_AI_AGENT_DB_PATH": "C:/msix/LocalCache/Local/game-ai-agent/studio.db"},
+            None,
+            "environment",
+        ),
+        ({"GAME_AI_AGENT_DB_PATH": ""}, None, "default"),
+        ({"GAME_AI_AGENT_DB_PATH": "env.db"}, "flag.db", "explicit"),
+    ),
+)
+def test_resolve_database_source_mode_classifies_without_touching_paths(
+    environ: dict[str, str],
+    explicit_path: str | Path | None,
+    expected: str,
+) -> None:
+    assert resolve_database_source_mode(explicit_path, environ=environ) == expected
+
+
+def test_resolve_database_source_mode_reads_the_process_environment(monkeypatch) -> None:
+    monkeypatch.delenv("GAME_AI_AGENT_DB_PATH", raising=False)
+    monkeypatch.setenv("GAME_AI_AGENT_DB_SOURCE_MODE", "scheduled_snapshot")
+    assert resolve_database_source_mode(None) == "scheduled_snapshot"
 
 
 @pytest.mark.parametrize(
@@ -97,6 +148,46 @@ def test_unwritable_database_parent_raises_typed_error_without_cwd_fallback(tmp_
     assert not (Path.cwd() / "studio.db").exists()
 
 
+def test_physical_file_identity_distinguishes_two_database_files(tmp_path: Path) -> None:
+    first = tmp_path / "first.sqlite3"
+    second = tmp_path / "second.sqlite3"
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+
+    assert physical_file_identity(first) == physical_file_identity(first.resolve())
+    assert physical_file_identity(first) != physical_file_identity(second)
+
+
+def test_managed_unit_of_work_does_not_create_a_missing_database(
+    tmp_path: Path, monkeypatch
+) -> None:
+    database_path = tmp_path / "studio.sqlite3"
+    with PersistenceUnitOfWork(database_path):
+        pass
+    identity = physical_file_identity(database_path)
+    database_path.unlink()
+    monkeypatch.setenv("GAME_AI_AGENT_DB_FILE_IDENTITY", identity)
+
+    with pytest.raises(PersistenceConfigurationError, match="database path"):
+        PersistenceUnitOfWork(database_path)
+
+    assert not database_path.exists()
+
+
+def test_managed_unit_of_work_rejects_a_replaced_database_file(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from persistence.errors import PersistenceConfigurationError
+
+    database_path = tmp_path / "studio.sqlite3"
+    with PersistenceUnitOfWork(database_path):
+        pass
+    monkeypatch.setenv("GAME_AI_AGENT_DB_FILE_IDENTITY", "wrong-volume:wrong-file")
+
+    with pytest.raises(PersistenceConfigurationError, match="different physical file"):
+        PersistenceUnitOfWork(database_path)
+
+
 def test_installed_runtime_path_and_character_round_trip_outside_repository(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -106,7 +197,7 @@ def test_installed_runtime_path_and_character_round_trip_outside_repository(
 
     with PersistenceUnitOfWork(database_path) as unit:
         created = unit.characters.create(draft)
-        assert unit.schema_version == 4
+        assert unit.schema_version == 11
 
     with PersistenceUnitOfWork(database_path) as unit:
         restored = unit.characters.get_character(created.character_id)

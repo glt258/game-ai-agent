@@ -48,6 +48,7 @@ class ModelAttemptDTO(WebModel):
     latency_ms: float | None = None
     error_code: str | None = None
     provider_request_id: str | None = None
+    http_status: int | None = None
     finish_reason: str | None = None
     usage: ModelUsageDTO | None = None
     logical_invocation_index: int | None = None
@@ -70,6 +71,7 @@ class ModelInvocationDTO(WebModel):
     tool_call_count: int
     usage: ModelUsageDTO | None = None
     purpose: str
+    response_contract: str | None = None
     provider_status_code: int | None = None
     provider_retryable: bool | None = None
     provider_request_id: str | None = None
@@ -102,6 +104,7 @@ class ErrorAuditDTO(WebModel):
 
 class ErrorBodyDTO(WebModel):
     code: str
+    status_code: int
     message: str
     stage: str | None = None
     retryable: bool

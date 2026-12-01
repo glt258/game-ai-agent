@@ -35,7 +35,12 @@ from .character_generation import CharacterDesignRequest
 from .errors import ModelDeadlineExceededError
 from .model_protocol import AgentModel
 from .models import ModelInvocationAudit
-from .reliability import OperationDeadline, current_invocation_context, invocation_context
+from .reliability import (
+    OperationDeadline,
+    current_invocation_context,
+    generation_phase,
+    invocation_context,
+)
 
 _V2_GENERATOR_OPERATION_DEADLINE_SECONDS = 180.0
 
@@ -175,11 +180,15 @@ class CharacterGenerationV2Workflow:
     """Validate B1A authority before Phase 7, then freeze B1B input and generate.
 
     The injected model is shared by Search, Selector, Planner, and the V2
-    Generator. B1C may add its one separate structural-recovery call; this
-    workflow performs no retrieval or fallback to the legacy generation agent.
+    Generator. Live proposal mode returns a versioned review-first proposal
+    without structural recovery; strict-draft mode retains its one bounded B1C
+    recovery. This workflow performs no retrieval or fallback to the legacy
+    generation agent.
     The caller must supply the resolved B1A policy separately from the bounded
-    SpecInputs provider. After planning, spec freeze receives that same policy;
-    no provider, Selector, or Planner output can grant field authority.
+    SpecInputs provider. The caller also supplies authoring-only guidance as a
+    separate prompt contract, never as Canon evidence. After planning, spec
+    freeze receives that same policy; no provider, Selector, or Planner output
+    can grant field authority.
     """
 
     def __init__(
@@ -188,11 +197,23 @@ class CharacterGenerationV2Workflow:
         model: AgentModel,
         context_builder: PlanningContextBuilder,
         spec_inputs_provider: SpecInputsProvider,
+        authoring_guideline: Mapping[str, object],
+        proposal_mode: bool = False,
     ) -> None:
         self._model = model
         self._context_builder = context_builder
         self._spec_inputs_provider = spec_inputs_provider
-        self._generator = CharacterGenerationV2Generator(model)
+        self._generator = CharacterGenerationV2Generator(
+            model,
+            authoring_guideline=authoring_guideline,
+            proposal_mode=proposal_mode,
+        )
+
+    @property
+    def model(self) -> AgentModel:
+        """Expose the shared injected model for other bounded authoring tasks."""
+
+        return self._model
 
     def generate(
         self,
@@ -300,34 +321,35 @@ class CharacterGenerationV2Workflow:
         parent_invocation = current_invocation_context()
         generator_operation_deadline_seconds = None
         generator_operation_duration_ms = None
-        if parent_invocation is None:
-            generated = self._generator.generate(finalization_input)
-        else:
-            generator_operation_deadline_seconds = (
-                _V2_GENERATOR_OPERATION_DEADLINE_SECONDS
-            )
-            generator_deadline = OperationDeadline(
-                _V2_GENERATOR_OPERATION_DEADLINE_SECONDS
-            )
-            with invocation_context(
-                deadline=generator_deadline,
-                cancellation=parent_invocation.cancellation,
-                policy=replace(
-                    parent_invocation.policy,
-                    operation_deadline_seconds=_V2_GENERATOR_OPERATION_DEADLINE_SECONDS,
-                ),
-            ):
-                # One context covers initial generation and B1C's allowed
-                # structural recovery, while retaining the caller's cancellation
-                # token and transport attempt policy.
+        with generation_phase("generator"):
+            if parent_invocation is None:
                 generated = self._generator.generate(finalization_input)
-            generator_operation_duration_ms = generator_deadline.elapsed_ms()
-            if generator_deadline.expired():
-                deadline_error = ModelDeadlineExceededError(
-                    "The V2 Generator operation exceeded its deadline."
+            else:
+                generator_operation_deadline_seconds = (
+                    _V2_GENERATOR_OPERATION_DEADLINE_SECONDS
                 )
-                deadline_error.model_invocations = generated.audit.model_invocations
-                raise deadline_error
+                generator_deadline = OperationDeadline(
+                    _V2_GENERATOR_OPERATION_DEADLINE_SECONDS
+                )
+                with invocation_context(
+                    deadline=generator_deadline,
+                    cancellation=parent_invocation.cancellation,
+                    policy=replace(
+                        parent_invocation.policy,
+                        operation_deadline_seconds=_V2_GENERATOR_OPERATION_DEADLINE_SECONDS,
+                    ),
+                ):
+                    # One context covers initial generation and B1C's allowed
+                    # structural recovery, while retaining the caller's cancellation
+                    # token and transport attempt policy.
+                    generated = self._generator.generate(finalization_input)
+                generator_operation_duration_ms = generator_deadline.elapsed_ms()
+                if generator_deadline.expired():
+                    deadline_error = ModelDeadlineExceededError(
+                        "The V2 Generator operation exceeded its deadline."
+                    )
+                    deadline_error.model_invocations = generated.audit.model_invocations
+                    raise deadline_error
 
         audit = CharacterGenerationV2WorkflowAudit(
             route_identity=CHARACTER_GENERATION_V2_ROUTE,

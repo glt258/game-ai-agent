@@ -170,8 +170,8 @@ def _run_runtime_persistence_smoke() -> None:
         draft = CharacterDraft(draft_id="draft_installed_smoke", status="draft", name="测试角色")
         with PersistenceUnitOfWork(database_path) as unit:
             created = unit.characters.create(draft)
-            if unit.schema_version != 4:
-                raise RuntimeError("installed runtime did not bootstrap schema v4")
+            if unit.schema_version != 11:
+                raise RuntimeError("installed runtime did not bootstrap schema v11")
         with PersistenceUnitOfWork(database_path) as unit:
             restored = unit.characters.get_character(created.character_id)
         if restored.current_revision.draft.name != "测试角色":

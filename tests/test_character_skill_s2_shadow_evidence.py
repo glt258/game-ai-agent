@@ -9,6 +9,7 @@ import pytest
 
 from agents.character_generation import (
     CharacterAuthoringView,
+    CharacterGenerationAgent,
     CharacterGenerationRuntimeView,
 )
 from agents.errors import ModelProviderError
@@ -18,6 +19,7 @@ from agents.models import (
     ConversationMessage,
     ModelInvocationAudit,
     ModelTurn,
+    SkillShadowConfig,
     ModelUsage,
 )
 from agents.provider_profiles import resolve_provider_profile
@@ -235,18 +237,25 @@ def test_case_15_reference_fingerprint_is_evaluator_only(tmp_path: Path) -> None
     assert "4fcd9f45d9231869bd6097bc2db50cd974db12fe5001a5c47d43e0198b61b974" not in provider_prompt
 
 
-def test_live_llm_adapter_receives_only_sanitized_wire_projection(tmp_path: Path) -> None:
+def test_live_llm_adapter_receives_only_sanitized_wire_projection() -> None:
     client = _WireClient(PUBLIC_BY_ID["case_15"]["candidate"])
-    profile = resolve_provider_profile("opencode_go", "deepseek-v4-flash")
+    profile = resolve_provider_profile("deepseek", "deepseek-flash")
     adapter = LiveLLMAdapter(
         client,
-        provider="opencode_go",
-        model="deepseek-v4-flash",
+        provider="deepseek",
+        model="deepseek-flash",
         profile=profile,
         sleep=lambda _: None,
     )
 
-    _run_case(tmp_path, "case_15", adapter)
+    case = evidence.ShadowEvidenceRunner(ROOT).cases["case_15"]
+    router = evidence.ShadowEvidenceModelRouter(adapter)
+    agent = CharacterGenerationAgent(
+        router,
+        shadow_config=SkillShadowConfig(enabled=True),
+        retrieval_strategy="deterministic",
+    )
+    agent.generate(case.request(), skill_shadow_context=case.context)
 
     wire = json.dumps(client.messages, ensure_ascii=False, sort_keys=True)
     for secret in (

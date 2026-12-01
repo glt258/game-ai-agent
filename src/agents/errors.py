@@ -43,6 +43,9 @@ class ModelError(AgentError):
         # recorded a failed model call. Holds sanitized metadata only: never
         # raw model output, prompts, tool results, or player input.
         self.audit: ModelInvocationAudit | None = None
+        # Private in-memory handoff for encrypted local diagnostics only.
+        # Callers must never log or serialize this value into an API response.
+        self.private_raw_response: str | None = None
 
 
 class ModelConfigurationError(ModelError):
@@ -73,6 +76,12 @@ class ModelProviderError(ModelError):
     """Raised for normalized provider or network failures."""
 
 
+class ModelCallBudgetExhaustedError(ModelProviderError):
+    """Raised before transport when a generation Run has used its hard cap."""
+
+    reason_code = "CALL_BUDGET_EXHAUSTED"
+
+
 class ModelMalformedResponseError(ModelError):
     """Raised when a provider response cannot become a safe ModelTurn."""
 
@@ -82,6 +91,7 @@ class ModelMalformedResponseError(ModelError):
         *,
         finalization_diagnostics: dict[str, Any] | None = None,
         action_termination_diagnostics: ActionTerminationDiagnostic | None = None,
+        reason_code: str | None = None,
     ) -> None:
         super().__init__(message)
         # Shape-only metadata populated by the finalization parser.  It never
@@ -89,6 +99,20 @@ class ModelMalformedResponseError(ModelError):
         self.finalization_diagnostics = finalization_diagnostics
         self.action_termination_diagnostics = action_termination_diagnostics
         self.action_termination_reason = None
+        supported_reason_codes = {
+            "INVALID_JSON",
+            "JSON_TRAILING_CONTENT",
+            "JSON_DUPLICATE_KEY",
+            "WRONG_TOP_LEVEL_TYPE",
+            "EMPTY_COMPLETION",
+            "PROVIDER_RESPONSE_ENVELOPE_INVALID",
+            "MALFORMED_RESPONSE",
+        }
+        self.reason_code = (
+            reason_code
+            if isinstance(reason_code, str) and reason_code in supported_reason_codes
+            else "MALFORMED_RESPONSE"
+        )
 
 
 class FinalizationContextFailureReason(str, Enum):

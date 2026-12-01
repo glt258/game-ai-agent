@@ -72,8 +72,6 @@ def test_repair_rejects_candidate_that_keeps_unsupported_age_history():
     )
     draft = replace(
         draft,
-        age=None,
-        age_range=None,
         background="她从十几岁起参与社区活动，并秘密领导未公开能力监管部门。",
     )
     initial, result = _repair(

@@ -52,7 +52,9 @@ class CharacterAffiliationContext:
             )
         )
         typical_roles = _string_values(member_profile.get("typical_roles"))
-        keywords = _string_values(reputation.get("keywords"))
+        keywords = _string_values(
+            reputation.get("keywords") if isinstance(reputation, Mapping) else None
+        )
         tags = _string_values(record.get("tags"))
         semantic_terms = _unique((*keywords, *tags, *division_names, *typical_roles))
         summary = (

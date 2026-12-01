@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from agents import ModelTurn, ScriptedAgentModel
+from agents import LiveLLMAdapter, ModelTurn, ProviderCompletion, ScriptedAgentModel
 from character_intelligence.context import (
     CHARACTER_PLANNING_CONTEXT_V2_SCHEMA,
     AcceptanceState,
@@ -34,6 +34,10 @@ from character_intelligence.planner.character_plan_v2 import (
     CharacterPlanV2RelationshipBinding,
     CharacterPlanV2RelationshipStrategy,
     CharacterPlanV2Source,
+)
+from character_intelligence.planner.naming_proposal_v2 import (
+    NAMING_PROPOSAL_V2_VERSION,
+    naming_proposal_v2_schema,
 )
 from combat_semantics import CombatRoleProfile
 
@@ -111,42 +115,104 @@ def _run(output: dict, *, context: CharacterPlanningContextV2 | None = None):
 
 
 def _naming_proposal() -> dict[str, object]:
-    """Supply a valid naming decision so Planner fixtures exercise the full contract."""
+    """Supply a compact versioned Naming Proposal for Planner fixtures."""
 
     common = {
         "identity_kind": "PERSONAL_NAME",
         "identity_rationale": "The name reads as a personal name rather than a job title.",
-        "cultural_inspiration": "An original name selected for this test fixture.",
-        "phonetic_rationale": "The spoken form is distinct and easy to remember.",
-        "character_alignment": "The measured sound supports a composed character.",
         "tradeoffs": "The name favors clarity over elaborate symbolism.",
     }
     candidates = (
         {
-            "candidate_id": "name_1",
             "name": "林序",
-            "naming_style": "中文意象名：克制的双字组合",
+            "form": "中文意象名：克制的双字组合",
             **common,
         },
         {
-            "candidate_id": "name_2",
             "name": "Mira Voss",
-            "naming_style": "外语姓名：双音节名与短姓",
+            "form": "外语姓名：双音节名与短姓",
             **common,
         },
         {
-            "candidate_id": "name_3",
             "name": "Thalen",
-            "naming_style": "原创幻想构词：轻辅音开头",
+            "form": "原创幻想构词：轻辅音开头",
             **common,
         },
     )
     return {
+        "proposal_version": NAMING_PROPOSAL_V2_VERSION,
         "candidates": candidates,
-        "selected_candidate_id": "name_2",
-        "selection_reasons": ["The candidate is concise and distinct from existing names."],
+        "selected_candidate_index": 2,
+        "selection_rationale": "The candidate is concise and distinct from existing names.",
         "rejected_candidates": [],
     }
+
+
+class _FakePlannerProviderClient:
+    def __init__(self, response_text: str) -> None:
+        self.response_text = response_text
+        self.requests: list[dict[str, object]] = []
+
+    def complete(self, **request: object) -> ProviderCompletion:
+        self.requests.append(request)
+        return ProviderCompletion(text=self.response_text)
+
+
+def _run_with_live_adapter(proposal: dict[str, object]):
+    context = _context()
+    client = _FakePlannerProviderClient(json.dumps(proposal, ensure_ascii=False))
+    model = LiveLLMAdapter(
+        client,
+        provider="deepseek",
+        model="deepseek-flash",
+        max_retries=0,
+    )
+
+    result = run_character_planner_v1(context.plan_v2, context, model)
+    return result, client
+
+
+def test_live_adapter_planner_json_reaches_the_existing_strict_planner_validation():
+    result, client = _run_with_live_adapter(
+        {
+            "character_naming": _naming_proposal(),
+            "character_core": {
+                "core_desire": "To protect a team without controlling it."
+            },
+        }
+    )
+
+    assert result.diagnostics.structured_parse_succeeded is True
+    assert result.plan.character_core.core_desire == (
+        "To protect a team without controlling it."
+    )
+    assert len(client.requests) == 1
+    assert client.requests[0]["response_contract"]["name"] == "character_planner_proposal"
+    assert client.requests[0]["response_contract"]["mode"] == "json_object"
+
+
+def test_live_adapter_planner_json_missing_required_field_is_still_rejected():
+    with pytest.raises(CharacterPlannerV1Error, match="missing required character_naming"):
+        _run_with_live_adapter(
+            {"character_core": {"core_desire": "To protect a team."}}
+        )
+
+
+def test_live_adapter_planner_json_wrong_field_type_is_still_rejected():
+    with pytest.raises(
+        CharacterPlannerV1Error, match=r"character_core\.core_desire"
+    ) as raised:
+        _run_with_live_adapter(
+            {
+                "character_naming": _naming_proposal(),
+                "character_core": {"core_desire": 7},
+            }
+        )
+
+    assert raised.value.audit.provider == "deepseek"
+    assert raised.value.audit.model == "deepseek-flash"
+    assert raised.value.audit.response_contract == "json_object"
+    assert raised.value.audit.purpose == "character_planner_v1"
 
 
 def test_planner_prompt_keeps_name_identity_and_cultural_evidence_separate() -> None:
@@ -158,6 +224,11 @@ def test_planner_prompt_keeps_name_identity_and_cultural_evidence_separate() -> 
     assert "Do not construct a Chinese name by joining personality, occupation, ability" in prompt
     assert "same-sounding or confusing names of well-known real people" in prompt
     assert "User-explicit names are preserved deterministically after your proposal" in prompt
+    assert "versioned `naming_proposal_v2` contract" in prompt
+    assert "Do not output `candidate_id`" in prompt
+    assert "do not repeat the candidate's name or ID" in prompt
+    schema_marker = "Authoritative JSON Schema for character_naming only:\n"
+    assert json.loads(prompt.split(schema_marker, 1)[1]) == naming_proposal_v2_schema()
 
 
 def test_planner_makes_one_structured_call_and_marks_provenance() -> None:

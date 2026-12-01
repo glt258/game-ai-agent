@@ -19,6 +19,7 @@ from combat_semantics import (
 )
 
 from .draft_errors import CharacterDraftMappingError, CharacterDraftMappingReason
+from .weapon_design import WEAPON_DESIGN_DRAFT_JSON_SCHEMA, CharacterWeaponDesign
 
 CHARACTER_DRAFT_JSON_SCHEMA: Mapping[str, Any] = MappingProxyType(
     {
@@ -29,8 +30,10 @@ CHARACTER_DRAFT_JSON_SCHEMA: Mapping[str, Any] = MappingProxyType(
             "status": {"type": "string", "enum": ["draft"]},
             "name": {"type": "string", "minLength": 1},
             "canonical_character_id": {"type": ["string", "null"]},
-            "age": {"type": ["integer", "null"], "minimum": 0},
-            "age_range": {"type": ["string", "null"]},
+            "legal_age_status": {
+                "type": "string",
+                "enum": ["minor", "adult", "unknown"],
+            },
             "gender": {"type": ["string", "null"]},
             "faction_id": {"type": ["string", "null"]},
             "occupation": {"type": "string"},
@@ -50,6 +53,7 @@ CHARACTER_DRAFT_JSON_SCHEMA: Mapping[str, Any] = MappingProxyType(
                 },
                 "required": ["primary_role", "secondary_roles"],
             },
+            "weapon_design": dict(WEAPON_DESIGN_DRAFT_JSON_SCHEMA),
             "design_pitch": {"type": "string"},
             "personality": {"type": "array", "items": {"type": "string"}},
             "background": {"type": "string"},
@@ -110,13 +114,13 @@ CHARACTER_DRAFT_JSON_SCHEMA: Mapping[str, Any] = MappingProxyType(
             "status",
             "name",
             "canonical_character_id",
-            "age",
-            "age_range",
+            "legal_age_status",
             "gender",
             "faction_id",
             "occupation",
             "social_role",
             "combat_role_profile",
+            "weapon_design",
             "design_pitch",
             "personality",
             "background",
@@ -141,9 +145,12 @@ CHARACTER_DRAFT_CORE_FIELDS = frozenset(
     {"draft_id", "status", "name", "canon_basis", "new_design_elements", "open_questions"}
 )
 
-# The structured provider schema stays strict. This input vocabulary additionally
-# admits the one legacy alias already handled by CharacterDraft.from_mapping.
-_CHARACTER_DRAFT_LEGACY_INPUT_FIELDS = frozenset({"combat_role"})
+# The structured provider schema stays strict. The deserializer accepts these
+# removed fields only to normalize previously persisted drafts; they are
+# discarded and never appear in the canonical schema or serialized output.
+_CHARACTER_DRAFT_LEGACY_INPUT_FIELDS = frozenset(
+    {"combat_role", "age", "age_range", "age_band"}
+)
 CHARACTER_DRAFT_ACCEPTED_INPUT_FIELDS = frozenset(
     CHARACTER_DRAFT_JSON_SCHEMA["properties"]
 ) | _CHARACTER_DRAFT_LEGACY_INPUT_FIELDS
@@ -209,23 +216,22 @@ class StoryLink:
 class CharacterDraft:
     """Strict, approval-independent candidate character representation.
 
-    Age and age range are nullable design facts, not appearance estimators,
-    legal-status classifiers, or required proxies for social position. Age
-    presentation and life-stage nuance remain in the narrative fields until
-    the project demonstrates a need for a separate structured representation.
+    Legal-age status is separate from appearance and social position. Exact
+    age, lifespan, and birth-time details stay in narrative fields only when
+    supported and relevant; unknown legal status is never treated as adult.
     """
 
     draft_id: str
     status: str
     name: str
     canonical_character_id: str | None = None
-    age: int | None = None
-    age_range: str | None = None
+    legal_age_status: str = "unknown"
     gender: str | None = None
     faction_id: str | None = None
     occupation: str = ""
     social_role: str = ""
     combat_role_profile: CombatRoleProfile | None = None
+    weapon_design: CharacterWeaponDesign | None = None
     design_pitch: str = ""
     personality: tuple[str, ...] = ()
     background: str = ""
@@ -253,6 +259,17 @@ class CharacterDraft:
         elif not isinstance(profile, CombatRoleProfile):
             raise TypeError("combat_role_profile must be a CombatRoleProfile")
         object.__setattr__(self, "combat_role_profile", profile)
+        weapon_design = self.weapon_design
+        if weapon_design is not None and not isinstance(weapon_design, CharacterWeaponDesign):
+            raise TypeError("weapon_design must be a CharacterWeaponDesign or None")
+        if not isinstance(self.legal_age_status, str) or self.legal_age_status not in {
+            "minor",
+            "adult",
+            "unknown",
+        }:
+            raise ValueError(
+                "legal_age_status must be 'minor', 'adult', or 'unknown'"
+            )
 
     @classmethod
     def from_mapping(cls, payload: Mapping[str, Any]) -> "CharacterDraft":
@@ -327,20 +344,23 @@ class CharacterDraft:
                 field_path="draft_id",
             )
 
-        age = payload.get("age")
-        if age is not None and (isinstance(age, bool) or not isinstance(age, int)):
+        legal_age_status = payload.get("legal_age_status", "unknown")
+        if not isinstance(legal_age_status, str):
             raise mapping_error(
                 CharacterDraftMappingReason.INVALID_FIELD_TYPE,
-                "CharacterDraft.age must be a non-negative integer or null",
-                field_path="age",
+                "CharacterDraft.legal_age_status must be a string",
+                field_path="legal_age_status",
             )
-        if age is not None and age < 0:
+        if legal_age_status not in {
+            "minor",
+            "adult",
+            "unknown",
+        }:
             raise mapping_error(
                 CharacterDraftMappingReason.INVALID_FIELD_VALUE,
-                "CharacterDraft.age must be a non-negative integer or null",
-                field_path="age",
+                "CharacterDraft.legal_age_status must be 'minor', 'adult', or 'unknown'",
+                field_path="legal_age_status",
             )
-        age_range = string("age_range", optional=True) if "age_range" in payload else None
         gender = string("gender", optional=True) if "gender" in payload else None
         faction_id = string("faction_id", optional=True) if "faction_id" in payload else None
         canonical_id = payload.get("canonical_character_id")
@@ -523,6 +543,21 @@ class CharacterDraft:
                 "CharacterDraft.combat_role compatibility input is invalid",
                 field_path="combat_role_profile",
             )
+        weapon_raw = payload.get("weapon_design")
+        weapon_design = None
+        if weapon_raw is not None:
+            try:
+                if not isinstance(weapon_raw, Mapping):
+                    raise ValueError("weapon_design must be an object or null")
+                weapon_design = CharacterWeaponDesign.from_draft_mapping(weapon_raw)
+                if weapon_design.design_status.value != "UNREVIEWED":
+                    raise ValueError("draft weapon_design cannot claim formal confirmation")
+            except (TypeError, ValueError):
+                raise mapping_error(
+                    CharacterDraftMappingReason.INVALID_NESTED_STRUCTURE,
+                    "CharacterDraft.weapon_design has an invalid structure",
+                    field_path="weapon_design",
+                ) from None
         draft: CharacterDraft | None
         try:
             draft = cls(
@@ -530,13 +565,13 @@ class CharacterDraft:
                 status=status,
                 name=name,
                 canonical_character_id=None,
-                age=age,
-                age_range=age_range,
+                legal_age_status=legal_age_status,
                 gender=gender,
                 faction_id=faction_id,
                 occupation=text("occupation"),
                 social_role=text("social_role"),
                 combat_role_profile=profile,
+                weapon_design=weapon_design,
                 design_pitch=text("design_pitch"),
                 personality=strings("personality"),
                 background=text("background"),
@@ -578,13 +613,13 @@ class CharacterDraft:
             "status": self.status,
             "name": self.name,
             "canonical_character_id": self.canonical_character_id,
-            "age": self.age,
-            "age_range": self.age_range,
+            "legal_age_status": self.legal_age_status,
             "gender": self.gender,
             "faction_id": self.faction_id,
             "occupation": self.occupation,
             "social_role": self.social_role,
             "combat_role_profile": profile.to_dict(),
+            "weapon_design": self.weapon_design.to_dict() if self.weapon_design else None,
             "design_pitch": self.design_pitch,
             "personality": list(self.personality),
             "background": self.background,

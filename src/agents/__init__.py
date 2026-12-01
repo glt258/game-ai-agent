@@ -54,6 +54,7 @@ from .character_repair import (
     classify_hard_constraints,
     validate_hard_constraints_preserved,
 )
+from .combat_design_tools import CombatDesignToolExecution, CombatDesignToolbox
 from .demo_model import DeterministicDemoModel
 from .errors import (
     AgentError,
@@ -124,8 +125,6 @@ from .npc_agent import SYSTEM_CONTRACT, NpcConversationAgent
 from .openai_provider import OpenAIChatClient
 from .provider_profiles import (
     DEEPSEEK_BASE_URL,
-    KNOWN_OPENCODE_GO_MODEL_PROFILES,
-    OPENCODE_GO_BASE_URL,
     PROVIDER_PROFILES,
     SUPPORTED_OPERATIONS,
     ProviderCapabilities,
@@ -244,6 +243,8 @@ __all__ = [
     "CharacterAuthoringKnowledgeContext",
     "CharacterAuthoringToolbox",
     "CharacterGenerationToolbox",
+    "CombatDesignToolExecution",
+    "CombatDesignToolbox",
     "CharacterGenerationContext",
     "CharacterDesignBrief",
     "CharacterDesignRequest",
@@ -301,8 +302,6 @@ __all__ = [
     "TransportFamily",
     "ThinkingModeBehavior",
     "PROVIDER_PROFILES",
-    "KNOWN_OPENCODE_GO_MODEL_PROFILES",
-    "OPENCODE_GO_BASE_URL",
     "DEEPSEEK_BASE_URL",
     "CHARACTER_DRAFT_JSON_SCHEMA",
     "CHARACTER_DRAFT_CORE_FIELDS",

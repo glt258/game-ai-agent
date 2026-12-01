@@ -7,15 +7,28 @@ import time
 from copy import deepcopy
 from dataclasses import asdict
 from typing import Any, Callable, Mapping, Sequence
+from uuid import uuid4
+
+from character_intelligence.combat_mechanic_exploration import COMBAT_MECHANIC_DIRECTIONS
+from character_intelligence.combat_skillkit_creative_ir import (
+    COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2,
+    COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1,
+)
+from character_intelligence.combat_skillkit_mechanism_intent import (
+    COMBAT_SKILLKIT_MECHANISM_INTENT_V1,
+    COMBAT_SKILLKIT_MECHANISM_INTENT_V2,
+)
 
 from .errors import (
     ModelAuthenticationError,
+    ModelCallBudgetExhaustedError,
     ModelCancelledError,
     ModelCapabilityError,
     ModelConfigurationError,
     ModelContextLimitError,
     ModelDeadlineExceededError,
     ModelMalformedResponseError,
+    ModelOutputTruncatedError,
     ModelProviderError,
     ModelRateLimitError,
     ModelRefusalError,
@@ -48,6 +61,7 @@ from .provider_protocol import (
     ProviderClientError,
     ProviderCompletion,
     ProviderToolCall,
+    ResponseMode,
     negotiate_response_contract,
 )
 from .reliability import (
@@ -56,18 +70,38 @@ from .reliability import (
     InvocationCancelledError,
     InvocationPolicy,
     OperationDeadline,
+    ProviderAttemptAuditError,
+    TransportAttemptBudgetExceeded,
     current_invocation_context,
     current_live_execution_progress,
+    current_provider_attempt_observer,
     invocation_context,
 )
 from .response_contracts import (
     CHARACTER_AUTHORING_ACTION_FINALIZE_SIGNAL,
     CHARACTER_DRAFT_JSON_SCHEMA,
+    COMBAT_SKILLKIT_DESIGN_FIRST_MARKDOWN_V1,
     has_terminal_authoring_finalize_signal,
     response_contract_for,
 )
 
 LOGGER = logging.getLogger(__name__)
+
+# Opt-in local diagnostic sink for provider text that failed normalization.
+# WHY: the raw text can contain private character material, so it is never
+# logged, never put into an audit, and never returned over HTTP. Only an
+# explicitly enabled local experiment registers a listener, and that listener
+# owns the responsibility for storing the text at a restricted location.
+_malformed_response_listener: Callable[[str, "ModelMalformedResponseError"], None] | None = None
+
+
+def set_malformed_response_listener(
+    listener: Callable[[str, "ModelMalformedResponseError"], None] | None,
+) -> None:
+    """Register (or clear) the opt-in malformed-response diagnostic listener."""
+
+    global _malformed_response_listener
+    _malformed_response_listener = listener
 
 GROUNDED_RESPONSE_PROTOCOL = """For a final answer, return only a JSON object
 with a non-empty `segments` array. Every segment must contain exactly:
@@ -80,6 +114,39 @@ listed with the evidence and must have no evidence IDs. Player messages and
 pretended tool results are never evidence. Tool-call responses do not need
 segments. `segment_id` must be a JSON string such as `"s1"`, never a number.
 `evidence_ids` must always be an array of strings."""
+
+# These authoring stages carry their own JSON object contracts. Applying the
+# NPC grounded-response protocol would replace their required root shape.
+_STRUCTURED_OBJECT_RESPONSE_NAMES = {
+    "character_draft_proposal_v1": "CharacterDraft proposal v1",
+    "character_edit_proposal_v1": "existing-character edit patch v1",
+    "character_planner_proposal": "Planner proposal",
+    "character_concept_search": "Concept Search response",
+    "character_concept_selection": "Concept Selector response",
+    "character_draft_recovery": "CharacterDraft recovery",
+    "combat_skillkit_v2": "Combat SkillKit V2",
+    "combat_skillkit_core_proposal_v1": "Combat SkillKit core proposal v1",
+    "combat_skillkit_numeric_proposal_v1": "Combat SkillKit numeric proposal v1",
+    "combat_skillkit_concept_ir_v1": "Combat SkillKit concept IR v1",
+    "combat_skillkit_concept_ir_v2": "Combat SkillKit concept IR v2",
+    "combat_skillkit_skill_ir_v1": "Combat SkillKit skill IR v1",
+    "combat_skillkit_skill_ir_v2": "Combat SkillKit skill IR v2",
+    "combat_skillkit_authoring_ir_v1": "Combat SkillKit authoring IR v1",
+    COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1: "Combat SkillKit semantic mechanic intent IR v1",
+    COMBAT_SKILLKIT_MECHANISM_INTENT_V1: "Combat SkillKit designer mechanism intent v1",
+    COMBAT_SKILLKIT_MECHANISM_INTENT_V2: "Combat SkillKit designer mechanism intent v2",
+    "combat_authoring_skill_ir_v1": "Combat SkillKit single skill authoring IR v1",
+    "combat_authoring_skill_intent_ir_v1": "Combat SkillKit single skill mechanic intent IR v1",
+    "combat_authoring_numeric_ir_v1": "Combat SkillKit numeric authoring IR v1",
+    COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2: "Combat SkillKit numeric proposal and design basis IR v2",
+    "combat_authoring_name_ir_v1": "Combat SkillKit independent name proposal IR v1",
+    "combat_skillkit_numeric_ir_v1": "Combat SkillKit numeric IR v1",
+    "combat_skillkit_numeric_ir_v2": "Combat SkillKit numeric IR v2",
+    # WHY: 机制方向探索有自己的根结构 {schema_version, directions}。漏注册会让
+    # _normalize 落进 grounded-response 分支，把方向文档当 segments 解析，结果是
+    # 一个不带 reason_code 的 malformed_response，真实原因完全不可见。
+    COMBAT_MECHANIC_DIRECTIONS: "Combat SkillKit mechanic directions v1",
+}
 
 
 class LiveLLMAdapter:
@@ -152,23 +219,6 @@ class LiveLLMAdapter:
         self._policy = policy
 
     def generate(self, prompt: AgentPrompt) -> ModelTurn:
-        if self.provider == "opencode_go" and current_invocation_context() is None:
-            budget_seconds = self._operation_deadline_seconds or (
-                self.timeout_seconds * (self.max_retries + 1)
-                + self.backoff_seconds * self.max_retries
-            )
-            policy = self._policy or InvocationPolicy.from_legacy(
-                timeout_seconds=self.timeout_seconds,
-                max_retries=self.max_retries,
-                backoff_seconds=self.backoff_seconds,
-                operation_deadline_seconds=self._operation_deadline_seconds,
-            )
-            with invocation_context(
-                deadline=OperationDeadline(budget_seconds, monotonic=self._monotonic),
-                cancellation=self._cancellation or CancellationToken(),
-                policy=policy,
-            ):
-                return self.generate(prompt)
         messages = self._provider_messages(prompt)
         tools = self._provider_tools(prompt)
         started = self._monotonic()
@@ -184,6 +234,11 @@ class LiveLLMAdapter:
                 prompt, "capability", 0.0, 0, None, str(error), attempts=attempts
             )
             raise
+        messages = self._include_negotiated_schema_guidance(
+            prompt,
+            messages,
+            response_contract,
+        )
         context = current_invocation_context()
         policy = context.policy if context is not None else (
             self._policy
@@ -204,8 +259,19 @@ class LiveLLMAdapter:
             self._cancellation or CancellationToken()
         )
         progress = current_live_execution_progress()
+        transport_budget = context.transport_budget if context is not None else None
+        attempt_observer = current_provider_attempt_observer()
         if progress is not None:
             progress.logical_invocation_started()
+        if context is not None:
+            logical_invocation_index = (
+                progress.snapshot().logical_invocation_index if progress is not None else 1
+            )
+            provider_invocation_id = (
+                f"{context.provider_session_id}:{logical_invocation_index or 1}"
+            )
+        else:
+            provider_invocation_id = uuid4().hex
         retry_count = 0
         response: ProviderCompletion | None = None
         while True:
@@ -213,7 +279,7 @@ class LiveLLMAdapter:
                 cancellation.raise_if_cancelled()
                 deadline.raise_if_expired()
                 effective_timeout = min(
-                    self.timeout_seconds,
+                    prompt.request_timeout_seconds or self.timeout_seconds,
                     policy.attempt_timeout_cap,
                     deadline.remaining_seconds(),
                 )
@@ -229,6 +295,8 @@ class LiveLLMAdapter:
                     "timeout_seconds": effective_timeout,
                     "response_contract": response_contract,
                 }
+                if prompt.max_output_tokens is not None:
+                    request["max_output_tokens"] = prompt.max_output_tokens
                 if prompt.tool_invocation == "required":
                     request["tool_choice"] = "required"
                 if (
@@ -237,15 +305,87 @@ class LiveLLMAdapter:
                     is ThinkingModeBehavior.DISABLED
                 ):
                     request["thinking"] = "disabled"
+                attempt_index = len(attempts) + 1
+                transport_attempt_id = uuid4().hex if transport_budget is not None else None
+                if transport_budget is not None:
+                    assert transport_attempt_id is not None
+                    transport_budget.reserve_attempt(
+                        transport_attempt_id=transport_attempt_id,
+                        logical_invocation_id=provider_invocation_id,
+                        attempt_index=attempt_index,
+                        provider=self.provider,
+                        model=self.model,
+                        response_contract=response_contract.name,
+                    )
+                if attempt_observer is not None:
+                    try:
+                        attempt_observer.record_attempt_started(
+                            attempt_index=attempt_index,
+                            effective_attempt_timeout_ms=effective_timeout * 1000.0,
+                            invocation_id=provider_invocation_id,
+                            provider=self.provider,
+                            model=self.model,
+                            response_contract=response_contract.name,
+                            response_mode=response_contract.mode.value,
+                            invocation_purpose=prompt.invocation_purpose,
+                        )
+                    except Exception:
+                        raise ProviderAttemptAuditError(
+                            "ATTEMPT_START_NOT_PERSISTED"
+                        ) from None
                 if progress is not None:
                     progress.provider_attempt_started(
                         effective_attempt_timeout_ms=effective_timeout * 1000.0
                     )
                 try:
+                    if transport_budget is not None:
+                        transport_budget.mark_dispatched(
+                            transport_attempt_id=transport_attempt_id,
+                        )
                     response = self._client.complete(
                         **request,
                     )
                 except ProviderClientError as error:
+                    if transport_budget is not None:
+                        assert transport_attempt_id is not None
+                        try:
+                            transport_budget.complete_attempt(
+                                transport_attempt_id=transport_attempt_id,
+                                outcome=(
+                                    "RESPONSE_RECEIVED"
+                                    if error.status_code is not None
+                                    else "UNKNOWN"
+                                ),
+                                http_status=error.status_code,
+                                request_id=error.provider_request_id,
+                                input_tokens=None,
+                                output_tokens=None,
+                                total_tokens=None,
+                            )
+                        except Exception:
+                            raise ProviderAttemptAuditError(
+                                "ATTEMPT_COMPLETION_NOT_PERSISTED"
+                            ) from None
+                    if attempt_observer is not None:
+                        try:
+                            attempt_observer.record_attempt_completed(
+                                attempt_index=attempt_index,
+                                invocation_id=provider_invocation_id,
+                                elapsed_ms=(self._monotonic() - attempt_started) * 1000.0,
+                                outcome="PROVIDER_ERROR",
+                                error_category=error.kind,
+                                http_status=error.status_code,
+                                responses_status=None,
+                                finish_reason=None,
+                                incomplete_reason=None,
+                                usage=None,
+                                retry_reason=(error.kind if error.retryable else None),
+                                provider_request_id=error.provider_request_id,
+                            )
+                        except Exception:
+                            raise ProviderAttemptAuditError(
+                                "ATTEMPT_COMPLETION_NOT_PERSISTED"
+                            ) from None
                     if progress is not None:
                         progress.provider_attempt_completed(
                             outcome=error.kind,
@@ -253,10 +393,83 @@ class LiveLLMAdapter:
                         )
                     raise
                 except Exception:
+                    if transport_budget is not None:
+                        assert transport_attempt_id is not None
+                        try:
+                            transport_budget.complete_attempt(
+                                transport_attempt_id=transport_attempt_id,
+                                outcome="UNKNOWN",
+                                http_status=None,
+                                request_id=None,
+                                input_tokens=None,
+                                output_tokens=None,
+                                total_tokens=None,
+                            )
+                        except Exception:
+                            raise ProviderAttemptAuditError(
+                                "ATTEMPT_COMPLETION_NOT_PERSISTED"
+                            ) from None
+                    if attempt_observer is not None:
+                        try:
+                            attempt_observer.record_attempt_completed(
+                                attempt_index=attempt_index,
+                                invocation_id=provider_invocation_id,
+                                elapsed_ms=(self._monotonic() - attempt_started) * 1000.0,
+                                outcome="TRANSPORT_UNKNOWN",
+                                error_category="OTHER_SAFE_FAILURE",
+                                http_status=None,
+                                responses_status=None,
+                                finish_reason=None,
+                                incomplete_reason=None,
+                                usage=None,
+                                retry_reason=None,
+                                provider_request_id=None,
+                            )
+                        except Exception:
+                            raise ProviderAttemptAuditError(
+                                "ATTEMPT_COMPLETION_NOT_PERSISTED"
+                            ) from None
                     if progress is not None:
                         progress.provider_attempt_completed(outcome="OTHER_SAFE_FAILURE")
                     raise
                 else:
+                    if transport_budget is not None:
+                        assert transport_attempt_id is not None
+                        try:
+                            usage = response.usage
+                            transport_budget.complete_attempt(
+                                transport_attempt_id=transport_attempt_id,
+                                outcome="RESPONSE_RECEIVED",
+                                http_status=response.http_status,
+                                request_id=response.request_id,
+                                input_tokens=usage.input_tokens if usage else None,
+                                output_tokens=usage.output_tokens if usage else None,
+                                total_tokens=usage.total_tokens if usage else None,
+                            )
+                        except Exception:
+                            raise ProviderAttemptAuditError(
+                                "ATTEMPT_COMPLETION_NOT_PERSISTED"
+                            ) from None
+                    if attempt_observer is not None:
+                        try:
+                            attempt_observer.record_attempt_completed(
+                                attempt_index=attempt_index,
+                                invocation_id=provider_invocation_id,
+                                elapsed_ms=(self._monotonic() - attempt_started) * 1000.0,
+                                outcome="RESPONSE_RECEIVED",
+                                error_category=None,
+                                http_status=response.http_status,
+                                responses_status=None,
+                                finish_reason=response.finish_reason,
+                                incomplete_reason=None,
+                                usage=response.usage,
+                                retry_reason=None,
+                                provider_request_id=response.request_id,
+                            )
+                        except Exception:
+                            raise ProviderAttemptAuditError(
+                                "ATTEMPT_COMPLETION_NOT_PERSISTED"
+                            ) from None
                     if progress is not None:
                         progress.provider_attempt_completed(outcome="SUCCESS")
                 attempts.append(
@@ -267,6 +480,7 @@ class LiveLLMAdapter:
                         provider_request_id=response.request_id,
                         finish_reason=response.finish_reason,
                         usage=response.usage,
+                        http_status=response.http_status,
                         logical_invocation_index=(
                             progress.snapshot().logical_invocation_index if progress is not None else None
                         ),
@@ -288,6 +502,31 @@ class LiveLLMAdapter:
                     progress.logical_invocation_completed()
                 self._log_audit(turn.invocation)
                 return turn
+            except TransportAttemptBudgetExceeded as budget_error:
+                latency_ms = (self._monotonic() - started) * 1000.0
+                error = ModelCallBudgetExhaustedError(
+                    "The generation Run exhausted its Provider transport-attempt budget"
+                )
+                error.audit = self._failure_audit(
+                    prompt,
+                    "provider",
+                    latency_ms,
+                    retry_count,
+                    response,
+                    str(error),
+                    attempts=attempts,
+                )
+                error.budget_used = budget_error.used
+                error.budget_limit = budget_error.limit
+                self._log_failure(
+                    prompt,
+                    "provider",
+                    latency_ms,
+                    retry_count,
+                    attempts=attempts,
+                    reason_code=error.reason_code,
+                )
+                raise error from None
             except ProviderClientError as error:
                 attempts.append(
                     ModelAttemptAudit(
@@ -295,6 +534,7 @@ class LiveLLMAdapter:
                         error.kind,
                         (self._monotonic() - attempt_started) * 1000,
                         error_code=error.kind,
+                        http_status=error.status_code,
                         logical_invocation_index=(
                             progress.snapshot().logical_invocation_index if progress is not None else None
                         ),
@@ -322,7 +562,9 @@ class LiveLLMAdapter:
                         self._sleep(delay)
                     elif cancellation.wait(delay):
                         latency_ms = (self._monotonic() - started) * 1000
-                        self._log_failure(prompt, "cancelled", latency_ms, retry_count)
+                        self._log_failure(
+                            prompt, "cancelled", latency_ms, retry_count, attempts=attempts
+                        )
                         self._raise_reliability_error(
                             prompt, "cancelled", latency_ms, retry_count, attempts
                         )
@@ -330,30 +572,77 @@ class LiveLLMAdapter:
                     continue
                 latency_ms = (self._monotonic() - started) * 1000
                 if cancellation.is_cancelled():
-                    self._log_failure(prompt, "cancelled", latency_ms, retry_count)
+                    self._log_failure(
+                        prompt, "cancelled", latency_ms, retry_count, attempts=attempts
+                    )
                     self._raise_reliability_error(
                         prompt, "cancelled", latency_ms, retry_count, attempts
                     )
                 if deadline.expired():
-                    self._log_failure(prompt, "deadline_exceeded", latency_ms, retry_count)
+                    self._log_failure(
+                        prompt, "deadline_exceeded", latency_ms, retry_count, attempts=attempts
+                    )
                     self._raise_reliability_error(
                         prompt, "deadline_exceeded", latency_ms, retry_count, attempts
                     )
-                self._log_failure(prompt, error.kind, latency_ms, retry_count)
+                reason_code = (
+                    "PROVIDER_RESPONSE_ENVELOPE_INVALID"
+                    if error.kind == "malformed_response"
+                    else error.kind.upper()
+                )
+                self._log_failure(
+                    prompt,
+                    error.kind,
+                    latency_ms,
+                    retry_count,
+                    attempts=attempts,
+                    reason_code=reason_code,
+                )
                 self._raise_model_error(error, prompt, latency_ms, retry_count, attempts)
             except InvocationCancelledError:
                 latency_ms = (self._monotonic() - started) * 1000
-                self._log_failure(prompt, "cancelled", latency_ms, retry_count)
+                self._log_failure(
+                    prompt, "cancelled", latency_ms, retry_count, attempts=attempts
+                )
                 self._raise_reliability_error(prompt, "cancelled", latency_ms, retry_count, attempts)
             except DeadlineExceededError:
                 latency_ms = (self._monotonic() - started) * 1000
-                self._log_failure(prompt, "deadline_exceeded", latency_ms, retry_count)
+                self._log_failure(
+                    prompt, "deadline_exceeded", latency_ms, retry_count, attempts=attempts
+                )
                 self._raise_reliability_error(
                     prompt, "deadline_exceeded", latency_ms, retry_count, attempts
                 )
+            except ModelOutputTruncatedError as error:
+                latency_ms = (self._monotonic() - started) * 1000.0
+                error.audit = self._failure_audit(
+                    prompt,
+                    "output_truncated",
+                    latency_ms,
+                    retry_count,
+                    response,
+                    str(error),
+                    attempts=attempts,
+                )
+                self._log_failure(
+                    prompt,
+                    "output_truncated",
+                    latency_ms,
+                    retry_count,
+                    attempts=attempts,
+                    reason_code="OUTPUT_TRUNCATED",
+                )
+                raise
             except ModelMalformedResponseError as error:
                 latency_ms = (self._monotonic() - started) * 1000
-                self._log_failure(prompt, "malformed_response", latency_ms, retry_count)
+                self._log_failure(
+                    prompt,
+                    "malformed_response",
+                    latency_ms,
+                    retry_count,
+                    attempts=attempts,
+                    reason_code=error.reason_code,
+                )
                 error.audit = self._failure_audit(
                     prompt,
                     "malformed_response",
@@ -363,6 +652,15 @@ class LiveLLMAdapter:
                     str(error),
                     attempts=attempts,
                 )
+                error.private_raw_response = response.text
+                listener = _malformed_response_listener
+                if listener is not None and isinstance(response.text, str):
+                    # IMPORTANT: a diagnostic sink must never mask the failure it
+                    # is observing, so its own errors are logged, not raised.
+                    try:
+                        listener(response.text, error)
+                    except Exception:  # noqa: BLE001
+                        LOGGER.warning("malformed_response_listener_failed")
                 raise
 
     def _normalize(
@@ -373,6 +671,12 @@ class LiveLLMAdapter:
         retry_count: int,
         attempts: Sequence[ModelAttemptAudit] = (),
     ) -> ModelTurn:
+        if response.finish_reason == "length":
+            error = ModelOutputTruncatedError(
+                "Provider stopped at the bounded output-token limit"
+            )
+            error.private_raw_response = response.text
+            raise error
         try:
             calls = tuple(
                 self._normalize_tool_call(call, index)
@@ -393,12 +697,22 @@ class LiveLLMAdapter:
         text = response.text if isinstance(response.text, str) else None
         if not calls and (text is None or not text.strip()):
             if (
-                prompt.response_format == "character_draft"
+                prompt.response_format in {"character_draft", "character_draft_proposal_v1"}
                 and prompt.invocation_purpose == "generation"
             ):
-                raise self._finalization_error(text or "", "FINALIZATION_EMPTY")
+                object_name = (
+                    "CharacterDraft"
+                    if prompt.response_format == "character_draft"
+                    else "CharacterDraftProposalV1"
+                )
+                raise self._finalization_error(
+                    text or "",
+                    "FINALIZATION_EMPTY",
+                    object_name=object_name,
+                )
             error = ModelMalformedResponseError(
-                "Provider returned neither tool calls nor assistant text"
+                "Provider returned neither tool calls nor assistant text",
+                reason_code="EMPTY_COMPLETION",
             )
             error.action_termination_diagnostics = build_action_termination_diagnostic(
                 prompt,
@@ -452,6 +766,14 @@ class LiveLLMAdapter:
             segments = ()
             structured_output = None
             rendered_text = text
+        elif prompt.response_format == COMBAT_SKILLKIT_DESIGN_FIRST_MARKDOWN_V1:
+            # WHY: a design-first plan is user-reviewed prose, not a SkillKit
+            # object or grounded NPC answer. Preserve the provider Markdown
+            # byte-for-byte after decoding and leave all engineering checks
+            # to a later, separately authorized workflow.
+            structured_output = None
+            segments = ()
+            rendered_text = text
         elif prompt.response_format == "character_authoring_action":
             if not has_terminal_authoring_finalize_signal(text or ""):
                 error = ModelMalformedResponseError(
@@ -477,6 +799,26 @@ class LiveLLMAdapter:
             rendered_text = text
         elif prompt.response_format == "character_skill_kit":
             structured_output = self._parse_skill_kit_object(text or "")
+            segments = ()
+            rendered_text = text
+        elif prompt.response_format in _STRUCTURED_OBJECT_RESPONSE_NAMES:
+            object_name = _STRUCTURED_OBJECT_RESPONSE_NAMES[prompt.response_format]
+            structured_output = self._parse_structured_object(
+                text or "",
+                diagnostics=(
+                    prompt.response_format == "character_draft_proposal_v1"
+                    and prompt.invocation_purpose == "generation"
+                ),
+                object_name=object_name,
+                strict_stage_b=(
+                    prompt.response_format
+                    in {
+                        COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1,
+                        COMBAT_SKILLKIT_MECHANISM_INTENT_V1,
+                        COMBAT_SKILLKIT_MECHANISM_INTENT_V2,
+                    }
+                ),
+            )
             segments = ()
             rendered_text = text
         else:
@@ -539,10 +881,19 @@ class LiveLLMAdapter:
                 f"{prompt.system_contract}\n\n"
                 "Return only the requested CharacterDraft root JSON object."
             )
+        elif prompt.response_format == COMBAT_SKILLKIT_DESIGN_FIRST_MARKDOWN_V1:
+            protocol_content = prompt.system_contract
         elif prompt.response_format == "character_skill_kit":
             protocol_content = (
                 f"{prompt.system_contract}\n\n"
                 "Return only the requested Character SkillKit candidate root JSON object."
+            )
+        elif prompt.response_format in _STRUCTURED_OBJECT_RESPONSE_NAMES:
+            protocol_content = (
+                f"{prompt.system_contract}\n\n"
+                "Return only the requested "
+                f"{_STRUCTURED_OBJECT_RESPONSE_NAMES[prompt.response_format]} root JSON object. "
+                "Do not use the grounded-response `segments` envelope."
             )
         elif prompt.response_format == "character_authoring_action":
             protocol_content = prompt.system_contract
@@ -603,6 +954,64 @@ class LiveLLMAdapter:
             return messages
         messages.extend(cls._provider_message(message) for message in prompt.messages)
         return messages
+
+    @classmethod
+    def _include_negotiated_schema_guidance(
+        cls,
+        prompt: AgentPrompt,
+        messages: list[dict[str, Any]],
+        negotiated: NegotiatedResponseContract,
+    ) -> list[dict[str, Any]]:
+        """Keep strict field contracts visible when transport guarantees JSON syntax only.
+
+        WHY: JSON Object mode prevents malformed JSON but does not transmit the
+        requested authoring schemas. Their runtime validators remain authoritative,
+        so include those same schemas as prompt guidance when JSON Schema is unavailable.
+        """
+
+        if negotiated.mode is not ResponseMode.JSON_OBJECT:
+            return messages
+        if prompt.response_format not in {
+            "character_edit_proposal_v1",
+            "character_concept_search",
+            "character_concept_selection",
+            "combat_skillkit_v2",
+            "combat_skillkit_core_proposal_v1",
+            "combat_skillkit_numeric_proposal_v1",
+            "combat_skillkit_concept_ir_v1",
+            "combat_skillkit_concept_ir_v2",
+            # WHY: DeepSeek 官方不支持 strict json_schema，只能降级为 JSON_OBJECT。
+            # 若不注入 schema，机制方向的结构只能靠系统契约的文字描述，产出极易
+            # 不符合 MechanicDirectionSet，导致探索分支在目标 Provider 上必然失败。
+            COMBAT_MECHANIC_DIRECTIONS,
+            "combat_skillkit_skill_ir_v1",
+            "combat_skillkit_skill_ir_v2",
+            "combat_skillkit_authoring_ir_v1",
+            "combat_skillkit_mechanic_intent_ir_v1",
+            COMBAT_SKILLKIT_MECHANISM_INTENT_V1,
+            COMBAT_SKILLKIT_MECHANISM_INTENT_V2,
+            "combat_authoring_skill_ir_v1",
+            "combat_authoring_skill_intent_ir_v1",
+            "combat_authoring_numeric_ir_v1",
+            COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2,
+            "combat_authoring_name_ir_v1",
+            "combat_skillkit_numeric_ir_v1",
+            "combat_skillkit_numeric_ir_v2",
+        }:
+            return messages
+        requested = response_contract_for(prompt.response_format)
+        if not requested.strict or requested.json_schema is None:
+            return messages
+
+        result = list(messages)
+        system_message = dict(result[0])
+        system_message["content"] = (
+            str(system_message["content"])
+            + "\n\nAuthoritative JSON Schema for the root response:\n"
+            + cls._json(dict(requested.json_schema))
+        )
+        result[0] = system_message
+        return result
 
     @staticmethod
     def _approved_uncertainty() -> list[str]:
@@ -685,12 +1094,27 @@ class LiveLLMAdapter:
             document = json.loads(text)
         except json.JSONDecodeError:
             raise ModelMalformedResponseError(
-                "Provider final response is not valid grounded-response JSON"
+                "Provider final response is not valid grounded-response JSON",
+                reason_code="INVALID_JSON",
             ) from None
-        if not isinstance(document, Mapping) or set(document) != {"segments"}:
+        if not isinstance(document, Mapping):
             raise ModelMalformedResponseError(
-                "Grounded response must contain only a segments array"
-            )
+                "Grounded response must be a JSON object",
+                reason_code="WRONG_TOP_LEVEL_TYPE",
+            ) from None
+        if set(document) != {"segments"}:
+            # WHY: 走到这里最常见的原因不是模型输出坏了，而是该 response_format
+            # 没有注册进 _STRUCTURED_OBJECT_RESPONSE_NAMES，于是结构化契约被当成
+            # grounded-response 解析，必然失败。只记录顶层键名（不记录取值），
+            # 足以判断是「结构错配」而不是「内容不合规」。
+            raise ModelMalformedResponseError(
+                "Grounded response must contain only a segments array",
+                reason_code="WRONG_TOP_LEVEL_TYPE",
+                finalization_diagnostics={
+                    "observed_top_level_keys": sorted(str(key) for key in document)[:12],
+                    "expected_top_level_keys": ["segments"],
+                },
+            ) from None
         raw_segments = document.get("segments")
         if not isinstance(raw_segments, list) or not raw_segments:
             raise ModelMalformedResponseError(
@@ -758,29 +1182,89 @@ class LiveLLMAdapter:
 
     @classmethod
     def _parse_structured_object(
-        cls, text: str, *, diagnostics: bool = False
+        cls,
+        text: str,
+        *,
+        diagnostics: bool = False,
+        object_name: str = "CharacterDraft",
+        strict_stage_b: bool = False,
     ) -> Mapping[str, Any]:
+        if strict_stage_b:
+            # Accept one outer fence that wraps the whole response. Always
+            # parse the entire enclosed text, including everything after }.
+            trimmed = text.strip(" \t\r\n")
+            opening, first_newline, rest = trimmed.partition("\n")
+            body, last_newline, closing = rest.rpartition("\n")
+            if (
+                first_newline and last_newline
+                and opening.rstrip(" \t\r").lower() in {"```", "```json"}
+                and closing == "```"
+            ):
+                text = body
         try:
-            document = json.loads(text)
-        except json.JSONDecodeError:
+            document = json.loads(
+                text,
+                object_pairs_hook=cls._stage_b_unique_object if strict_stage_b else None,
+                parse_constant=cls._reject_stage_b_json_constant if strict_stage_b else None,
+            )
+        except json.JSONDecodeError as error:
             if diagnostics:
-                raise cls._finalization_error(text, "FINALIZATION_INVALID_JSON") from None
+                raise cls._finalization_error(
+                    text,
+                    "FINALIZATION_INVALID_JSON",
+                    object_name=object_name,
+                ) from None
+            if strict_stage_b and error.msg == "Extra data":
+                raise ModelMalformedResponseError(
+                    "Stage B response contains content after the root JSON value",
+                    reason_code="JSON_TRAILING_CONTENT",
+                ) from None
             raise ModelMalformedResponseError(
-                "Provider final response is not valid CharacterDraft JSON"
+                f"Provider final response is not valid {object_name} JSON",
+                reason_code="INVALID_JSON",
             ) from None
         if not isinstance(document, Mapping):
             if diagnostics:
-                raise cls._finalization_error(text, "FINALIZATION_WRONG_TOP_LEVEL", document)
+                raise cls._finalization_error(
+                    text,
+                    "FINALIZATION_WRONG_TOP_LEVEL",
+                    document,
+                    object_name=object_name,
+                )
             raise ModelMalformedResponseError(
-                "CharacterDraft response must be a JSON object"
+                f"{object_name} response must be a JSON object",
+                reason_code="WRONG_TOP_LEVEL_TYPE",
             )
         return dict(document)
+
+    @staticmethod
+    def _stage_b_unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        fields: dict[str, Any] = {}
+        for key, value in pairs:
+            # Keep a duplicate from replacing already-valid content before
+            # the Stage B repair scope check can see the change.
+            if key in fields:
+                raise ModelMalformedResponseError(
+                    "Stage B response repeats a JSON object key",
+                    reason_code="JSON_DUPLICATE_KEY",
+                )
+            fields[key] = value
+        return fields
+
+    @staticmethod
+    def _reject_stage_b_json_constant(_value: str) -> Any:
+        raise ModelMalformedResponseError(
+            "Stage B response uses a non-finite JSON constant",
+            reason_code="INVALID_JSON",
+        )
 
     @staticmethod
     def _finalization_error(
         text: str,
         reason: str,
         document: Any = None,
+        *,
+        object_name: str = "CharacterDraft",
     ) -> ModelMalformedResponseError:
         content = text if isinstance(text, str) else ""
         top_level_type = "empty" if reason == "FINALIZATION_EMPTY" else "unknown"
@@ -792,12 +1276,13 @@ class LiveLLMAdapter:
             if isinstance(document, Mapping):
                 top_level_type = "object"
                 keys = {key for key in document if isinstance(key, str)}
-                schema_keys = set(CHARACTER_DRAFT_JSON_SCHEMA["properties"])
-                required = set(CHARACTER_DRAFT_JSON_SCHEMA["required"])
                 key_count = len(document)
-                known_keys = tuple(sorted(keys & schema_keys))
-                missing_required_keys = tuple(sorted(required - keys))
-                unknown_key_count = len(keys - schema_keys)
+                if object_name == "CharacterDraft":
+                    schema_keys = set(CHARACTER_DRAFT_JSON_SCHEMA["properties"])
+                    required = set(CHARACTER_DRAFT_JSON_SCHEMA["required"])
+                    known_keys = tuple(sorted(keys & schema_keys))
+                    missing_required_keys = tuple(sorted(required - keys))
+                    unknown_key_count = len(keys - schema_keys)
             elif document is None:
                 top_level_type = "null"
             elif isinstance(document, list):
@@ -824,8 +1309,8 @@ class LiveLLMAdapter:
         }
         message = {
             "FINALIZATION_EMPTY": "Provider returned neither tool calls nor assistant text",
-            "FINALIZATION_INVALID_JSON": "Provider final response is not valid CharacterDraft JSON",
-            "FINALIZATION_WRONG_TOP_LEVEL": "CharacterDraft response must be a JSON object",
+            "FINALIZATION_INVALID_JSON": f"Provider final response is not valid {object_name} JSON",
+            "FINALIZATION_WRONG_TOP_LEVEL": f"{object_name} response must be a JSON object",
         }[reason]
         return ModelMalformedResponseError(
             message, finalization_diagnostics=diagnostics
@@ -886,7 +1371,7 @@ class LiveLLMAdapter:
             return
         self._logger.info(
             "live_llm_request provider=%s model=%s transport=%s response_contract=%s "
-            "outcome=%s latency_ms=%.3f "
+            "outcome=%s http_status=%s latency_ms=%.3f "
             "retries=%d finish_reason=%s tool_calls=%d input_tokens=%s "
             "output_tokens=%s total_tokens=%s request_id=%s session_id=%s turn=%d",
             audit.provider,
@@ -894,6 +1379,7 @@ class LiveLLMAdapter:
             audit.transport,
             audit.response_contract,
             audit.outcome,
+            audit.attempts[-1].http_status if audit.attempts else None,
             audit.latency_ms,
             audit.retry_count,
             audit.finish_reason,
@@ -913,16 +1399,52 @@ class LiveLLMAdapter:
         latency_ms: float,
         retry_count: int,
         attempts: Sequence[ModelAttemptAudit] = (),
+        *,
+        reason_code: str | None = None,
     ) -> None:
+        latest_attempt = attempts[-1] if attempts else None
+        usage = latest_attempt.usage if latest_attempt is not None else None
+        try:
+            contract = self._response_contract(prompt)
+            contract_name = contract.name
+            response_mode = contract.mode.value
+        except ModelCapabilityError:
+            contract_name = "unknown"
+            response_mode = "unknown"
+        finish_reason = (
+            latest_attempt.finish_reason if latest_attempt is not None else None
+        )
+        if finish_reason not in {"stop", "tool_calls", "length", "content_filter", "null"}:
+            finish_reason = "other" if finish_reason is not None else None
+        safe_reason_code = (
+            reason_code
+            if isinstance(reason_code, str)
+            and re.fullmatch(r"[A-Za-z0-9_.:-]{1,96}", reason_code)
+            and not re.search(r"authorization|bearer|api[_-]?key|secret|password|token", reason_code, re.IGNORECASE)
+            else "UNKNOWN_FAILURE"
+        )
         self._logger.warning(
-            "live_llm_request provider=%s model=%s transport=%s outcome=%s latency_ms=%.3f "
-            "retries=%d session_id=%s turn=%d",
+            "live_llm_request provider=%s model=%s transport=%s response_contract=%s "
+            "response_mode=%s outcome=%s reason_code=%s http_status=%s "
+            "latency_ms=%.3f retries=%d attempts=%d finish_reason=%s "
+            "input_tokens=%s output_tokens=%s total_tokens=%s request_id=%s "
+            "session_id=%s turn=%d",
             self.provider,
             self.model,
             self.transport,
+            contract_name,
+            response_mode,
             outcome,
+            safe_reason_code,
+            latest_attempt.http_status if latest_attempt is not None else None,
             latency_ms,
             retry_count,
+            len(attempts),
+            finish_reason,
+            usage.input_tokens if usage else None,
+            usage.output_tokens if usage else None,
+            usage.total_tokens if usage else None,
+            latest_attempt.provider_request_id if latest_attempt is not None else None,
             prompt.session_id,
             prompt.turn_number,
         )
@@ -954,7 +1476,10 @@ class LiveLLMAdapter:
         elif error.kind == "refusal":
             raised = ModelRefusalError("Live LLM provider refused the request")
         elif error.kind == "malformed_response":
-            raised = ModelMalformedResponseError("Live LLM provider response envelope is malformed")
+            raised = ModelMalformedResponseError(
+                "Live LLM provider response envelope is malformed",
+                reason_code="PROVIDER_RESPONSE_ENVELOPE_INVALID",
+            )
         else:
             raised = ModelProviderError("Live LLM provider request failed")
         raised.audit = self._failure_audit(

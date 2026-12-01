@@ -117,6 +117,7 @@ class ProviderCompletion:
     finish_reason: str | None = None
     usage: ModelUsage | None = None
     request_id: str | None = None
+    http_status: int | None = None
 
 
 class ProviderChatClient(Protocol):
@@ -130,6 +131,7 @@ class ProviderChatClient(Protocol):
         tools: Sequence[Mapping[str, Any]],
         timeout_seconds: float,
         response_contract: NegotiatedResponseContract = TEXT_NEGOTIATED_RESPONSE,
+        max_output_tokens: int | None = None,
         tool_choice: str | None = None,
         thinking: str | None = None,
     ) -> ProviderCompletion: ...

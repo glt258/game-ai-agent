@@ -13,6 +13,7 @@ from web.services.character_generation_v2_production import (
     build_character_generation_v2_application,
 )
 from web.services.character_validation import CharacterValidationApplication
+from web.services.skill_playground import SkillPlaygroundApplication
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "web"
 CANON_FIXTURES = Path(__file__).resolve().parents[1] / "evals" / "fixtures"
@@ -97,8 +98,9 @@ def test_utf8_simplified_chinese_browser_payload_completes_generation():
     body = response.json()
     assert body["status"] == "completed"
     assert body["request"]["brief"] == brief
-    assert body["draft"]["age"] == 25
-    assert body["draft"]["age_range"] == "23-27"
+    assert body["draft"]["legal_age_status"] == "unknown"
+    assert "age" not in body["draft"]
+    assert "age_range" not in body["draft"]
     assert body["draft"]["gender"] == "女性"
     assert body["draft"]["faction_id"] == "faction_005"
     assert body["draft"]["combat_role_profile"]["primary_role"] == "support"
@@ -160,9 +162,21 @@ def test_runtime_failure_is_sanitized_without_raw_exception_text():
     assert response.status_code == 502
     text = response.text
     assert response.json()["error"]["code"] == "GENERATION_NOT_COMPLETED"
-    assert response.json()["error"]["details"] == {
-        "reason_code": "generation_execution_failed",
-        "model_invocation_count": 0,
+    details = response.json()["error"]["details"]
+    assert details["reason_code"] == "generation_execution_failed"
+    assert details["model_invocation_count"] == 0
+    assert details["failure_phase"] == "concept_search"
+    assert details["diagnostic_reason_code"] == "generation_execution_failed"
+    assert details["provider_call_status"] == "UNKNOWN"
+    reference = details["diagnostic_reference"]
+    assert len(reference) == 32 and all(character in "0123456789abcdef" for character in reference)
+    assert set(details) == {
+        "reason_code",
+        "model_invocation_count",
+        "diagnostic_reference",
+        "failure_phase",
+        "diagnostic_reason_code",
+        "provider_call_status",
     }
     assert "secret-value" not in text
     assert "workspace/private.env" not in text
@@ -421,32 +435,110 @@ def test_validate_preserves_user_text_but_does_not_expose_server_diagnostics():
 
 
 def test_openapi_freezes_web_routes_and_public_error_models():
-    schema = create_app().openapi()
+    public_schema = create_app().openapi()
 
-    assert sorted(schema["paths"]) == [
-        "/api/canon/entities",
-        "/api/canon/entities/{entity_id}",
-        "/api/characters/character-kit/evaluate",
-        "/api/characters/generate",
-        "/api/characters/generate/jobs",
-        "/api/characters/generate/jobs/{job_id}",
+    assert sorted(public_schema["paths"]) == [
+        '/api/art-assets',
+        '/api/art-assets/characters',
+        '/api/art-assets/versions/{version_id}',
+        '/api/art-assets/versions/{version_id}/image',
+        '/api/art-assets/versions/{version_id}/notes',
+        '/api/art-assets/versions/{version_id}/review',
+        '/api/art-assets/{asset_id}/versions',
+        '/api/canon/entities',
+        '/api/canon/entities/{entity_id}',
+        '/api/characters/character-kit/evaluate',
+        '/api/characters/generate',
+        '/api/characters/generate/jobs',
+        '/api/characters/generate/jobs/{job_id}',
+        '/api/characters/proposals',
+        '/api/characters/proposals/validate',
+        '/api/characters/proposals/{proposal_id}',
+        '/api/characters/proposals/{proposal_id}/edit-suggestions/jobs',
+        '/api/characters/proposals/{proposal_id}/reject',
+        '/api/characters/proposals/{proposal_id}/update-canon',
+        '/api/characters/proposals/{proposal_id}/validate',
+        '/api/characters/validate',
+        '/api/combat-designer/ai/generate',
+        '/api/combat-designer/ai/generation-runs',
+        '/api/combat-designer/ai/generation-runs/history',
+        '/api/combat-designer/ai/generation-runs/latest',
+        '/api/combat-designer/ai/generation-runs/{run_id}',
+        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft',
+        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/apply-candidate',
+        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/candidate-impact',
+        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/finalize',
+        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/name-proposals/{attempt_id}/apply',
+        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/name-proposals/{attempt_id}/items/{target_id}',
+        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/numeric-proposals/{attempt_id}/decisions/{decision_id}',
+        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/numeric-proposals/{attempt_id}/validate',
+        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/proposals/{attempt_id}/constellations/resolve',
+        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/proposals/{attempt_id}/constellations/review',
+        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/proposals/{attempt_id}/constellations/{target_id}',
+        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/proposals/{attempt_id}/reject',
+        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/proposals/{attempt_id}/typed-review',
+        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/propose-mechanic-recovery',
+        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/propose-name',
+        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/propose-numeric',
+        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/propose-skill',
+        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/recover',
+        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/upgrade-c3',
+        '/api/combat-designer/ai/generation-runs/{run_id}/cancel',
+        '/api/combat-designer/ai/generation-runs/{run_id}/design-first-review',
+        '/api/combat-designer/ai/generation-runs/{run_id}/diagnostic-artifact',
+        '/api/combat-designer/ai/generation-runs/{run_id}/recover-authoring-name-attempts',
+        '/api/combat-designer/ai/generation-runs/{run_id}/replay-stage',
+        '/api/combat-designer/ai/generation-runs/{run_id}/replay-stage-c',
+        '/api/combat-designer/ai/generation-runs/{run_id}/resume',
+        '/api/combat-designer/ai/generation-runs/{run_id}/stage-b-repair',
+        '/api/combat-designer/ai/generation-runs/{run_id}/stage-b-repair/apply',
+        '/api/combat-designer/ai/generation-runs/{run_id}/stage-b-repair/validate',
+        '/api/combat-designer/ai/generation-runs/{run_id}/stage-c-repair',
+        '/api/combat-designer/ai/generation-runs/{run_id}/stage-c-repair/apply',
+        '/api/combat-designer/ai/generation-runs/{run_id}/stage-c-repair/validate',
+        '/api/combat-designer/authoring-drafts',
+        '/api/combat-designer/authoring-drafts/{draft_id}',
+        '/api/combat-designer/authoring-drafts/{draft_id}/compile',
+        '/api/combat-designer/authoring-drafts/{draft_id}/copy',
+        '/api/combat-designer/authoring-drafts/{draft_id}/finalize',
+        '/api/combat-designer/authoring-drafts/{draft_id}/name',
+        '/api/combat-designer/characters',
+        '/api/combat-designer/characters/{character_id}',
+        '/api/combat-designer/design-guide',
+        '/api/combat-designer/drafts',
+        '/api/combat-designer/drafts/{draft_id}',
+        '/api/combat-designer/drafts/{draft_id}/review',
+        '/api/combat-designer/drafts/{draft_id}/writeback',
+        '/api/combat-designer/drafts/{draft_id}/writeback-preview',
+        '/api/combat-designer/evaluate',
+        '/api/combat-designer/provider-budget',
+        '/api/combat-designer/simulate',
+        '/api/dev/live-acceptance/runs',
+        '/api/dev/live-acceptance/runs/{acceptance_run_id}',
+        '/api/dev/live-acceptance/runs/{acceptance_run_id}/submit',
+        '/api/pdf-export',
+        '/api/pdf-export/characters/{character_id}/sources',
+        '/api/reference-characters',
+        '/api/reference-characters/{reference_id}',
+        '/api/saved-characters',
+        '/api/saved-characters/{character_id}',
+        '/api/settings/llm',
+        '/api/settings/llm/test',
+        '/api/system/health',
+    ]
+    schema = create_app(skill_playground_service=SkillPlaygroundApplication()).openapi()
+    assert {
         "/api/characters/skill-context",
         "/api/characters/skill-design",
         "/api/characters/skill-design/jobs",
         "/api/characters/skill-design/jobs/{job_id}",
         "/api/characters/skill-kit/validate",
         "/api/characters/skill-meta",
-        "/api/characters/validate",
-        "/api/reference-characters",
-        "/api/reference-characters/{reference_id}",
-        "/api/saved-characters",
-        "/api/saved-characters/{character_id}",
         "/api/skills/playground/jobs",
         "/api/skills/playground/jobs/{job_id}",
         "/api/skills/playground/meta",
         "/api/skills/playground/run",
-        "/api/system/health",
-    ]
+    } <= schema["paths"].keys()
     models = schema["components"]["schemas"]
     assert {
         "CharacterValidationRequestDTO",

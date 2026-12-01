@@ -5,22 +5,25 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 from urllib.parse import urlparse
 
-from .demo_model import DeterministicDemoModel
 from .character_generation import DeterministicCharacterGenerationModel
+from .demo_model import DeterministicDemoModel
 from .errors import ModelCapabilityError, ModelConfigurationError
 from .live_llm import LiveLLMAdapter
 from .model_protocol import AgentModel
 from .openai_provider import OpenAIChatClient
-from .provider_protocol import ProviderChatClient
 from .provider_profiles import (
-    DEEPSEEK_BASE_URL,
+    DEEPSEEK_OFFICIAL_MODEL_ID,
+    DEEPSEEK_OFFICIAL_PROVIDER_ID,
+    DEEPSEEK_STAGE_B_EXPERIMENT_OPERATION,
+    DEEPSEEK_V4_PRO_MODEL_ID,
+    SUPPORTED_OPERATIONS,
     ProviderProfile,
     ProviderRoute,
-    SUPPORTED_OPERATIONS,
     TransportFamily,
     apply_structured_output_override,
     resolve_provider_profile,
 )
+from .provider_protocol import ProviderChatClient
 
 
 @dataclass(frozen=True)
@@ -66,17 +69,35 @@ class LiveLLMSettings:
         environment: Mapping[str, str] | None = None,
         *,
         operation: str = "character_generation",
+        runtime_route: ProviderRoute | Mapping[str, str] | tuple[str, str] | None = None,
+        operation_routes: Mapping[str, ProviderRoute | Mapping[str, str] | tuple[str, str]]
+        | None = None,
+        api_key_override: str | None = None,
     ) -> "LiveLLMSettings":
         values = os.environ if environment is None else environment
-        route = resolve_provider_route(operation, environment=values)
+        route = resolve_provider_route(
+            operation,
+            environment=values,
+            runtime_override=runtime_route,
+            operation_overrides=operation_routes,
+        )
         provider = route.provider_id
         model = route.model_id
-        api_key = values.get("NPC_LLM_API_KEY", "").strip()
+        api_key = (
+            api_key_override.strip()
+            if api_key_override is not None
+            else _provider_api_key(values, provider)
+        )
         if not api_key:
             raise ModelConfigurationError(
-                "Live model selected but NPC_LLM_API_KEY is not configured"
+                "Live model selected but no API key is configured for provider "
+                f"'{provider}' (NPC_LLM_API_KEY fallback)"
             )
-        explicit_base_url = values.get("NPC_LLM_BASE_URL", "").strip() or None
+        explicit_base_url = (
+            route.base_url
+            if isinstance(runtime_route, ProviderRoute)
+            else values.get("NPC_LLM_BASE_URL", "").strip() or None
+        )
         profile = route.profile
         structured_output_override = (
             values.get("NPC_LLM_STRUCTURED_OUTPUT", "").strip() or None
@@ -140,6 +161,25 @@ def _validate_base_url(base_url: str | None) -> None:
         raise ModelConfigurationError("NPC_LLM_BASE_URL must not contain credentials")
 
 
+def _provider_api_key(values: Mapping[str, str], provider: str) -> str:
+    """Resolve provider-specific environment credentials before the legacy key."""
+
+    if provider == DEEPSEEK_OFFICIAL_PROVIDER_ID:
+        # WHY: the official route must never borrow the generic key that may
+        # belong to an unrelated gateway.
+        return values.get("DEEPSEEK_API_KEY", "").strip()
+
+    aliases = {
+        "openai": ("OPENAI_API_KEY",),
+        "deepseek": ("DEEPSEEK_API_KEY",),
+    }
+    for name in (*aliases.get(provider, ()), "NPC_LLM_API_KEY"):
+        value = values.get(name, "").strip()
+        if value:
+            return value
+    return ""
+
+
 def _route_pair(value: Any, *, operation: str, source: str) -> tuple[str, str]:
     if isinstance(value, ProviderRoute):
         if value.operation != operation:
@@ -169,6 +209,22 @@ def _route_pair(value: Any, *, operation: str, source: str) -> tuple[str, str]:
     return provider, model
 
 
+def _validate_route_scope(operation: str, provider: str, model: str) -> None:
+    """Keep the explicit official route limited to its approved skill role."""
+
+    if provider != DEEPSEEK_OFFICIAL_PROVIDER_ID:
+        return
+    if (operation, model) in {
+        ("skill_generation", DEEPSEEK_OFFICIAL_MODEL_ID),
+        (DEEPSEEK_STAGE_B_EXPERIMENT_OPERATION, DEEPSEEK_V4_PRO_MODEL_ID),
+    }:
+        return
+    raise ModelConfigurationError(
+        "deepseek_official permits Flash for normal skill generation and V4 Pro "
+        "only for the explicit Stage B experiment operation"
+    )
+
+
 def resolve_provider_route(
     operation: str,
     *,
@@ -185,6 +241,15 @@ def resolve_provider_route(
             f"Unsupported provider operation '{operation}'. Supported operations: "
             f"{', '.join(sorted(SUPPORTED_OPERATIONS))}"
         )
+    if isinstance(runtime_override, ProviderRoute):
+        if runtime_override.operation != operation:
+            raise ModelConfigurationError(
+                f"Provider route operation mismatch: expected '{operation}'"
+            )
+        _validate_route_scope(
+            operation, runtime_override.provider_id, runtime_override.model_id
+        )
+        return runtime_override
     values = os.environ if environment is None else environment
     source = "environment"
     if runtime_override is not None:
@@ -217,6 +282,7 @@ def resolve_provider_route(
                     raise ModelConfigurationError(
                         "Live model selected but NPC_LLM_MODEL is not configured"
                     )
+    _validate_route_scope(operation, provider, model)
     transport_override = values.get("NPC_LLM_TRANSPORT", "").strip() or None
     profile = resolve_provider_profile(
         provider,
@@ -253,6 +319,7 @@ def model_from_environment(
     runtime_route: ProviderRoute | Mapping[str, str] | tuple[str, str] | None = None,
     operation_routes: Mapping[str, ProviderRoute | Mapping[str, str] | tuple[str, str]]
     | None = None,
+    api_key_override: str | None = None,
 ) -> AgentModel:
     values = os.environ if environment is None else environment
     mode = (mode_override or values.get("NPC_AGENT_MODEL", "offline")).strip().lower()
@@ -262,25 +329,13 @@ def model_from_environment(
         raise ModelConfigurationError(
             f"Unsupported NPC_AGENT_MODEL '{mode}'. Supported modes: offline, live"
         )
-    settings = LiveLLMSettings.from_environment(values, operation=operation)
-    if runtime_route is not None or operation_routes:
-        route = resolve_provider_route(
-            operation,
-            environment=values,
-            runtime_override=runtime_route,
-            operation_overrides=operation_routes,
-        )
-        settings = LiveLLMSettings(
-            route.provider_id,
-            route.model_id,
-            settings.api_key,
-            route.base_url,
-            settings.timeout_seconds,
-            settings.max_retries,
-            route.profile,
-            operation,
-            route.source,
-        )
+    settings = LiveLLMSettings.from_environment(
+        values,
+        operation=operation,
+        runtime_route=runtime_route,
+        operation_routes=operation_routes,
+        api_key_override=api_key_override,
+    )
     _ensure_transport_implemented(settings.profile)
     provider_client = client
     if provider_client is None:
@@ -311,6 +366,7 @@ def character_model_from_environment(
     runtime_route: ProviderRoute | Mapping[str, str] | tuple[str, str] | None = None,
     operation_routes: Mapping[str, ProviderRoute | Mapping[str, str] | tuple[str, str]]
     | None = None,
+    api_key_override: str | None = None,
 ) -> AgentModel:
     """Build the same provider-neutral model boundary for authoring.
 
@@ -325,25 +381,13 @@ def character_model_from_environment(
         raise ModelConfigurationError(
             f"Unsupported NPC_AGENT_MODEL '{mode}'. Supported modes: offline, live"
         )
-    settings = LiveLLMSettings.from_environment(values, operation=operation)
-    if runtime_route is not None or operation_routes:
-        route = resolve_provider_route(
-            operation,
-            environment=values,
-            runtime_override=runtime_route,
-            operation_overrides=operation_routes,
-        )
-        settings = LiveLLMSettings(
-            route.provider_id,
-            route.model_id,
-            settings.api_key,
-            route.base_url,
-            settings.timeout_seconds,
-            settings.max_retries,
-            route.profile,
-            operation,
-            route.source,
-        )
+    settings = LiveLLMSettings.from_environment(
+        values,
+        operation=operation,
+        runtime_route=runtime_route,
+        operation_routes=operation_routes,
+        api_key_override=api_key_override,
+    )
     _ensure_transport_implemented(settings.profile)
     provider_client = client
     if provider_client is None:
