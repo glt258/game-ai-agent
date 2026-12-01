@@ -8,6 +8,8 @@ from fastapi.testclient import TestClient
 
 from character_intelligence.hybrid_ir.runner import FakeProvider
 from web.app import create_app
+from web.schemas.character_skill import CharacterSkillDesignRequestDTO
+from web.services.character_skill_design import CharacterSkillDesignApplication
 from web.services.skill_playground import SkillPlaygroundApplication
 
 
@@ -109,13 +111,10 @@ def test_saved_character_round_trip_preserves_skill_identity_and_kit(tmp_path):
         )
     )["character_alignment_support_v1"]
     skills = SkillPlaygroundApplication(provider_factory=lambda _model: FakeProvider(fixture))
-    client = TestClient(
-        create_app(skill_playground_service=skills, database_path=tmp_path / "studio.db")
-    )
+    client = TestClient(create_app(database_path=tmp_path / "studio.db"))
     generated = _generated(client)
-    skill = client.post(
-        "/api/characters/skill-design",
-        json={
+    skill_request = CharacterSkillDesignRequestDTO.model_validate(
+        {
             "character": {
                 "request": generated["request"],
                 "draft": generated["draft"],
@@ -126,9 +125,13 @@ def test_saved_character_round_trip_preserves_skill_identity_and_kit(tmp_path):
                 "mode": "active",
                 "brief": "Protect allies",
                 "constraints": [],
+                "execution_mode": "offline",
             },
-        },
-    ).json()
+        }
+    )
+    skill = CharacterSkillDesignApplication(
+        skill_playground=skills
+    ).design(skill_request).model_dump(mode="json")
     association = {
         "association_id": f"session-skill:primary:{skill['artifact_digest']}",
         "artifact": skill["artifact"],

@@ -447,7 +447,6 @@ def test_openapi_freezes_web_routes_and_public_error_models():
         '/api/art-assets/{asset_id}/versions',
         '/api/canon/entities',
         '/api/canon/entities/{entity_id}',
-        '/api/characters/character-kit/evaluate',
         '/api/characters/generate',
         '/api/characters/generate/jobs',
         '/api/characters/generate/jobs/{job_id}',
@@ -526,40 +525,16 @@ def test_openapi_freezes_web_routes_and_public_error_models():
         '/api/settings/llm/test',
         '/api/system/health',
     ]
-    schema = create_app(skill_playground_service=SkillPlaygroundApplication()).openapi()
-    assert {
-        "/api/characters/skill-context",
-        "/api/characters/skill-design",
-        "/api/characters/skill-design/jobs",
-        "/api/characters/skill-design/jobs/{job_id}",
-        "/api/characters/skill-kit/validate",
-        "/api/characters/skill-meta",
-        "/api/skills/playground/jobs",
-        "/api/skills/playground/jobs/{job_id}",
-        "/api/skills/playground/meta",
-        "/api/skills/playground/run",
-    } <= schema["paths"].keys()
-    models = schema["components"]["schemas"]
+    assert not any("skill-" in path or "character-kit/evaluate" in path for path in public_schema["paths"])
+    models = public_schema["components"]["schemas"]
     assert {
         "CharacterValidationRequestDTO",
         "CharacterValidationResponseDTO",
-        "CharacterSkillContextRequestDTO",
-        "CharacterSkillContextResponseDTO",
-        "CharacterSkillAlignmentFindingDTO",
-        "CharacterSkillAlignmentResultDTO",
-        "CharacterSkillEvidenceDTO",
-        "CharacterSkillDesignRequestDTO",
-        "CharacterSkillDesignResponseDTO",
         "LiveJobAcceptedDTO",
         "LiveJobStatusDTO",
-        "CharacterKitRoleCoverageRequestDTO",
-        "CharacterKitRoleCoverageResponseDTO",
         "CanonEntityDetailDTO",
         "CanonEntityListDTO",
         "ErrorResponseDTO",
         "ReferenceCharacterDetailDTO",
         "ReferenceCharacterListDTO",
-        "SkillPlaygroundMetaDTO",
-        "SkillPlaygroundRequestDTO",
-        "SkillPlaygroundResponseDTO",
     } <= models.keys()

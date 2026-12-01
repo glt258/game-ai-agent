@@ -1,5 +1,14 @@
 # W5-S1A Production Live Provider Contract v0.1
 
+> **Current route status (2026-12-01):** The current Web application no longer registers the
+> W4-S3G Skill Playground and Character single-skill endpoints documented below. Retired paths
+> include /api/skills/playground/*, /api/characters/skill-design/*,
+> /api/characters/skill-context, /api/characters/skill-meta,
+> /api/characters/skill-kit/validate, and /api/characters/character-kit/evaluate. The endpoint
+> tables and flows below are historical records, not current production entry points. Character
+> Generation V2 and Combat Designer V2 remain separate production surfaces.
+
+
 W5-S1A architecture audit and W5-S1B production provider contract freeze.
 Audited source: `e4bf2b20acbe14bd2d8cf7b4eeaf7e4543bbfb71` (2026-09-06).
 This document changes no runtime behavior. “Current” means that exact committed

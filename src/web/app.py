@@ -29,14 +29,13 @@ from .errors import WebApplicationError
 from .mappers.character_generation import to_error_response
 from .routes.art_assets import router as art_assets_router
 from .routes.canon import router as canon_router
-from .routes.characters import character_skill_router, router as characters_router
+from .routes.characters import router as characters_router
 from .routes.combat_designer import router as combat_designer_router
 from .routes.live_acceptance import router as live_acceptance_router
 from .routes.llm_provider_settings import router as llm_provider_settings_router
 from .routes.pdf_exports import router as pdf_export_router
 from .routes.reference_characters import router as reference_characters_router
 from .routes.saved_characters import router as saved_characters_router
-from .routes.skills import router as skills_router
 from .routes.system import router as system_router
 from .routes.validation import router as validation_router
 from .schemas.common import ErrorBodyDTO, ErrorResponseDTO
@@ -48,8 +47,6 @@ from .services.character_generation_v2_production import (
     CharacterGenerationApplication,
     build_character_generation_v2_application,
 )
-from .services.character_kit_evaluation import CharacterKitRoleCoverageApplication
-from .services.character_skill_design import CharacterSkillDesignApplication
 from .services.character_validation import CharacterValidationApplication
 from .services.combat_designer import CombatSkillKitDesignerApplication
 from .services.combat_world import LocalCombatWorldAdapter
@@ -59,7 +56,6 @@ from .services.llm_provider_settings import LLMProviderSettingsService
 from .services.pdf_exports import PDFExportApplication
 from .services.reference_characters import ReferenceCharacterReadApplication
 from .services.saved_characters import StudioSaveService
-from .services.skill_playground import SkillPlaygroundApplication
 from .services.stage_response_artifacts import StageResponseArtifactStore
 
 LOGGER = logging.getLogger(__name__)
@@ -173,7 +169,6 @@ def create_app(
     live_acceptance_enabled: bool | None = None,
     cors_origins: Sequence[str] = (),
     database_path: str | Path | None = None,
-    skill_playground_service: SkillPlaygroundApplication | None = None,
 ) -> FastAPI:
     """Build an isolated Web app without import-time provider calls."""
 
@@ -224,11 +219,6 @@ def create_app(
         if canon_write_root is not None
         else None
     )
-    skill_playground = skill_playground_service or SkillPlaygroundApplication()
-    character_skill_design = CharacterSkillDesignApplication(
-        skill_playground=skill_playground
-    )
-    character_kit_evaluation = CharacterKitRoleCoverageApplication()
     live_jobs = live_job_registry or LiveJobRegistry.from_environment()
     saved_characters = StudioSaveService(_database_path(database_path))
     provider_store = getattr(provider_settings, "store", None)
@@ -263,9 +253,6 @@ def create_app(
         description="HTTP adapter over the Character Generation V2 production pipeline.",
     )
     app.state.character_generation = service
-    app.state.skill_playground = skill_playground
-    app.state.character_skill_design = character_skill_design
-    app.state.character_kit_evaluation = character_kit_evaluation
     app.state.character_validation = validation
     app.state.reference_characters = references
     app.state.canon = canon
@@ -281,9 +268,6 @@ def create_app(
     app.state.live_acceptance_enabled = acceptance_enabled
     app.include_router(system_router, prefix="/api")
     app.include_router(characters_router, prefix="/api")
-    if skill_playground_service is not None:
-        app.include_router(skills_router, prefix="/api")
-        app.include_router(character_skill_router, prefix="/api")
     app.include_router(live_acceptance_router, prefix="/api")
     app.include_router(pdf_export_router, prefix="/api")
     app.include_router(llm_provider_settings_router, prefix="/api")
