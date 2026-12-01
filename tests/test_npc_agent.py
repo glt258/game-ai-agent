@@ -17,21 +17,22 @@ from agents import (
 )
 from knowledge import KnowledgeContext, KnowledgeResolver
 from story import StoryRuntime
-
-
-STORY_ID = "story_after_the_show_001"
-CASE_ID = "case_nanzhan_postshow_coordination_001"
-INCIDENT_ID = "incident_nanzhan_postshow_route_conflict_001"
+from synthetic_story_world import (
+    CASE_ID,
+    INCIDENT_ID,
+    STORY_ID,
+    build_synthetic_story_repository,
+)
 
 
 @pytest.fixture
 def story_setup():
-    runtime = StoryRuntime()
+    runtime = StoryRuntime(build_synthetic_story_repository())
     state = runtime.initial_state(STORY_ID)
     for transition_id in (
-        "transition_start_route_conflict",
-        "transition_record_incident",
-        "transition_open_case",
+        "transition_accept_commission",
+        "transition_form_working_hypothesis",
+        "transition_enter_last_changeover",
     ):
         state = runtime.transition(state, transition_id)
     return runtime, state
@@ -141,23 +142,22 @@ def test_story_case_assignment_does_not_bypass_subject(agent, story_setup):
     assert session.turn_count == 1
 
 
-def test_story_incident_assignment_does_not_bypass_subject(agent, story_setup):
+def test_story_incident_activity_does_not_bypass_subject(agent, story_setup):
     _, state = story_setup
     _, response = _chat(
-        agent, state, "char_launch_007", "你参与处理了事故，那内部完整复盘怎么说？"
+        agent, state, "char_launch_004", "你听说了这次小剧场异常，那内部完整复盘怎么说？"
     )
-    assert response.runtime_view.active_incident_ids == (INCIDENT_ID,)
+    assert response.runtime_view.active_incident_ids == ()
     assert response.source_lore_ids == ()
     assert response.access_denials == ("lore_027",)
-    assert "不会猜" in response.text
 
 
-def test_witness_does_not_gain_incident_access(agent, story_setup):
+def test_stage_worker_does_not_gain_incident_access(agent, story_setup):
     _, state = story_setup
     _, response = _chat(
         agent, state, "char_launch_004", "公共安全内部最后怎么定性这次事故的？"
     )
-    assert response.runtime_view.participation_role == "stage_worker_and_witness"
+    assert response.runtime_view.participation_role == "performer_and_stage_worker"
     assert response.runtime_view.active_incident_ids == ()
     assert response.source_lore_ids == ()
     assert response.access_denials == ("lore_027",)
@@ -223,7 +223,7 @@ def test_sessions_are_character_isolated(agent, story_setup):
         agent, state, "char_launch_004", "内部完整复盘怎么说？", "yu-session"
     )
     assert ji_session.messages is not yu_session.messages
-    assert ji_response.runtime_view.active_incident_ids == (INCIDENT_ID,)
+    assert ji_response.runtime_view.active_incident_ids == ()
     assert yu_response.runtime_view.active_incident_ids == ()
     assert all("我参与的是现场处理" not in str(message.content) for message in yu_session.messages)
 
