@@ -51,7 +51,15 @@ def test_player_protagonist_loads_outside_the_pullable_character_registry() -> N
     assert protagonist["longitudinal_state"]["prologue_end"]["office_employment"] == "pending_later_onboarding"
     assert protagonist["combat_design_status"]["status"] == "PENDING_DESIGN"
     assert protagonist["ability"]["canonical_name"] == "定式"
-    assert len(canon["characters"]) == 13
+    assert {item["id"] for item in canon["characters"]} == {
+        "char_launch_001",
+        "char_launch_002",
+        "char_launch_003",
+        "char_launch_004",
+        "char_launch_005",
+        "char_launch_006",
+        "char_launch_007",
+    }
 
 
 def test_character_authoring_retrieval_returns_the_independent_protagonist_record() -> None:

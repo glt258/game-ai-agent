@@ -5,7 +5,7 @@ from dataclasses import replace
 
 import pytest
 
-from agents import ModelTurn, ScriptedAgentModel
+from agents import LiveLLMAdapter, ModelTurn, ProviderCompletion, ScriptedAgentModel
 from character_intelligence.context import assemble_character_planning_context_v2
 from character_intelligence.intent import CharacterDesignIntent
 from character_intelligence.planner import (
@@ -19,12 +19,25 @@ from character_intelligence.planner import (
     build_concept_search_prompt,
     build_concept_selector_prompt,
     run_character_planning_v2_phase4,
+    run_concept_search_v2,
     run_concept_selector_v2,
     validate_character_concept_search_response,
     validate_concept_seed_set,
 )
 from character_intelligence.planner.character_plan_v2 import CharacterPlanV2Source
 from combat_semantics import CombatRoleProfile
+
+
+class _QueuedProviderClient:
+    def __init__(self, responses: list[dict[str, object]]) -> None:
+        self.responses = list(responses)
+        self.requests: list[dict[str, object]] = []
+
+    def complete(self, **request: object) -> ProviderCompletion:
+        self.requests.append(request)
+        return ProviderCompletion(
+            text=json.dumps(self.responses.pop(0), ensure_ascii=False)
+        )
 
 
 def _context():
@@ -152,6 +165,71 @@ def test_prompts_bound_search_and_selection_without_product_or_most_unique_claim
     assert "most unique" in selector_prompt.system_contract
 
 
+def test_live_concept_prompts_do_not_inherit_grounded_segments_contract() -> None:
+    context = _context()
+    prompts = (
+        build_concept_search_prompt(context),
+        build_concept_selector_prompt(context, _seeds()),
+    )
+
+    for prompt in prompts:
+        system_message = LiveLLMAdapter._provider_messages(prompt)[0]["content"]
+        assert "root JSON object" in system_message
+        assert "Do not use the grounded-response `segments` envelope." in system_message
+        assert "non-empty `segments` array" not in system_message
+
+
+def test_live_adapter_passes_concept_objects_to_strict_v2_validators() -> None:
+    client = _QueuedProviderClient(
+        [
+            _search_output(),
+            {
+                "selected_concept_id": "concept_2",
+                "selection_reasons": ["Best match for the request."],
+                "tradeoffs": [],
+                "preserve_elements": [],
+                "rejected_reasons": [],
+            },
+        ]
+    )
+    model = LiveLLMAdapter(
+        client,
+        provider="deepseek",
+        model="deepseek-flash",
+        max_retries=0,
+    )
+    context = _context()
+
+    search = run_concept_search_v2(context, model)
+    selection = run_concept_selector_v2(context, search.seeds, model)
+
+    assert len(search.seeds) == 3
+    assert selection.selection.selected_concept_id == "concept_2"
+    assert [request["response_contract"]["name"] for request in client.requests] == [
+        "character_concept_search",
+        "character_concept_selection",
+    ]
+    assert all(
+        request["response_contract"]["mode"] == "json_object"
+        for request in client.requests
+    )
+
+
+def test_live_adapter_does_not_hide_concept_schema_failure_as_segments_error() -> None:
+    client = _QueuedProviderClient([{"segments": []}])
+    model = LiveLLMAdapter(
+        client,
+        provider="deepseek",
+        model="deepseek-flash",
+        max_retries=0,
+    )
+
+    with pytest.raises(CharacterConceptV2Error, match="only concepts"):
+        run_concept_search_v2(_context(), model)
+
+    assert len(client.requests) == 1
+
+
 def test_selector_points_to_existing_seed_without_mutating_provider_content() -> None:
     context = _context()
     seeds = _seeds()
@@ -199,43 +277,32 @@ def test_phase4_pipeline_has_three_calls_and_bridges_selected_seed_to_planner() 
                         "gameplay_fantasy": "Protect an ally during a brief response window."
                     },
                     "character_naming": {
+                        "proposal_version": "naming_proposal_v2",
                         "candidates": [
                             {
-                                "candidate_id": "name_1",
                                 "name": "林序",
                                 "identity_kind": "PERSONAL_NAME",
                                 "identity_rationale": "A personal name for the proposed character.",
-                                "naming_style": "中文意象名：克制的双字组合",
-                                "cultural_inspiration": "An original name for this fixture.",
-                                "phonetic_rationale": "Its sound is distinct and easy to remember.",
-                                "character_alignment": "The measured sound fits the concept.",
+                                "form": "中文意象名：克制的双字组合",
                                 "tradeoffs": "The name favors clarity over ornament.",
                             },
                             {
-                                "candidate_id": "name_2",
                                 "name": "Mira Voss",
                                 "identity_kind": "PERSONAL_NAME",
                                 "identity_rationale": "A personal name for the proposed character.",
-                                "naming_style": "外语姓名：双音节名与短姓",
-                                "cultural_inspiration": "An original name for this fixture.",
-                                "phonetic_rationale": "Its sound is distinct and easy to remember.",
-                                "character_alignment": "The measured sound fits the concept.",
+                                "form": "外语姓名：双音节名与短姓",
                                 "tradeoffs": "The name favors clarity over ornament.",
                             },
                             {
-                                "candidate_id": "name_3",
                                 "name": "Thalen",
                                 "identity_kind": "PERSONAL_NAME",
                                 "identity_rationale": "A personal name for the proposed character.",
-                                "naming_style": "原创幻想构词：轻辅音开头",
-                                "cultural_inspiration": "An original name for this fixture.",
-                                "phonetic_rationale": "Its sound is distinct and easy to remember.",
-                                "character_alignment": "The measured sound fits the concept.",
+                                "form": "原创幻想构词：轻辅音开头",
                                 "tradeoffs": "The name favors clarity over ornament.",
                             },
                         ],
-                        "selected_candidate_id": "name_2",
-                        "selection_reasons": ["The candidate is concise and distinct."],
+                        "selected_candidate_index": 2,
+                        "selection_rationale": "The candidate is concise and distinct.",
                         "rejected_candidates": [],
                     },
                 }

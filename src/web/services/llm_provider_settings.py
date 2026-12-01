@@ -26,7 +26,10 @@ from agents.errors import ModelConfigurationError
 from agents.model_factory import resolve_provider_route
 from agents.models import safe_provider_metadata
 from agents.provider_profiles import (
-    KNOWN_OPENCODE_GO_MODEL_PROFILES,
+    DEEPSEEK_OFFICIAL_MODEL_ID,
+    DEEPSEEK_OFFICIAL_PROVIDER_ID,
+    DEEPSEEK_STAGE_B_EXPERIMENT_OPERATION,
+    DEEPSEEK_V4_PRO_MODEL_ID,
     PROVIDER_PROFILES,
     SUPPORTED_PROVIDERS,
     ProviderRoute,
@@ -40,7 +43,11 @@ SETTINGS_FILE_NAME = "llm-provider-settings.json"
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 MAX_CONNECTION_RESPONSE_BYTES = 64 * 1024
 CONNECTION_TIMEOUT_SECONDS = 12.0
-SUPPORTED_WEB_PROVIDERS = tuple(sorted(SUPPORTED_PROVIDERS))
+# The official alias is a trusted operation route, not a generic Character
+# Studio setting. Keep the existing public settings surface unchanged.
+SUPPORTED_WEB_PROVIDERS = tuple(
+    sorted(SUPPORTED_PROVIDERS - {DEEPSEEK_OFFICIAL_PROVIDER_ID})
+)
 
 
 class LLMProviderSettingsError(Exception):
@@ -184,6 +191,7 @@ def _validate_public_configuration(
     base_url: str | None,
     *,
     source: str,
+    operation: str = "character_generation",
 ) -> ProviderRoute:
     provider = provider.strip().lower()
     model = model.strip()
@@ -238,7 +246,7 @@ def _validate_public_configuration(
                 "Base URL 必须使用 HTTPS；仅本机回环地址可使用 HTTP，且不得包含凭据或查询参数。",
             )
     return ProviderRoute(
-        operation="character_generation",
+        operation=operation,
         provider_id=provider,
         model_id=model,
         profile=profile,
@@ -359,7 +367,9 @@ class LocalLLMProviderSettingsStore:
             raise LLMProviderSettingsError(
                 "LLM_SETTINGS_INVALID", "本地模型配置文件格式无效，请重新保存设置。", status_code=503
             )
-        _validate_public_configuration(provider, model, base_url, source="user_settings")
+        # Keep retired provider IDs readable so the settings UI can explain
+        # that the saved route must be replaced. Live resolution validates the
+        # route before obtaining or using its credential.
         return StoredLLMProviderSettings(provider, model, base_url, encrypted)
 
     def _write_unlocked(self, settings: StoredLLMProviderSettings) -> None:
@@ -413,35 +423,18 @@ class LLMProviderSettingsService:
         labels = {
             "deepseek": "DeepSeek 官方 API",
             "openai": "OpenAI API",
-            "opencode_go": "OpenCode Go",
             "openai_compatible": "OpenAI Compatible",
         }
         providers: list[dict[str, Any]] = []
         for provider in SUPPORTED_WEB_PROVIDERS:
-            profile = (
-                PROVIDER_PROFILES.get(provider)
-                if provider != "opencode_go"
-                else None
-            )
-            models = (
-                sorted(
-                    model
-                    for model, model_profile in KNOWN_OPENCODE_GO_MODEL_PROFILES.items()
-                    if model_profile.transport_family is TransportFamily.OPENAI_CHAT_COMPLETIONS
-                )
-                if provider == "opencode_go"
-                else []
-            )
+            profile = PROVIDER_PROFILES[provider]
             providers.append(
                 {
                     "id": provider,
                     "label": labels[provider],
                     "requires_base_url": provider == "openai_compatible",
-                    "known_transport_models": models,
-                    "supports_chat_completions": (
-                        profile is None
-                        or profile.transport_family is TransportFamily.OPENAI_CHAT_COMPLETIONS
-                    ),
+                    "known_transport_models": [],
+                    "supports_chat_completions": profile.transport_family is TransportFamily.OPENAI_CHAT_COMPLETIONS,
                 }
             )
         return providers
@@ -516,11 +509,23 @@ class LLMProviderSettingsService:
             error_code=None if api_key else "LLM_API_KEY_MISSING",
         )
 
-    def resolve_for_live(self) -> ResolvedLiveProviderConfiguration:
+    def resolve_for_live(
+        self,
+        *,
+        operation: str = "character_generation",
+    ) -> ResolvedLiveProviderConfiguration:
+        """Resolve one operation route using its existing trusted source."""
+
+        if operation == "skill_generation":
+            return self._resolve_official_skill_generation()
         stored = self.store.load()
         if stored is not None:
             route = _validate_public_configuration(
-                stored.provider, stored.model, stored.base_url, source="user_settings"
+                stored.provider,
+                stored.model,
+                stored.base_url,
+                source="user_settings",
+                operation=operation,
             )
             api_key = self.store.decrypt_api_key(stored)
             if not api_key:
@@ -529,7 +534,7 @@ class LLMProviderSettingsService:
         else:
             try:
                 route = resolve_provider_route(
-                    "character_generation", environment=self.environment
+                    operation, environment=self.environment
                 )
                 api_key = self._environment_key_for_provider(route.provider_id)
             except ModelConfigurationError as error:
@@ -555,6 +560,100 @@ class LLMProviderSettingsService:
                 status_code=503,
             )
         return ResolvedLiveProviderConfiguration(route=route, api_key=api_key, source=source)
+
+    def resolve_for_skill_generation_experiment(
+        self,
+        model_id: str,
+    ) -> ResolvedLiveProviderConfiguration:
+        """Build the one allowlisted Pro route for an explicit Stage B experiment."""
+
+        if model_id != DEEPSEEK_V4_PRO_MODEL_ID:
+            raise LLMProviderSettingsError(
+                "LLM_EXPERIMENT_MODEL_UNSUPPORTED",
+                "Stage B 实验只允许使用已发现的 deepseek-v4-pro 模型。",
+            )
+        production = self._resolve_official_skill_generation()
+        route = ProviderRoute(
+            operation=DEEPSEEK_STAGE_B_EXPERIMENT_OPERATION,
+            provider_id=production.route.provider_id,
+            model_id=DEEPSEEK_V4_PRO_MODEL_ID,
+            profile=production.route.profile,
+            base_url=production.route.base_url,
+            source="explicit_v6_stage_b_experiment",
+        )
+        return ResolvedLiveProviderConfiguration(
+            route=route,
+            api_key=production.api_key,
+            source=production.source,
+        )
+
+    def _resolve_official_skill_generation(
+        self,
+    ) -> ResolvedLiveProviderConfiguration:
+        """Resolve the Studio skill route without falling back to Character settings.
+
+        WHY: the Combat Designer's approved production route is independent of
+        the generic Character route. Its base URL, transport, and response
+        capability come from the registered official provider profile rather
+        than unrelated generic overrides.
+        """
+
+        prefix = "NPC_LLM_SKILL_GENERATION_"
+        provider = self.environment.get(prefix + "PROVIDER", "").strip().lower()
+        model = self.environment.get(prefix + "MODEL", "").strip()
+        if not provider and not model:
+            raise LLMProviderSettingsError(
+                "LLM_PROVIDER_CONFIGURATION_MISSING",
+                "技能生成专用 Provider 路由未配置；没有回退到通用路由。",
+                status_code=503,
+            )
+        if not provider or not model:
+            raise LLMProviderSettingsError(
+                "LLM_PROVIDER_CONFIGURATION_INVALID",
+                "技能生成 Provider 与模型必须成对配置；没有回退到通用路由。",
+                status_code=503,
+            )
+        if (
+            provider != DEEPSEEK_OFFICIAL_PROVIDER_ID
+            or model != DEEPSEEK_OFFICIAL_MODEL_ID
+        ):
+            raise LLMProviderSettingsError(
+                "LLM_PROVIDER_CONFIGURATION_INVALID",
+                "技能生成路由必须使用已批准的 DeepSeek 官方 Provider 和模型。",
+                status_code=503,
+            )
+
+        route_environment = dict(self.environment)
+        for name in (
+            "NPC_LLM_BASE_URL",
+            "NPC_LLM_TRANSPORT",
+            "NPC_LLM_STRUCTURED_OUTPUT",
+        ):
+            route_environment.pop(name, None)
+        try:
+            route = resolve_provider_route(
+                "skill_generation",
+                environment=route_environment,
+            )
+        except ModelConfigurationError as error:
+            raise LLMProviderSettingsError(
+                "LLM_PROVIDER_CONFIGURATION_INVALID",
+                "技能生成的 DeepSeek 官方路由无效；没有回退到通用路由。",
+                status_code=503,
+            ) from error
+
+        api_key = self._environment_key_for_provider(route.provider_id)
+        if not api_key:
+            raise LLMProviderSettingsError(
+                "LLM_API_KEY_MISSING",
+                "技能生成的 DeepSeek 官方 API Key 未配置；没有回退到通用密钥。",
+                status_code=503,
+            )
+        return ResolvedLiveProviderConfiguration(
+            route=route,
+            api_key=api_key,
+            source="environment",
+        )
 
     def save(
         self,
@@ -617,6 +716,9 @@ class LLMProviderSettingsService:
         return self.connection_tester.test(route, normalized_key)
 
     def _environment_key_for_provider(self, provider: str) -> str:
+        if provider == DEEPSEEK_OFFICIAL_PROVIDER_ID:
+            return self.environment.get("DEEPSEEK_API_KEY", "").strip()
+
         aliases = {
             "openai": ("OPENAI_API_KEY",),
             "deepseek": ("DEEPSEEK_API_KEY",),

@@ -12,6 +12,10 @@ from .live_llm import LiveLLMAdapter
 from .model_protocol import AgentModel
 from .openai_provider import OpenAIChatClient
 from .provider_profiles import (
+    DEEPSEEK_OFFICIAL_MODEL_ID,
+    DEEPSEEK_OFFICIAL_PROVIDER_ID,
+    DEEPSEEK_STAGE_B_EXPERIMENT_OPERATION,
+    DEEPSEEK_V4_PRO_MODEL_ID,
     SUPPORTED_OPERATIONS,
     ProviderProfile,
     ProviderRoute,
@@ -160,6 +164,11 @@ def _validate_base_url(base_url: str | None) -> None:
 def _provider_api_key(values: Mapping[str, str], provider: str) -> str:
     """Resolve provider-specific environment credentials before the legacy key."""
 
+    if provider == DEEPSEEK_OFFICIAL_PROVIDER_ID:
+        # WHY: the official route must never borrow the generic key that may
+        # belong to an unrelated gateway.
+        return values.get("DEEPSEEK_API_KEY", "").strip()
+
     aliases = {
         "openai": ("OPENAI_API_KEY",),
         "deepseek": ("DEEPSEEK_API_KEY",),
@@ -200,6 +209,22 @@ def _route_pair(value: Any, *, operation: str, source: str) -> tuple[str, str]:
     return provider, model
 
 
+def _validate_route_scope(operation: str, provider: str, model: str) -> None:
+    """Keep the explicit official route limited to its approved skill role."""
+
+    if provider != DEEPSEEK_OFFICIAL_PROVIDER_ID:
+        return
+    if (operation, model) in {
+        ("skill_generation", DEEPSEEK_OFFICIAL_MODEL_ID),
+        (DEEPSEEK_STAGE_B_EXPERIMENT_OPERATION, DEEPSEEK_V4_PRO_MODEL_ID),
+    }:
+        return
+    raise ModelConfigurationError(
+        "deepseek_official permits Flash for normal skill generation and V4 Pro "
+        "only for the explicit Stage B experiment operation"
+    )
+
+
 def resolve_provider_route(
     operation: str,
     *,
@@ -221,6 +246,9 @@ def resolve_provider_route(
             raise ModelConfigurationError(
                 f"Provider route operation mismatch: expected '{operation}'"
             )
+        _validate_route_scope(
+            operation, runtime_override.provider_id, runtime_override.model_id
+        )
         return runtime_override
     values = os.environ if environment is None else environment
     source = "environment"
@@ -254,6 +282,7 @@ def resolve_provider_route(
                     raise ModelConfigurationError(
                         "Live model selected but NPC_LLM_MODEL is not configured"
                     )
+    _validate_route_scope(operation, provider, model)
     transport_override = values.get("NPC_LLM_TRANSPORT", "").strip() or None
     profile = resolve_provider_profile(
         provider,

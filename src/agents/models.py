@@ -602,6 +602,8 @@ class AgentPrompt:
     tool_invocation: str = "optional"
     # Optional per-invocation output cap used by staged structured generators.
     max_output_tokens: int | None = None
+    # Optional provider request timeout for unusually long authoring turns.
+    request_timeout_seconds: float | None = None
 
     def __post_init__(self) -> None:
         if self.tool_invocation not in {"required", "optional", "disabled"}:
@@ -614,6 +616,12 @@ class AgentPrompt:
             or not 1 <= self.max_output_tokens <= 384_000
         ):
             raise ValueError("max_output_tokens must be an integer from 1 to 384000")
+        if self.request_timeout_seconds is not None and (
+            isinstance(self.request_timeout_seconds, bool)
+            or not isinstance(self.request_timeout_seconds, (int, float))
+            or not 1 <= self.request_timeout_seconds <= 300
+        ):
+            raise ValueError("request_timeout_seconds must be from 1 to 300 seconds")
 
 
 @dataclass(frozen=True)

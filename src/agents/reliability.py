@@ -343,8 +343,48 @@ class InvocationContext:
     deadline: OperationDeadline
     cancellation: CancellationToken
     policy: InvocationPolicy
+    # Internal correlation ID for live attempt diagnostics; it is not sent to Providers.
     provider_session_id: str
     progress: LiveExecutionProgress
+    transport_budget: "ProviderTransportBudget | None" = None
+
+
+class TransportAttemptBudgetExceeded(Exception):
+    """Raised before dispatch when a persisted Run has no transport slot left."""
+
+    def __init__(self, *, used: int, limit: int) -> None:
+        super().__init__("CALL_BUDGET_EXHAUSTED")
+        self.used = used
+        self.limit = limit
+
+
+class ProviderTransportBudget(Protocol):
+    """Durable Run-level authorization for each individual Provider transport."""
+
+    def reserve_attempt(
+        self,
+        *,
+        transport_attempt_id: str,
+        logical_invocation_id: str,
+        attempt_index: int,
+        provider: str,
+        model: str,
+        response_contract: str | None,
+    ) -> None: ...
+
+    def mark_dispatched(self, *, transport_attempt_id: str) -> None: ...
+
+    def complete_attempt(
+        self,
+        *,
+        transport_attempt_id: str,
+        outcome: str,
+        http_status: int | None,
+        request_id: str | None,
+        input_tokens: int | None,
+        output_tokens: int | None,
+        total_tokens: int | None,
+    ) -> None: ...
 
 
 class ProviderAttemptObserver(Protocol):
@@ -496,8 +536,16 @@ def invocation_context(
     cancellation: CancellationToken,
     policy: InvocationPolicy,
     progress: LiveExecutionProgress | None = None,
+    transport_budget: ProviderTransportBudget | None = None,
 ) -> Iterator[InvocationContext]:
-    context = InvocationContext(deadline, cancellation, policy, uuid4().hex, progress or LiveExecutionProgress(deadline=deadline))
+    context = InvocationContext(
+        deadline,
+        cancellation,
+        policy,
+        uuid4().hex,
+        progress or LiveExecutionProgress(deadline=deadline),
+        transport_budget,
+    )
     token = _CURRENT_CONTEXT.set(context)
     try:
         yield context
@@ -512,10 +560,24 @@ def default_invocation_context(
     max_attempts: int = 3,
     attempt_timeout_cap: float = 30.0,
     retry_backoff_seconds: float = 0.5,
+    transport_budget: ProviderTransportBudget | None = None,
 ) -> Iterator[InvocationContext]:
     existing = current_invocation_context()
     if existing is not None:
-        yield existing
+        if transport_budget is None:
+            yield existing
+        else:
+            # INVARIANT: a Run-level caller must not inherit an outer context
+            # without its durable transport gate. Preserve the caller's deadline,
+            # cancellation, retry policy, and progress while adding the gate.
+            with invocation_context(
+                deadline=existing.deadline,
+                cancellation=existing.cancellation,
+                policy=existing.policy,
+                progress=existing.progress,
+                transport_budget=transport_budget,
+            ) as context:
+                yield context
         return
     with invocation_context(
         deadline=OperationDeadline(budget_seconds),
@@ -526,6 +588,7 @@ def default_invocation_context(
             retry_backoff_seconds=retry_backoff_seconds,
             operation_deadline_seconds=budget_seconds,
         ),
+        transport_budget=transport_budget,
     ) as context:
         yield context
 

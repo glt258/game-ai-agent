@@ -9,8 +9,11 @@ from urllib.parse import urlparse
 
 from .errors import ModelConfigurationError
 
-OPENCODE_GO_BASE_URL = "https://opencode.ai/zen/go/v1"
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+DEEPSEEK_OFFICIAL_PROVIDER_ID = "deepseek_official"
+DEEPSEEK_OFFICIAL_MODEL_ID = "deepseek-flash"
+DEEPSEEK_V4_PRO_MODEL_ID = "deepseek-v4-pro"
+DEEPSEEK_STAGE_B_EXPERIMENT_OPERATION = "skill_generation_experiment"
 
 
 class TransportFamily(str, Enum):
@@ -79,6 +82,7 @@ ProviderOperation = Literal[
     "character_structural_recovery",
     "character_repair",
     "skill_generation",
+    "skill_generation_experiment",
     "skill_repair",
 ]
 
@@ -88,6 +92,7 @@ SUPPORTED_OPERATIONS = frozenset(
         "character_structural_recovery",
         "character_repair",
         "skill_generation",
+        DEEPSEEK_STAGE_B_EXPERIMENT_OPERATION,
         "skill_repair",
     }
 )
@@ -151,13 +156,6 @@ CHAT_JSON_OBJECT_CAPABILITIES = ProviderCapabilities(
     supports_parallel_tool_calls=False,
 )
 
-CHAT_TOOLS_ONLY_CAPABILITIES = ProviderCapabilities(
-    supports_tools=True,
-    supports_json_schema=False,
-    supports_json_object=False,
-    supports_parallel_tool_calls=False,
-)
-
 OPENAI_CAPABILITIES = ProviderCapabilities(
     # The direct profile remains model-agnostic. It uses conservative JSON
     # object mode rather than assuming every configured OpenAI model supports
@@ -190,6 +188,15 @@ PROVIDER_PROFILES: Mapping[str, ProviderProfile] = MappingProxyType(
             DEEPSEEK_CAPABILITIES,
             {"extra_body": {"thinking": {"type": "disabled"}}},
         ),
+        # This runtime-only ID preserves the explicit official-route identity
+        # for the skill operation while reusing the existing direct profile.
+        DEEPSEEK_OFFICIAL_PROVIDER_ID: ProviderProfile(
+            DEEPSEEK_OFFICIAL_PROVIDER_ID,
+            DEEPSEEK_BASE_URL,
+            TransportFamily.OPENAI_CHAT_COMPLETIONS,
+            DEEPSEEK_CAPABILITIES,
+            {"extra_body": {"thinking": {"type": "disabled"}}},
+        ),
         "openai_compatible": ProviderProfile(
             "openai_compatible",
             None,
@@ -201,78 +208,7 @@ PROVIDER_PROFILES: Mapping[str, ProviderProfile] = MappingProxyType(
 )
 
 
-# Compatibility profiles, not a permanent catalogue of everything available
-# from OpenCode Go. Models with the same verified Chat Completions contract all
-# share the same transport implementation and capability object.
-def _opencode_go_profile(
-    transport: TransportFamily,
-    capabilities: ProviderCapabilities = CHAT_TOOLS_ONLY_CAPABILITIES,
-) -> ProviderProfile:
-    return ProviderProfile(
-        "opencode_go",
-        OPENCODE_GO_BASE_URL,
-        transport,
-        capabilities,
-        {},
-    )
-
-
-OPENCODE_DEEPSEEK_CAPABILITIES = replace(
-    CHAT_JSON_OBJECT_CAPABILITIES,
-    thinking_mode_behavior=ThinkingModeBehavior.DISABLED,
-)
-
-
-KNOWN_OPENCODE_GO_MODEL_PROFILES: Mapping[str, ProviderProfile] = MappingProxyType(
-    {
-        **{
-            model: _opencode_go_profile(
-                TransportFamily.OPENAI_CHAT_COMPLETIONS
-            )
-            for model in (
-                "glm-5.3",
-                "glm-5.2",
-                "glm-5.1",
-                "kimi-k3",
-                "kimi-k2.7-code",
-                "kimi-k2.6",
-                "mimo-v2.5",
-                "mimo-v2.5-pro",
-                "hy3",
-            )
-        },
-        "deepseek-v4-pro": _opencode_go_profile(
-            TransportFamily.OPENAI_CHAT_COMPLETIONS,
-            OPENCODE_DEEPSEEK_CAPABILITIES,
-        ),
-        "deepseek-v4.1-flash": _opencode_go_profile(
-            TransportFamily.OPENAI_CHAT_COMPLETIONS,
-            OPENCODE_DEEPSEEK_CAPABILITIES,
-        ),
-        "deepseek-v4-flash": _opencode_go_profile(
-            TransportFamily.OPENAI_CHAT_COMPLETIONS,
-            OPENCODE_DEEPSEEK_CAPABILITIES,
-        ),
-        **{
-            model: _opencode_go_profile(TransportFamily.OPENAI_RESPONSES)
-            for model in ("grok-4.5", "gpt-5.6-luna")
-        },
-        **{
-            model: _opencode_go_profile(TransportFamily.ANTHROPIC_MESSAGES)
-            for model in (
-                "minimax-m3",
-                "minimax-m2.7",
-                "minimax-m2.5",
-                "qwen3.8-max",
-                "qwen3.7-max",
-                "qwen3.7-plus",
-                "qwen3.6-plus",
-            )
-        },
-    }
-)
-
-SUPPORTED_PROVIDERS = frozenset((*PROVIDER_PROFILES, "opencode_go"))
+SUPPORTED_PROVIDERS = frozenset(PROVIDER_PROFILES)
 
 
 def resolve_provider_profile(
@@ -293,22 +229,7 @@ def resolve_provider_profile(
         if transport_override is not None
         else None
     )
-    if provider == "opencode_go":
-        known = KNOWN_OPENCODE_GO_MODEL_PROFILES.get(model)
-        if known is None and explicit_transport is None:
-            raise ModelConfigurationError(
-                f"Unknown OpenCode Go model '{model}'. Set NPC_LLM_TRANSPORT "
-                "explicitly or add a verified model compatibility profile."
-            )
-        profile = known or ProviderProfile(
-            "opencode_go",
-            OPENCODE_GO_BASE_URL,
-            explicit_transport or TransportFamily.OPENAI_CHAT_COMPLETIONS,
-            CHAT_JSON_OBJECT_CAPABILITIES,
-            {},
-        )
-    else:
-        profile = PROVIDER_PROFILES[provider]
+    profile = PROVIDER_PROFILES[provider]
 
     if explicit_transport is not None:
         profile = replace(profile, transport_family=explicit_transport)
@@ -350,10 +271,11 @@ def apply_structured_output_override(
 
 __all__ = [
     "CHAT_JSON_OBJECT_CAPABILITIES",
-    "CHAT_TOOLS_ONLY_CAPABILITIES",
     "DEEPSEEK_BASE_URL",
-    "KNOWN_OPENCODE_GO_MODEL_PROFILES",
-    "OPENCODE_GO_BASE_URL",
+    "DEEPSEEK_OFFICIAL_MODEL_ID",
+    "DEEPSEEK_OFFICIAL_PROVIDER_ID",
+    "DEEPSEEK_STAGE_B_EXPERIMENT_OPERATION",
+    "DEEPSEEK_V4_PRO_MODEL_ID",
     "PROVIDER_PROFILES",
     "ProviderCapabilities",
     "ProviderOperation",

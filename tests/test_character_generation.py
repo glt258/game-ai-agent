@@ -37,6 +37,7 @@ from agents.character_generation import (
     AuthoringToolExecution,
     inspect_character_draft_payload,
 )
+from character_intelligence.character_draft import CHARACTER_DRAFT_JSON_SCHEMA
 from web.errors import map_generation_exception
 from web.mappers.character_generation import to_error_response
 
@@ -46,8 +47,7 @@ def _payload(**overrides):
         "draft_id": "draft_test_001",
         "status": "draft",
         "name": "测试角色",
-        "age": 23,
-        "age_range": "20-25",
+        "legal_age_status": "unknown",
         "gender": "女性",
         "faction_id": None,
         "occupation": "学生",
@@ -95,9 +95,18 @@ def test_offline_generation_returns_grounded_draft_without_mutation():
     )
     assert result.draft.status == "draft"
     assert result.draft.draft_id.startswith("draft_")
-    assert result.draft.age in range(20, 26)
+    assert result.draft.legal_age_status == "unknown"
+    assert not {"age", "age_range", "age_band"} & result.draft.to_dict().keys()
     assert result.sources
     assert resolver.characters == before
+
+
+def test_character_draft_schema_retains_only_legal_age_status():
+    properties = CHARACTER_DRAFT_JSON_SCHEMA["properties"]
+
+    assert not {"age", "age_range", "age_band"} & properties.keys()
+    assert properties["legal_age_status"]["enum"] == ["minor", "adult", "unknown"]
+    assert "legal_age_status" in CHARACTER_DRAFT_JSON_SCHEMA["required"]
 
 
 def test_fake_faction_id_is_rejected():
@@ -411,7 +420,10 @@ def test_unknown_write_tool_is_rejected():
 
 def test_malformed_draft_is_rejected_strictly():
     model = ScriptedAgentModel(
-        [ModelTurn(text="FINALIZE"), ModelTurn(text=json.dumps({"age": "twenty three"}))]
+        [
+            ModelTurn(text="FINALIZE"),
+            ModelTurn(text=json.dumps(_payload(legal_age_status=[]))),
+        ]
     )
     with pytest.raises(ModelMalformedResponseError):
         CharacterGenerationAgent(model).generate("设计一个角色")
@@ -428,17 +440,25 @@ def test_numeric_faction_id_is_not_normalized():
         CharacterGenerationAgent(model).generate("设计一个角色")
 
 
-def test_hard_age_constraint_is_enforced():
+def test_explicit_age_input_does_not_create_structured_age_output():
+    legacy_payload = _payload(canon_basis=[])
+    legacy_payload.update(age=17, age_range="16-18", age_band="teen")
     model = ScriptedAgentModel(
         [
             ModelTurn(text="FINALIZE"),
-            ModelTurn(text=json.dumps(_payload(age=17), ensure_ascii=False)),
+            ModelTurn(
+                text=json.dumps(
+                    legacy_payload,
+                    ensure_ascii=False,
+                )
+            ),
         ]
     )
-    with pytest.raises(AgentExecutionError, match="violates hard constraint"):
-        CharacterGenerationAgent(model).generate(
-            CharacterDesignRequest("设计一个角色", hard_constraints=("20～25岁",))
-        )
+    result = CharacterGenerationAgent(model).generate(
+        CharacterDesignRequest("设计一个角色，人物年龄确认为17岁。")
+    )
+    assert result.draft.legal_age_status == "unknown"
+    assert not {"age", "age_range", "age_band"} & result.draft.to_dict().keys()
 
 
 def test_authoring_tools_are_read_only_and_reject_paths():
@@ -569,6 +589,7 @@ def test_live_finalization_schema_diagnostics_allowlist_shape_and_hide_values():
     malformed = _payload()
     malformed["age"] = secret
     malformed[secret] = "untrusted"
+    malformed["legal_age_status"] = []
     agent, _ = live_agent(
         [ProviderCompletion(text="FINALIZE"), ProviderCompletion(text=json.dumps(malformed))]
     )
@@ -580,7 +601,7 @@ def test_live_finalization_schema_diagnostics_allowlist_shape_and_hide_values():
     diagnostics = error.finalization_diagnostics
     assert diagnostics["contract_reason"] == "FINALIZATION_SCHEMA_MISMATCH"
     assert diagnostics["known_keys"] == tuple(sorted(_payload()))
-    assert diagnostics["unknown_key_count"] == 1
+    assert diagnostics["unknown_key_count"] == 2
     assert diagnostics["missing_required_keys"] == ()
     assert secret not in str(error)
     assert secret not in json.dumps(diagnostics, ensure_ascii=False)
@@ -593,9 +614,15 @@ def test_live_finalization_schema_diagnostics_allowlist_shape_and_hide_values():
 @pytest.mark.parametrize(
     ("mutate", "reason"),
     [
-        (lambda payload: payload.update(age="wrong"), "FINALIZATION_INVALID_FIELD_TYPE"),
         (
-            lambda payload: (payload.pop("canon_basis"), payload.update(age="wrong")),
+            lambda payload: payload.update(legal_age_status=[]),
+            "FINALIZATION_INVALID_FIELD_TYPE",
+        ),
+        (
+            lambda payload: (
+                payload.pop("canon_basis"),
+                payload.update(legal_age_status=[]),
+            ),
             "FINALIZATION_SCHEMA_MISMATCH",
         ),
     ],
@@ -654,7 +681,7 @@ def test_live_character_initial_action_requires_tool_choice_for_canon_dependency
 
     assert getattr(captured.value, "phase", None) == "action_termination"
     assert client.requests[0]["tool_choice"] == "required"
-    assert len(client.requests[0]["tools"]) == 9
+    assert len(client.requests[0]["tools"]) == 10
     assert client.requests[0]["response_contract"]["mode"] == "text"
 
 
@@ -672,7 +699,7 @@ def test_action_termination_diagnostics_attribute_initial_required_plain_text_sa
         "request_tool_invocation": "REQUIRED",
         "outbound_tool_choice": "required",
         "tools_present": True,
-        "tool_count": 9,
+        "tool_count": 10,
         "structured_tool_call_count": 0,
         "assistant_content_present": True,
         "assistant_content_length": len("ordinary assistant text"),
@@ -1247,9 +1274,9 @@ def test_live_draft_schema_failure_keeps_success_invocation_trail():
     agent, client = live_agent(
         [
             ProviderCompletion(text="FINALIZE"),
-            ProviderCompletion(
-                text=json.dumps({"age": "twenty three"}), request_id="req_schema"
-            )
+                ProviderCompletion(
+                    text=json.dumps(_payload(legal_age_status=[])), request_id="req_schema"
+                )
         ]
     )
 

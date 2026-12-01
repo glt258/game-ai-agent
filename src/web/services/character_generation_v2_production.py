@@ -112,6 +112,28 @@ DEFAULT_NEW_DESIGN_FIELDS = (
 )
 
 
+class _UnconfiguredLiveProviderModel:
+    """Live placeholder that refuses to generate instead of falling back offline.
+
+    WHY: in live mode a missing credential must not stop the Studio from
+    starting — the provider settings page lives in this same app, so aborting
+    assembly would leave the user with no way to fix the configuration. Falling
+    back to ``OfflineCharacterGenerationV2Model`` is equally unacceptable: the
+    generation would look successful while nothing was ever sent to a provider.
+    The failure is therefore deferred to the real model call, where it surfaces as
+    a configuration error (503) with no generated content.
+    """
+
+    def __init__(self, reason: str) -> None:
+        self._reason = reason
+
+    def generate(self, prompt: AgentPrompt) -> ModelTurn:
+        raise ModelConfigurationError(
+            "Live Provider 配置不可用，已拒绝生成而不是回退到离线演示模型。"
+            f"原始原因：{self._reason}"
+        )
+
+
 class OfflineCharacterGenerationV2Model:
     """Deterministic provider fixture that exercises each production V2 stage."""
 
@@ -917,12 +939,19 @@ def build_character_generation_v2_application(
     elif generation_mode == "offline":
         generation_model = OfflineCharacterGenerationV2Model()
     else:
-        generation_model = character_model_from_environment(
-            environment=environment,
-            mode_override="live",
-            runtime_route=live_provider_route,
-            api_key_override=live_api_key,
-        )
+        try:
+            generation_model = character_model_from_environment(
+                environment=environment,
+                mode_override="live",
+                runtime_route=live_provider_route,
+                api_key_override=live_api_key,
+            )
+        except ModelConfigurationError as error:
+            # INVARIANT: live 模式绝不回退到离线演示模型，也不在装配期阻止启动。
+            # WHY: 装配期抛出会让设置页面不可达（它在同一个 app 里），而回退到
+            # OfflineCharacterGenerationV2Model 会让用户误以为生成成功。改成"调用
+            # 即失败"的占位模型，失败点落在真正的生成请求上。
+            generation_model = _UnconfiguredLiveProviderModel(str(error))
 
     resolver = KnowledgeResolver()
     checker = CanonChecker(resolver=resolver)

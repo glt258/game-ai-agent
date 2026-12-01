@@ -12,7 +12,6 @@ from typing import Any
 import pytest
 
 from agents import (
-    KNOWN_OPENCODE_GO_MODEL_PROFILES,
     PROVIDER_PROFILES,
     AgentPrompt,
     CharacterAuthoringView,
@@ -58,7 +57,7 @@ def _provider_contract_cases() -> tuple[ProviderContractCase, ...]:
         ProviderContractCase("openai", "contract-model", None, PROVIDER_PROFILES["openai"]),
         ProviderContractCase(
             "deepseek",
-            "deepseek-v4-flash",
+            "deepseek-flash",
             PROVIDER_PROFILES["deepseek"].default_base_url,
             PROVIDER_PROFILES["deepseek"],
         ),
@@ -69,14 +68,6 @@ def _provider_contract_cases() -> tuple[ProviderContractCase, ...]:
             PROVIDER_PROFILES["openai_compatible"],
         ),
     ]
-    cases.extend(
-        ProviderContractCase(
-            "opencode_go", model, profile.default_base_url, profile
-        )
-        for model, profile in KNOWN_OPENCODE_GO_MODEL_PROFILES.items()
-        if profile.transport_family is TransportFamily.OPENAI_CHAT_COMPLETIONS
-        and profile.capabilities.supports_structured_output
-    )
     return tuple(cases)
 
 
@@ -222,44 +213,17 @@ def test_character_draft_contract_and_default_routing_remain_unchanged():
     assert response_contract_for("unknown-format").name == "text"
 
 
-@pytest.mark.parametrize(
-    ("models", "transport"),
-    [
-        (
-            (
-                "glm-5.3", "glm-5.2", "glm-5.1", "kimi-k3", "kimi-k2.7-code",
-                "kimi-k2.6", "deepseek-v4.1-flash", "deepseek-v4-pro", "deepseek-v4-flash",
-                "mimo-v2.5", "mimo-v2.5-pro", "hy3",
-            ),
-            TransportFamily.OPENAI_CHAT_COMPLETIONS,
-        ),
-        (("grok-4.5", "gpt-5.6-luna"), TransportFamily.OPENAI_RESPONSES),
-        (
-            (
-                "minimax-m3", "minimax-m2.7", "minimax-m2.5", "qwen3.8-max",
-                "qwen3.7-max", "qwen3.7-plus", "qwen3.6-plus",
-            ),
-            TransportFamily.ANTHROPIC_MESSAGES,
-        ),
-    ],
-)
-def test_current_opencode_go_model_routing_is_centralized(models, transport):
-    for model in models:
-        profile = KNOWN_OPENCODE_GO_MODEL_PROFILES[model]
-        assert profile.transport_family is transport
-        assert profile.default_base_url == "https://opencode.ai/zen/go/v1"
-        assert profile.capabilities.supports_tools
+def test_direct_deepseek_profile_keeps_tool_and_structured_output_contract():
+    profile = PROVIDER_PROFILES["deepseek"]
+    assert profile.capabilities.supports_tools
+    assert profile.capabilities.supports_json_object
+    assert profile.capabilities.thinking_mode_behavior is ThinkingModeBehavior.DISABLED
+    assert profile.provider_options == {"extra_body": {"thinking": {"type": "disabled"}}}
 
 
-def test_opencode_deepseek_tool_profiles_disable_thinking_without_changing_other_profiles():
-    for model in ("deepseek-v4.1-flash", "deepseek-v4-pro", "deepseek-v4-flash"):
-        profile = KNOWN_OPENCODE_GO_MODEL_PROFILES[model]
-        assert profile.capabilities.thinking_mode_behavior is ThinkingModeBehavior.DISABLED
-        assert profile.provider_options == {}
-
-    for model in ("glm-5.3", "mimo-v2.5"):
-        profile = KNOWN_OPENCODE_GO_MODEL_PROFILES[model]
-        assert profile.capabilities.thinking_mode_behavior is ThinkingModeBehavior.PROVIDER_DEFAULT
+def test_retired_opencode_go_route_is_not_registered():
+    with pytest.raises(ModelConfigurationError, match="Unsupported NPC_LLM_PROVIDER"):
+        resolve_provider_profile("opencode_go", "deepseek-v4-flash")
 
 
 class ContractClient:
@@ -457,41 +421,20 @@ def test_capability_mismatch_fails_before_provider_call(
     assert client.requests == []
 
 
-def test_unknown_opencode_go_model_requires_explicit_transport():
-    with pytest.raises(ModelConfigurationError, match="Unknown OpenCode Go model"):
-        resolve_provider_profile("opencode_go", "future-model")
-
-    profile = resolve_provider_profile(
-        "opencode_go",
-        "future-model",
-        transport_override="chat_completions",
-    )
-    assert profile.transport_family is TransportFamily.OPENAI_CHAT_COMPLETIONS
-    assert profile.capabilities.supports_json_object
-
-
-@pytest.mark.parametrize("model", ["glm-5.3", "kimi-k3", "mimo-v2.5", "hy3"])
-def test_unverified_chat_structured_dialect_fails_closed_but_allows_explicit_override(model):
-    profile = resolve_provider_profile("opencode_go", model)
-    assert profile.transport_family is TransportFamily.OPENAI_CHAT_COMPLETIONS
-    assert not profile.capabilities.supports_structured_output
-
-    settings = LiveLLMSettings.from_environment(
-        {
-            "NPC_LLM_PROVIDER": "opencode_go",
-            "NPC_LLM_MODEL": model,
-            "NPC_LLM_API_KEY": "placeholder-test-key",
-            "NPC_LLM_STRUCTURED_OUTPUT": "json_object",
-        }
-    )
-    assert settings.profile.capabilities.supports_json_object
+def test_retired_opencode_go_cannot_be_reenabled_by_transport_override():
+    with pytest.raises(ModelConfigurationError, match="Unsupported NPC_LLM_PROVIDER"):
+        resolve_provider_profile(
+            "opencode_go",
+            "deepseek-v4-flash",
+            transport_override="chat_completions",
+        )
 
 
 @pytest.mark.parametrize("transport", ["responses", "messages"])
 def test_recognized_unimplemented_transports_fail_before_client_construction(transport):
     environment = {
         "NPC_AGENT_MODEL": "live",
-        "NPC_LLM_PROVIDER": "opencode_go",
+        "NPC_LLM_PROVIDER": "openai",
         "NPC_LLM_MODEL": "future-model",
         "NPC_LLM_API_KEY": "placeholder-test-key",
         "NPC_LLM_TRANSPORT": transport,
@@ -502,22 +445,8 @@ def test_recognized_unimplemented_transports_fail_before_client_construction(tra
         model_from_environment(environment, client=ContractClient([]))
 
 
-@pytest.mark.parametrize("model", ["gpt-5.6-luna", "qwen3.8-max"])
-def test_known_non_chat_models_resolve_then_fail_as_unimplemented(model):
-    environment = {
-        "NPC_AGENT_MODEL": "live",
-        "NPC_LLM_PROVIDER": "opencode_go",
-        "NPC_LLM_MODEL": model,
-        "NPC_LLM_API_KEY": "placeholder-test-key",
-    }
-    from agents import model_from_environment
-
-    with pytest.raises(ModelCapabilityError, match="recognized but not implemented"):
-        model_from_environment(environment, client=ContractClient([]))
-
-
 def test_invalid_transport_override_fails_fast():
     with pytest.raises(ModelConfigurationError, match="NPC_LLM_TRANSPORT"):
         resolve_provider_profile(
-            "opencode_go", "future-model", transport_override="banana"
+            "deepseek", "deepseek-flash", transport_override="banana"
         )

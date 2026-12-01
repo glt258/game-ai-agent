@@ -125,8 +125,6 @@ from .npc_agent import SYSTEM_CONTRACT, NpcConversationAgent
 from .openai_provider import OpenAIChatClient
 from .provider_profiles import (
     DEEPSEEK_BASE_URL,
-    KNOWN_OPENCODE_GO_MODEL_PROFILES,
-    OPENCODE_GO_BASE_URL,
     PROVIDER_PROFILES,
     SUPPORTED_OPERATIONS,
     ProviderCapabilities,
@@ -304,8 +302,6 @@ __all__ = [
     "TransportFamily",
     "ThinkingModeBehavior",
     "PROVIDER_PROFILES",
-    "KNOWN_OPENCODE_GO_MODEL_PROFILES",
-    "OPENCODE_GO_BASE_URL",
     "DEEPSEEK_BASE_URL",
     "CHARACTER_DRAFT_JSON_SCHEMA",
     "CHARACTER_DRAFT_CORE_FIELDS",

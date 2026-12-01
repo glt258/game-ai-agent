@@ -38,6 +38,7 @@ from character_intelligence.planner.decision_metadata import (
     build_resolution_input,
     legacy_selector_to_resolution_result,
 )
+from character_intelligence.planner.naming_proposal_v2 import NAMING_PROPOSAL_V2_VERSION
 from combat_semantics import CombatRoleProfile
 
 
@@ -58,24 +59,22 @@ def _seed(concept_id: str, index: int, status: CharacterConceptSeedStatus) -> Ch
 
 
 def _naming_proposal() -> dict[str, object]:
-    """Keep the frozen-Spec fixture bound to the Planner naming contract."""
+    """Keep the frozen-Spec fixture bound to the compact Planner contract."""
 
     common = {
         "identity_kind": "PERSONAL_NAME",
         "identity_rationale": "A distinct personal name for the proposed character.",
-        "cultural_inspiration": "An original name selected for the fixture.",
-        "phonetic_rationale": "The sound is clear and easy to distinguish.",
-        "character_alignment": "The measured sound fits a composed character.",
         "tradeoffs": "The name favors clarity over ornament.",
     }
     return {
         "candidates": [
-            {"candidate_id": "name_1", "name": "林序", "naming_style": "中文意象名：克制的双字组合", **common},
-            {"candidate_id": "name_2", "name": "Mira Voss", "naming_style": "外语姓名：双音节名与短姓", **common},
-            {"candidate_id": "name_3", "name": "Thalen", "naming_style": "原创幻想构词：轻辅音开头", **common},
+            {"name": "林序", "form": "中文意象名：克制的双字组合", **common},
+            {"name": "Mira Voss", "form": "外语姓名：双音节名与短姓", **common},
+            {"name": "Thalen", "form": "原创幻想构词：轻辅音开头", **common},
         ],
-        "selected_candidate_id": "name_2",
-        "selection_reasons": ["The candidate is concise and distinct."],
+        "proposal_version": NAMING_PROPOSAL_V2_VERSION,
+        "selected_candidate_index": 2,
+        "selection_rationale": "The candidate is concise and distinct.",
         "rejected_candidates": [],
     }
 

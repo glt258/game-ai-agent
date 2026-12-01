@@ -5,10 +5,12 @@ import time
 
 from fastapi.testclient import TestClient
 
-from agents.errors import ModelProviderError
+from agents.errors import ModelMalformedResponseError, ModelProviderError
 from agents.models import ModelAttemptAudit, ModelInvocationAudit
+from character_intelligence.planner.character_planner_v2 import CharacterPlannerV1Error
 from web.app import create_app
 from web.errors import map_generation_exception
+from web.mappers.character_generation import to_error_response
 from web.services.character_generation_v2_production import (
     build_character_generation_v2_application,
 )
@@ -21,7 +23,7 @@ class ProviderFailureModel:
         error.audit = ModelInvocationAudit(
             session_id=prompt.session_id,
             turn_number=prompt.turn_number,
-            provider="opencode_go",
+            provider="deepseek",
             model="deepseek-v4.1-flash",
             outcome="provider",
             latency_ms=2875.0,
@@ -69,12 +71,63 @@ def test_model_provider_error_maps_to_typed_safe_web_failure() -> None:
     assert "S1E_PROVIDER_FAILURE_SUPER_SECRET" not in mapped.message
 
 
+def test_model_response_invalid_exposes_its_mapped_status_in_error_body() -> None:
+    mapped = map_generation_exception(ModelMalformedResponseError("invalid model response"))
+
+    assert mapped.code == "MODEL_RESPONSE_INVALID"
+    assert mapped.status_code == 502
+    assert mapped.stage == "generation"
+    assert mapped.retryable is False
+    assert to_error_response(mapped).error.status_code == 502
+    assert mapped.failure_diagnostic is not None
+    assert mapped.failure_diagnostic.exception_type.endswith("ModelMalformedResponseError")
+    assert mapped.failure_diagnostic.reason_code == "model_response_invalid"
+    assert mapped.failure_diagnostic.provider_call_status == "UNKNOWN"
+
+
+def test_planner_schema_error_maps_to_model_response_invalid_without_exposing_payload():
+    error = CharacterPlannerV1Error(
+        "character_core.core_desire must be a non-empty string"
+    )
+    error.audit = ModelInvocationAudit(
+        session_id="planner-schema-error",
+        turn_number=1,
+        provider="deepseek",
+        model="deepseek-flash",
+        outcome="success",
+        latency_ms=1.0,
+        retry_count=0,
+        response_contract="json_object",
+        purpose="character_planner_v1",
+    )
+
+    mapped = map_generation_exception(error)
+
+    assert mapped.code == "MODEL_RESPONSE_INVALID"
+    assert mapped.status_code == 502
+    assert mapped.stage == "planner"
+    assert mapped.details["response_contract"] == "character_planner_proposal"
+    assert mapped.retryable is False
+    assert mapped.details["reason_code"] == "planner_response_contract_invalid"
+    assert mapped.details["provider"] == "deepseek"
+    assert mapped.details["model"] == "deepseek-flash"
+    assert mapped.failure_diagnostic is not None
+    assert mapped.failure_diagnostic.failed_phase == "UNKNOWN"
+    assert mapped.failure_diagnostic.reason_code == "planner_response_contract_invalid"
+    assert mapped.failure_diagnostic.provider_call_status == "YES"
+    assert mapped.failure_diagnostic.audit_reference.startswith("provider_invocation:")
+    assert "planner-schema-error" not in mapped.failure_diagnostic.audit_reference
+    assert "character_core.core_desire" not in mapped.message
+    assert "character_core.core_desire" not in mapped.details
+    assert to_error_response(mapped).error.status_code == 502
+
+
 def test_model_provider_error_preserves_known_retryability() -> None:
     error = ModelProviderError("provider request failed")
     error.audit = ModelInvocationAudit(
         session_id="retryable-provider-failure",
         turn_number=1,
-        provider="opencode_go",
+        provider="deepseek",
         model="deepseek-v4.1-flash",
         outcome="provider",
         latency_ms=5.0,
@@ -93,7 +146,7 @@ def test_unknown_provider_retryability_stays_unknown_in_safe_details() -> None:
     error.audit = ModelInvocationAudit(
         session_id="unknown-provider-retryability",
         turn_number=1,
-        provider="opencode_go",
+        provider="deepseek",
         model="deepseek-v4.1-flash",
         outcome="provider",
         latency_ms=5.0,
@@ -109,7 +162,7 @@ def test_unknown_provider_retryability_stays_unknown_in_safe_details() -> None:
 
 def test_failed_character_job_preserves_safe_provider_diagnostics(monkeypatch) -> None:
     monkeypatch.setenv("NPC_LLM_API_KEY", "test-only-placeholder")
-    monkeypatch.setenv("NPC_LLM_PROVIDER", "opencode_go")
+    monkeypatch.setenv("NPC_LLM_PROVIDER", "deepseek")
     monkeypatch.setenv("NPC_LLM_MODEL", "deepseek-v4.1-flash")
     registry = LiveJobRegistry(
         max_workers=1,
@@ -137,11 +190,12 @@ def test_failed_character_job_preserves_safe_provider_diagnostics(monkeypatch) -
         assert failed["status"] == "FAILED"
         error = failed["error"]
         assert error["code"] == "PROVIDER_FAILURE"
+        assert error["status_code"] == 502
         assert error["message"] == "模型服务调用失败，请稍后重试。"
         assert error["stage"] == "generation_provider_invocation"
         assert error["retryable"] is False
-        assert error["details"] == {
-            "provider": "opencode_go",
+        expected_details = {
+            "provider": "deepseek",
             "model": "deepseek-v4.1-flash",
             "upstream_status": 400,
             "upstream_error_type": "invalid_request_error",
@@ -153,8 +207,12 @@ def test_failed_character_job_preserves_safe_provider_diagnostics(monkeypatch) -
             "attempt_count": 1,
             "retry_count": 0,
         }
+        assert {key: error["details"][key] for key in expected_details} == expected_details
+        assert error["details"]["failure_phase"] == "concept_search"
+        assert error["details"]["provider_call_status"] == "YES"
+        assert error["details"]["diagnostic_reference"]
         audit = error["audit"]["model_invocations"][0]
-        assert audit["provider"] == "opencode_go"
+        assert audit["provider"] == "deepseek"
         assert audit["model"] == "deepseek-v4.1-flash"
         assert audit["outcome"] == "provider"
         assert audit["attempts"][0]["attempt_number"] == 1

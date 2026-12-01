@@ -15,6 +15,10 @@ from character_intelligence.character_edit_proposal_v1 import (
     CHARACTER_EDIT_PROPOSAL_V1,
     CharacterEditProposalV1,
 )
+from character_intelligence.combat_mechanic_exploration import (
+    COMBAT_MECHANIC_DIRECTIONS,
+    MechanicDirectionSet,
+)
 from character_intelligence.combat_skillkit_creative_ir import (
     COMBAT_AUTHORING_NAME_IR_V1,
     COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2,
@@ -40,6 +44,12 @@ from character_intelligence.combat_skillkit_creative_ir import (
     CombatSkillKitMechanicIRV2,
     CombatSkillKitNumericIRV1,
     CombatSkillKitNumericIRV2,
+)
+from character_intelligence.combat_skillkit_mechanism_intent import (
+    COMBAT_SKILLKIT_MECHANISM_INTENT_V1,
+    COMBAT_SKILLKIT_MECHANISM_INTENT_V2,
+    CombatSkillKitMechanismIntentV1,
+    CombatSkillKitMechanismIntentV2,
 )
 from character_intelligence.combat_skillkit_staging import (
     COMBAT_SKILLKIT_CORE_PROPOSAL_V1,
@@ -69,6 +79,11 @@ class ResponseContract:
 
 
 TEXT_RESPONSE_CONTRACT = ResponseContract("text", strict=False)
+COMBAT_SKILLKIT_DESIGN_FIRST_MARKDOWN_V1 = "combat_skillkit_design_first_markdown_v1"
+COMBAT_SKILLKIT_DESIGN_FIRST_MARKDOWN_V1_RESPONSE_CONTRACT = ResponseContract(
+    COMBAT_SKILLKIT_DESIGN_FIRST_MARKDOWN_V1,
+    strict=False,
+)
 CHARACTER_AUTHORING_ACTION_FINALIZE_SIGNAL = "FINALIZE"
 CHARACTER_AUTHORING_ACTION_RESPONSE_CONTRACT = ResponseContract(
     "character_authoring_action", strict=False
@@ -686,6 +701,19 @@ COMBAT_SKILLKIT_CONCEPT_IR_V2_RESPONSE_CONTRACT = ResponseContract(
     strict=True,
     json_schema=CombatSkillKitConceptIRV2.model_json_schema(),
 )
+_COMBAT_MECHANIC_DIRECTIONS_AI_SCHEMA = MechanicDirectionSet.model_json_schema()
+# WHY: directions are a generation proposal, so the provider must state the
+# version explicitly instead of relying on the model default.
+_COMBAT_MECHANIC_DIRECTIONS_AI_SCHEMA["required"] = list(
+    dict.fromkeys(
+        [*_COMBAT_MECHANIC_DIRECTIONS_AI_SCHEMA.get("required", []), "schema_version"]
+    )
+)
+COMBAT_MECHANIC_DIRECTIONS_RESPONSE_CONTRACT = ResponseContract(
+    COMBAT_MECHANIC_DIRECTIONS,
+    strict=True,
+    json_schema=_COMBAT_MECHANIC_DIRECTIONS_AI_SCHEMA,
+)
 COMBAT_SKILLKIT_SKILL_IR_V2_RESPONSE_CONTRACT = ResponseContract(
     COMBAT_SKILLKIT_SKILL_IR_V2,
     strict=True,
@@ -700,6 +728,16 @@ COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1_RESPONSE_CONTRACT = ResponseContract(
     COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1,
     strict=True,
     json_schema=CombatSkillKitMechanicIntentIRV1.model_json_schema(),
+)
+COMBAT_SKILLKIT_MECHANISM_INTENT_V1_RESPONSE_CONTRACT = ResponseContract(
+    COMBAT_SKILLKIT_MECHANISM_INTENT_V1,
+    strict=True,
+    json_schema=CombatSkillKitMechanismIntentV1.model_json_schema(),
+)
+COMBAT_SKILLKIT_MECHANISM_INTENT_V2_RESPONSE_CONTRACT = ResponseContract(
+    COMBAT_SKILLKIT_MECHANISM_INTENT_V2,
+    strict=True,
+    json_schema=CombatSkillKitMechanismIntentV2.model_json_schema(),
 )
 COMBAT_AUTHORING_SKILL_INTENT_IR_V1_RESPONSE_CONTRACT = ResponseContract(
     COMBAT_AUTHORING_SKILL_INTENT_IR_V1,
@@ -743,8 +781,14 @@ def response_contract_for(response_format: str) -> ResponseContract:
         return COMBAT_SKILLKIT_AUTHORING_IR_V1_RESPONSE_CONTRACT
     if response_format == COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1:
         return COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1_RESPONSE_CONTRACT
+    if response_format == COMBAT_SKILLKIT_MECHANISM_INTENT_V1:
+        return COMBAT_SKILLKIT_MECHANISM_INTENT_V1_RESPONSE_CONTRACT
+    if response_format == COMBAT_SKILLKIT_MECHANISM_INTENT_V2:
+        return COMBAT_SKILLKIT_MECHANISM_INTENT_V2_RESPONSE_CONTRACT
     if response_format == COMBAT_SKILLKIT_CONCEPT_IR_V2:
         return COMBAT_SKILLKIT_CONCEPT_IR_V2_RESPONSE_CONTRACT
+    if response_format == COMBAT_MECHANIC_DIRECTIONS:
+        return COMBAT_MECHANIC_DIRECTIONS_RESPONSE_CONTRACT
     if response_format == COMBAT_SKILLKIT_SKILL_IR_V2:
         return COMBAT_SKILLKIT_SKILL_IR_V2_RESPONSE_CONTRACT
     if response_format == COMBAT_SKILLKIT_CONCEPT_IR_V1:
@@ -779,6 +823,8 @@ def response_contract_for(response_format: str) -> ResponseContract:
         return COMBAT_SKILLKIT_NUMERIC_PROPOSAL_RESPONSE_CONTRACT
     if response_format == "character_authoring_action":
         return CHARACTER_AUTHORING_ACTION_RESPONSE_CONTRACT
+    if response_format == COMBAT_SKILLKIT_DESIGN_FIRST_MARKDOWN_V1:
+        return COMBAT_SKILLKIT_DESIGN_FIRST_MARKDOWN_V1_RESPONSE_CONTRACT
     if response_format == "grounded_response":
         return GROUNDED_RESPONSE_CONTRACT
     if response_format == "hybrid_semantic_ir":
@@ -807,6 +853,11 @@ def character_draft_root_example() -> dict[str, Any]:
             result[name] = values[name]
         elif schema.get("type") == "array":
             result[name] = []
+        elif any(
+            isinstance(branch, Mapping) and branch.get("type") == "null"
+            for branch in schema.get("anyOf", ())
+        ):
+            result[name] = None
         else:
             result[name] = ""
     return result
@@ -855,6 +906,8 @@ __all__ = [
     "CHARACTER_SKILL_KIT_RESPONSE_CONTRACT",
     "CHARACTER_AUTHORING_ACTION_FINALIZE_SIGNAL",
     "CHARACTER_AUTHORING_ACTION_RESPONSE_CONTRACT",
+    "COMBAT_SKILLKIT_DESIGN_FIRST_MARKDOWN_V1",
+    "COMBAT_SKILLKIT_DESIGN_FIRST_MARKDOWN_V1_RESPONSE_CONTRACT",
     "GROUNDED_RESPONSE_CONTRACT",
     "GROUNDED_RESPONSE_JSON_SCHEMA",
     "HYBRID_SEMANTIC_IR_RESPONSE_CONTRACT",

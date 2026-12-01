@@ -24,8 +24,7 @@ def _payload(
     draft_id: str,
     *,
     name: str = "林岑",
-    age: int | None = None,
-    age_range: str | None = None,
+    legal_age_status: str = "unknown",
     faction_id: str | None = None,
     occupation: str = "独立社区工作者",
     social_role: str = "在本地生活网络中承担有限、可复核的实际事务",
@@ -50,8 +49,7 @@ def _payload(
         "status": "draft",
         "name": name,
         "canonical_character_id": None,
-        "age": age,
-        "age_range": age_range,
+        "legal_age_status": legal_age_status,
         "gender": None,
         "faction_id": faction_id,
         "occupation": occupation,
@@ -126,15 +124,17 @@ def test_matrix_covers_the_six_required_social_positions():
     assert tuple(matrix) == ("A", "B", "C", "D", "E", "F")
 
 
-def test_exact_age_is_optional_and_explicit_ambiguity_survives_serialization():
+def test_age_fields_are_absent_and_legal_age_status_roundtrips():
     request = CharacterDesignRequest(
         "年轻呈现，年龄不公开；不要根据外表推断具体年龄。",
         request_id="diversity_age_ambiguous",
     )
     assert age_must_remain_unspecified(request)
     draft = _generate(request, _payload("draft_age_ambiguous"))
-    assert draft.age is None and draft.age_range is None
-    assert CharacterDraft.from_mapping(draft.to_dict()).to_dict()["age"] is None
+    serialized = draft.to_dict()
+    assert draft.legal_age_status == "unknown"
+    assert not {"age", "age_range", "age_band"} & serialized.keys()
+    assert CharacterDraft.from_mapping(serialized).to_dict() == serialized
 
 
 def test_explicit_unspecified_age_rejects_model_invention():
@@ -143,7 +143,10 @@ def test_explicit_unspecified_age_rejects_model_invention():
         request_id="diversity_age_rejected",
     )
     with pytest.raises(AgentExecutionError, match="unspecified-age"):
-        _generate(request, _payload("draft_age_invented", age=17, age_range="16-18"))
+        _generate(
+            request,
+            _payload("draft_age_invented", background="她17岁，目前在街区活动中帮忙。"),
+        )
 
 
 @pytest.mark.parametrize(
@@ -255,7 +258,7 @@ def test_unknown_age_does_not_infer_age_from_duration_or_family():
             background="她已经做这份工作很多年，也和家人一起照料孩子。",
         ),
     )
-    assert draft.age is None and "很多年" in draft.background
+    assert draft.legal_age_status == "unknown" and "很多年" in draft.background
 
 
 def test_explicit_mature_adult_request_is_not_rejected():
@@ -267,32 +270,25 @@ def test_explicit_mature_adult_request_is_not_rejected():
         request,
         _payload(
             "draft_explicit_mature_adult",
+            legal_age_status="adult",
             social_role="明显成熟的成年人，当前仍主动接案并承担有限的现场工作。",
         ),
     )
     assert "成年人" in draft.social_role
 
 
-def test_canon_supported_age_is_not_erased_by_ambiguity_guard():
+def test_explicit_legal_age_status_is_separate_from_unspecified_exact_age():
     request = CharacterDesignRequest(
-        "年龄通常保持未知，但以有效 Canon 明确记载的年龄为准。",
-        request_id="diversity_canon_age",
+        "具体年龄信息不需要结构化；legal_age_status: adult。",
+        request_id="diversity_legal_age_status",
     )
     payload = _payload(
-        "draft_canon_age",
-        age=27,
-        age_range="27",
-        faction_id="faction_005",
+        "draft_legal_age_status",
+        legal_age_status="adult",
     )
-    payload["canon_basis"] = [
-        {
-            "source_id": "faction_005",
-            "supports": ["age", "age_range"],
-            "source_type": "faction",
-        }
-    ]
-    draft = _generate(request, payload, faction_lookup=True)
-    assert draft.age == 27 and draft.age_range == "27"
+    draft = _generate(request, payload)
+    assert draft.legal_age_status == "adult"
+    assert not {"age", "age_range", "age_band"} & draft.to_dict().keys()
 
 
 def test_younger_presentation_does_not_force_school_identity():
@@ -333,7 +329,7 @@ def test_dangerous_world_role_is_plausible_without_exact_age_or_elite_authority(
     )
     report = CanonChecker().check(draft, request=request)
     assert report.status != CanonCheckStatus.FAIL
-    assert draft.age is None
+    assert draft.legal_age_status == "unknown"
     assert "学生" not in draft.occupation
     assert "指挥" in draft.social_role and "不拥有" in draft.social_role
     assert "秘密" not in draft.background
@@ -348,7 +344,7 @@ def test_adult_without_career_identity_and_mature_playable_identity_are_valid():
         adult_request,
         _payload(
             "draft_non_career_adult",
-            age_range=None,
+            legal_age_status="adult",
             occupation="照料家人、接零散委托并维护个人兴趣的人",
             social_role="家庭成员、邻里熟人和临时项目合作者，不以正式职业定义自己",
         ),
@@ -364,7 +360,6 @@ def test_adult_without_career_identity_and_mature_playable_identity_are_valid():
         mature_request,
         _payload(
             "draft_mature_playable",
-            age_range=None,
             occupation="城市夜间路线规划顾问",
             social_role="主动接案、亲自勘路并在危险现场保持行动能力的独立工作者",
             combat_role_profile={"primary_role": "control", "secondary_roles": []},

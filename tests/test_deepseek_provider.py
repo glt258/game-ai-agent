@@ -15,9 +15,9 @@ from agents import (
     ProviderToolCall,
 )
 from story import StoryRuntime
+from synthetic_story_world import STORY_ID, build_synthetic_story_repository
 
 
-STORY_ID = "story_after_the_show_001"
 PUBLIC_STATEMENT = "临洲公共安全联席体系是警务、消防、急救和大型活动安全之间的协作机制，不是独立的能力管理机关。"
 
 
@@ -57,12 +57,12 @@ class FakeDeepSeekClient:
 
 @pytest.fixture
 def story_setup():
-    runtime = StoryRuntime()
+    runtime = StoryRuntime(build_synthetic_story_repository())
     state = runtime.initial_state(STORY_ID)
     for transition_id in (
-        "transition_start_route_conflict",
-        "transition_record_incident",
-        "transition_open_case",
+        "transition_accept_commission",
+        "transition_form_working_hypothesis",
+        "transition_enter_last_changeover",
     ):
         state = runtime.transition(state, transition_id)
     return runtime, state

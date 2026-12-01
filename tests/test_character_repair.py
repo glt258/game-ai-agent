@@ -66,20 +66,20 @@ def test_shenzhao_repair_is_minimal_and_reaches_pass():
     assert result.changed_fields == ("background", "story_hook")
     assert result.repaired_draft is not None
     assert result.repaired_draft.name == draft.name
-    assert result.repaired_draft.age == draft.age
+    assert result.repaired_draft.legal_age_status == draft.legal_age_status
     assert result.repaired_draft.faction_id == draft.faction_id
     assert result.repaired_draft.personality == draft.personality
     assert "南栈" in result.repaired_draft.background
 
 
-def test_bad_draft_can_improve_without_being_called_success():
+def test_bad_draft_repairs_to_pass_without_rewriting_its_known_minor_status():
     _draft, _request, model, result = _repair("bad")
     assert model.call_count == 1
-    assert result.status == RepairResultStatus.IMPROVED_BUT_FAILED
-    assert result.final_check.status == CanonCheckStatus.FAIL
+    assert result.status == RepairResultStatus.REPAIRED_PASS
+    assert result.final_check.status == CanonCheckStatus.PASS
     assert result.final_check.summary.errors < result.initial_check.summary.errors
     assert result.recommended_draft == result.repaired_draft
-    assert any(item.field_path == "age" for item in result.final_check.findings)
+    assert result.repaired_draft.legal_age_status == "minor"
 
 
 def test_repair_is_one_attempt_and_regression_keeps_original():
@@ -88,7 +88,7 @@ def test_repair_is_one_attempt_and_regression_keeps_original():
     assert result.status == RepairResultStatus.REPAIR_SCOPE_VIOLATION
     assert result.recommended_draft == draft
     assert result.repaired_draft is not None
-    assert "age" in result.changed_fields
+    assert "legal_age_status" in result.changed_fields
 
 
 def test_scope_violation_rejects_identity_change():
@@ -193,12 +193,12 @@ def test_authoring_workflow_rechecks_and_selects_repaired_draft():
     assert result.repair_result.repair_attempt == 1
 
 
-def test_impossible_brief_stays_fail_and_does_not_change_age():
+def test_impossible_brief_stays_fail_and_does_not_change_legal_age_status():
     draft, _request = _case("bad")
     request = replace(
         _request,
         request_id="impossible_repair_001",
-        hard_constraints=("17岁", "必须担任公共安全联席体系最高负责人", "必须掌握全城能力者档案"),
+        hard_constraints=("legal_age_status: minor", "必须担任公共安全联席体系最高负责人", "必须掌握全城能力者档案"),
     )
     checker = CanonChecker()
     initial = checker.check(draft, request=request)
@@ -209,5 +209,5 @@ def test_impossible_brief_stays_fail_and_does_not_change_age():
     assert result.final_check.status == CanonCheckStatus.FAIL
     assert result.recommended_draft == draft
     assert result.repaired_draft is not None
-    assert result.repaired_draft.age == 17
+    assert result.repaired_draft.legal_age_status == "minor"
     assert result.repair_attempted

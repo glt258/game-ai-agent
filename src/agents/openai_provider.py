@@ -3,6 +3,7 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any, Mapping, Sequence
 
+import httpx
 import openai
 
 from .errors import ModelConfigurationError
@@ -16,7 +17,6 @@ from .provider_protocol import (
     ProviderToolCall,
     ResponseMode,
 )
-from .reliability import current_invocation_context
 
 
 def _safe_sdk_error_metadata(error: Any) -> dict[str, str | None]:
@@ -72,14 +72,28 @@ class OpenAIChatClient(ProviderChatClient):
         if sdk_client is not None:
             self._client = sdk_client
             return
+        # WHY: the budget is reserved per request before entering the SDK.
+        # The SDK's default client follows redirects, which can issue another
+        # HTTP request inside one counted call. Return redirects to the adapter
+        # as ordinary HTTP responses so no hidden transport send can bypass
+        # the Run-level attempt reservation.
+        http_client = httpx.Client(
+            timeout=timeout_seconds,
+            follow_redirects=False,
+        )
         options: dict[str, Any] = {
             "api_key": api_key,
             "max_retries": 0,
             "timeout": timeout_seconds,
+            "http_client": http_client,
         }
         if base_url is not None:
             options["base_url"] = base_url
-        self._client = openai.OpenAI(**options)
+        try:
+            self._client = openai.OpenAI(**options)
+        except Exception:
+            http_client.close()
+            raise
 
     def complete(
         self,
@@ -160,15 +174,6 @@ class OpenAIChatClient(ProviderChatClient):
             raise ValueError(
                 f"Unsupported provider response mode: {response_contract.mode}"
             )
-        if self.provider == "opencode_go":
-            context = current_invocation_context()
-            if context is None:
-                raise ModelConfigurationError(
-                    "OpenCode Go requests require a parent live invocation context"
-                )
-            request["extra_headers"] = {
-                "x-opencode-session": context.provider_session_id,
-            }
         response_http_status: int | None = None
         try:
             completions = self._client.chat.completions

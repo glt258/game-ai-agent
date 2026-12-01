@@ -10,4 +10,3 @@ def test_intent_keeps_age_details_in_the_original_request_only() -> None:
 
     assert intent.raw_request == request
     assert not hasattr(intent, "age_requirement")
-

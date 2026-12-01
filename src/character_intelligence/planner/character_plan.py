@@ -43,52 +43,29 @@ class CharacterAffiliationContext:
         core_function = record.get("core_function", {})
         reputation = record.get("public_reputation", {})
         member_profile = record.get("member_profile", {})
-        internal_structure = record.get("internal_structure", {})
-        divisions = (
-            internal_structure.get("divisions", [])
-            if isinstance(internal_structure, Mapping)
-            else []
-        )
+        divisions = record.get("internal_structure", {}).get("divisions", [])
         division_names = _unique(
             tuple(
                 item.get("name", "").strip()
                 for item in divisions
-                if isinstance(item, Mapping)
-                and isinstance(item.get("name"), str)
-                and item.get("name", "").strip()
+                if isinstance(item, Mapping) and isinstance(item.get("name"), str) and item.get("name", "").strip()
             )
         )
-        typical_roles = (
-            _string_values(member_profile.get("typical_roles"))
-            if isinstance(member_profile, Mapping)
-            else ()
-        )
-        keywords = (
-            _string_values(reputation.get("keywords"))
-            if isinstance(reputation, Mapping)
-            else ()
+        typical_roles = _string_values(member_profile.get("typical_roles"))
+        keywords = _string_values(
+            reputation.get("keywords") if isinstance(reputation, Mapping) else None
         )
         tags = _string_values(record.get("tags"))
         semantic_terms = _unique((*keywords, *tags, *division_names, *typical_roles))
-        core_summary = (
+        summary = (
             core_function.get("description")
             if isinstance(core_function, Mapping)
             else None
+        ) or (
+            public_identity.get("description")
+            if isinstance(public_identity, Mapping)
+            else ""
         )
-        if isinstance(public_identity, Mapping):
-            identity_summary = public_identity.get("description")
-        else:
-            identity_summary = public_identity if isinstance(public_identity, str) else None
-        if isinstance(reputation, Mapping):
-            reputation_summary = reputation.get("description")
-        else:
-            reputation_summary = reputation if isinstance(reputation, str) else None
-
-        summary = ""
-        for value in (core_summary, identity_summary, reputation_summary):
-            if isinstance(value, str) and value.strip():
-                summary = value
-                break
         return cls(
             faction_id=faction_id,
             name=str(record.get("name", faction_id)),

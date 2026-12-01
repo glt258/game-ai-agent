@@ -76,6 +76,12 @@ class ModelProviderError(ModelError):
     """Raised for normalized provider or network failures."""
 
 
+class ModelCallBudgetExhaustedError(ModelProviderError):
+    """Raised before transport when a generation Run has used its hard cap."""
+
+    reason_code = "CALL_BUDGET_EXHAUSTED"
+
+
 class ModelMalformedResponseError(ModelError):
     """Raised when a provider response cannot become a safe ModelTurn."""
 
@@ -95,6 +101,8 @@ class ModelMalformedResponseError(ModelError):
         self.action_termination_reason = None
         supported_reason_codes = {
             "INVALID_JSON",
+            "JSON_TRAILING_CONTENT",
+            "JSON_DUPLICATE_KEY",
             "WRONG_TOP_LEVEL_TYPE",
             "EMPTY_COMPLETION",
             "PROVIDER_RESPONSE_ENVELOPE_INVALID",
