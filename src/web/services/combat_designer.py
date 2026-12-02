@@ -2669,6 +2669,22 @@ class CombatSkillKitDesignerApplication:
             )
             with PersistenceUnitOfWork(self.database_path) as unit:
                 record = unit.combat_skillkit_generation_runs.get(run_id)
+        except Exception as error:
+            self._generation_capacity.release()
+            self._mark_run_failed_before_provider(
+                run_id,
+                stage=start_stage,
+                code="COMBAT_SKILLKIT_WORKER_UNAVAILABLE",
+                reason_code="GENERATION_WORKER_SUBMISSION_FAILED",
+            )
+            raise WebApplicationError(
+                "COMBAT_SKILLKIT_WORKER_UNAVAILABLE",
+                "生成工作线程不可用；任务没有进入模型调用。",
+                status_code=503,
+                stage="generation_queue",
+                retryable=False,
+                details={"exception_type": type(error).__name__},
+            ) from error
         return self._generation_run_payload(record)
 
     @staticmethod
@@ -3608,11 +3624,11 @@ class CombatSkillKitDesignerApplication:
             self._submit_generation_worker(run_id, provider, start_stage=start_stage)
         except WebApplicationError:
             self._generation_capacity.release()
-            self._restore_resume_failure(queued)
+            self._restore_resume_failure(queued, previous_error=previous_error)
             raise
         except RuntimeError:
             self._generation_capacity.release()
-            self._restore_resume_failure(queued)
+            self._restore_resume_failure(queued, previous_error=previous_error)
             raise WebApplicationError(
                 "COMBAT_SKILLKIT_WORKER_UNAVAILABLE",
                 "生成工作线程不可用；任务仍保留在失败状态。",
@@ -3622,7 +3638,7 @@ class CombatSkillKitDesignerApplication:
             ) from None
         except Exception:
             self._generation_capacity.release()
-            self._restore_resume_failure(queued)
+            self._restore_resume_failure(queued, previous_error=previous_error)
             raise
         with PersistenceUnitOfWork(self.database_path) as unit:
             record = unit.combat_skillkit_generation_runs.get(run_id)
@@ -9494,7 +9510,12 @@ class CombatSkillKitDesignerApplication:
                 **changes,
             )
 
-    def _restore_resume_failure(self, queued: Any) -> None:
+    def _restore_resume_failure(
+        self,
+        queued: Any,
+        *,
+        previous_error: Any,
+    ) -> None:
         with PersistenceUnitOfWork(self.database_path) as unit:
             current = unit.combat_skillkit_generation_runs.get(queued.run_id)
             if current.status == "QUEUED":
@@ -9506,7 +9527,7 @@ class CombatSkillKitDesignerApplication:
                     expected_revision=current.revision,
                     status="FAILED",
                     stage_status=stage_status,
-                    error=queued.error,
+                    error=copy.deepcopy(previous_error),
                     resume_count=max(0, queued.resume_count - 1),
                 )
 
