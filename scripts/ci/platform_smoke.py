@@ -13,13 +13,13 @@ from pathlib import Path
 from typing import Any
 
 from fastapi.testclient import TestClient
-from web.services.character_skill_design import CharacterSkillDesignApplication
-from web.services.skill_playground import SkillPlaygroundApplication
 
 from persistence import PersistenceUnitOfWork
 from runtime_paths import resolve_app_data_directory
 from web.app import create_app
 from web.schemas.character_skill import CharacterSkillDesignRequestDTO
+from web.services.character_skill_design import CharacterSkillDesignApplication
+from web.services.skill_playground import SkillPlaygroundApplication
 
 
 def _unified_cli_command() -> list[str]:
