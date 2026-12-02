@@ -60,3 +60,4 @@ Read this page, [[00-overview]], and [[roadmap\current]] before substantial work
 - [《沿街》六属性反应系统 V1.1](../docs/along_street_elemental_reaction_design_v1_1.md) — 六种反应提案、十个确定性场景及隔离实验；不写入 confirmed_rules 或生产 Runtime，待人工评审。
 - [正式战斗规则决策清单](../docs/along_street_combat_formal_rules_decision_queue.md) — 按 P0–P4 整理待决策契约、Runtime 缺口与数值待定项；不是审批记录。
 - [[architecture\combat-design-registry]] — the combat-design Source of Truth, experiment-status boundary, and opt-in Agent retrieval seam.
+- [[architecture\combat-generation-diagnostics]] — the pure, bounded failure-category and validated field-path projection used by Combat generation responses.
