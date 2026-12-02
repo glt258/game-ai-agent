@@ -5022,6 +5022,8 @@ class CombatSkillKitDesignerApplication:
             run_id,
             provider,
             start_stage=start_stage,
+            worker=self._run_staged_generation,
+            on_completed=self._generation_worker_completed,
         )
 
     def _generation_worker_completed(self, run_id: str, future: Future[None]) -> None:
@@ -5049,8 +5051,6 @@ class CombatSkillKitDesignerApplication:
             )
             provider_attempt_id = _latest_generation_stage_attempt_id(current, stage)
             if current.status not in _TERMINAL_GENERATION_STATUSES:
-            worker=self._run_staged_generation,
-            on_completed=self._generation_worker_completed,
                 try:
                     self._persist_run_failure(
                         run_id,
