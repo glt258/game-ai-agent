@@ -12,9 +12,9 @@ WHY 独立模块
    127.0.0.1，诱导本机浏览器发起请求。此时 `client.host` 确实是回环，但
    `Host` header 会是攻击者域名。仅检查 client.host 不足以防御（这正是
    第三阶段发现的 `live_acceptance` 与 `combat_designer` 守卫强度差异）。
-3. **不信任外部转发头**：`X-Forwarded-For` / `X-Real-IP` 由客户端任意伪造，
-   绝不能作为来源判断依据。若将来确有反向代理需求，应显式配置可信代理列表，
-   而不是默认采信这些头。
+3. **只信任明确列出的转发 Host 代理**：`X-Forwarded-For` / `X-Real-IP` 由客户端
+   任意伪造，绝不能作为来源判断依据。只接受来自本机 Next.js Studio 代理地址
+   （`127.0.0.1`、`::1`）且其 Host 仍通过本机白名单的转发值；其他代理来源拒绝。
 4. **不依赖 CORS**：CORS 只约束浏览器，非浏览器客户端完全不受其影响，
    不能承担访问控制职责。
 """
@@ -30,6 +30,9 @@ from .errors import WebApplicationError
 
 # 允许的本机主机名。INVARIANT: 列表必须保守——任何域名都不应进入。
 _LOCAL_HOST_NAMES = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
+# The local Studio's Next.js API rewrite runs on loopback and forwards the
+# browser Host to FastAPI. No remote or LAN proxy is trusted.
+_TRUSTED_LOCAL_STUDIO_PROXY_CLIENTS = frozenset({"127.0.0.1", "::1"})
 
 
 def _classify_client_host(host: str | None) -> str:
@@ -103,12 +106,31 @@ def _is_safe_host_header(host_header: str | None) -> bool:
     用户通过 hosts 或 mDNS 用于访问本机服务；它们不是域名，无法被公网
     解析，不构成 DNS rebinding 载体。
     """
-    if not host_header:
+    if (
+        not host_header
+        or len(host_header) > 260
+        or any(character.isspace() or ord(character) < 33 for character in host_header)
+        or any(character in host_header for character in "/?#@")
+    ):
         return False
 
-    hostname = _split_hostname(host_header)
-    if not hostname:
-        # 畸形 Host（未闭合 IPv6 括号、':' 开头等）：fail-closed。
+    try:
+        authority = urlsplit(f"//{host_header}")
+        hostname = authority.hostname
+        port = authority.port
+    except ValueError:
+        # 畸形 Host（未闭合 IPv6 括号、无效端口等）：fail-closed。
+        return False
+    if (
+        not hostname
+        or authority.path
+        or authority.query
+        or authority.fragment
+        or authority.username
+        or authority.password
+        or port == 0
+        or host_header.endswith(":")
+    ):
         return False
 
     normalized = hostname.lower().rstrip(".")  # 去掉 FQDN 尾点
@@ -150,8 +172,8 @@ def require_loopback_request(request: Request) -> None:
     会默认受保护，不需要逐一复制守卫——这解决了原有「逐端点手写守卫导致
     覆盖不全」的问题。
 
-    INVARIANT: fail-closed。只有 `client.host` 能被解析为回环 IP 时请求才
-    继续；external 与 unknown（缺失、非 IP、畸形）一律 403。
+    INVARIANT: fail-closed。只有 `client.host` 可解析为回环 IP、实际 Host
+    通过本机白名单，且没有未受信任的转发 Host 时请求才继续；否则返回 403。
     """
     client = request.client
     client_host = client.host if client is not None else None
@@ -178,16 +200,23 @@ def require_loopback_request(request: Request) -> None:
 
     # INVARIANT: client.host 回环不足以证明请求来自本机浏览器。
     # WHY DNS rebinding：攻击者把恶意域名解析到 127.0.0.1，诱导本机浏览器
-    # 发起请求。此时 client.host 确实是回环，但 Host header 是攻击者域名。
-    # 因此当 Host 明确指向**外部域名**时拒绝。
+    # 发起请求。此时 client.host 确实是回环，但 Host header 仍是攻击者域名。
+    # 因此实际 Host 必须通过本机白名单；自定义 curl Host 和本机 hosts 别名由
+    # 白名单策略处理，不采信未经配置的转发头。
     #
-    # NOTE: 不能用「Host 必须是本机名」的白名单方式，因为：
-    #   - 非浏览器客户端（curl/httpie）可自定义 Host；
-    #   - 用户可能通过 hosts 别名访问本机服务。
-    # 真正的攻击特征是「回环客户端 + 非本机域名 Host」，只针对该组合拦截，
-    # 避免误伤合法本地访问。
+    # INVARIANT: 缺失、畸形、外部域名及无法证明为本机的 Host 均 fail-closed。
+    # 转发 Host 只来自显式列出的 loopback Studio 代理，并且必须自身也是本机 Host；
+    # 它不会替代实际 Host，Origin 仍由调用方独立验证。
     host_header = request.headers.get("host")
-    if host_header and _looks_like_external_domain(host_header):
+    if _contains_untrusted_forwarded_host(request.headers, client_host):
+        raise WebApplicationError(
+            "COMBAT_SKILLKIT_DIAGNOSTIC_LOCAL_ONLY",
+            "诊断副本只能通过本机 Web Studio 管理。",
+            status_code=403,
+            stage="generation_diagnostics",
+            retryable=False,
+        )
+    if not _is_safe_host_header(host_header):
         raise WebApplicationError(
             "COMBAT_SKILLKIT_DIAGNOSTIC_LOCAL_ONLY",
             "诊断副本只能通过本机 Web Studio 管理。",
@@ -197,5 +226,74 @@ def require_loopback_request(request: Request) -> None:
         )
 
 
-__all__ = ["require_loopback_request"]
+def _contains_untrusted_forwarded_host(headers, client_host: str | None) -> bool:
+    """Accept local forwarded Hosts only from the explicitly trusted Studio proxy."""
+
+    forwarded_hosts: list[str] = []
+    x_forwarded_host = headers.get("x-forwarded-host")
+    if x_forwarded_host is not None:
+        forwarded_hosts.extend(value.strip() for value in x_forwarded_host.split(","))
+    forwarded = headers.get("forwarded")
+    if forwarded:
+        for element in forwarded.split(","):
+            for parameter in element.split(";"):
+                name, separator, value = parameter.partition("=")
+                if name.strip().lower() == "host" and separator:
+                    forwarded_hosts.append(value.strip().strip('"'))
+    if not forwarded_hosts:
+        return False
+    return (
+        client_host not in _TRUSTED_LOCAL_STUDIO_PROXY_CLIENTS
+        or any(not _is_safe_host_header(host) for host in forwarded_hosts)
+    )
+
+
+def _is_loopback_origin(origin: str) -> bool:
+    """Validate a serialized browser Origin independently from the Host header."""
+
+    try:
+        parsed = urlsplit(origin)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return False
+    if (
+        parsed.scheme.lower() not in {"http", "https"}
+        or hostname is None
+        or parsed.path not in {"", "/"}
+        or parsed.query
+        or parsed.fragment
+        or parsed.username
+        or parsed.password
+        or "@" in parsed.netloc
+        or port == 0
+    ):
+        return False
+    if hostname.lower() == "localhost":
+        return True
+    return _classify_client_host(hostname) == "loopback"
+
+
+def require_local_studio_request(request: Request) -> None:
+    """Protect local Studio APIs with loopback, Host and optional Origin checks.
+
+    Browser state-changing APIs require JSON bodies, so cross-site form submits
+    fail request validation and cross-origin JSON requests require a successful
+    CORS preflight. When a browser sends Origin, reject it unless it is a local
+    Studio origin. Non-browser local clients may omit Origin.
+    """
+
+    require_loopback_request(request)
+    origin = request.headers.get("origin")
+    if origin is not None and not _is_loopback_origin(origin):
+        raise WebApplicationError(
+            "COMBAT_SKILLKIT_DIAGNOSTIC_LOCAL_ONLY",
+            "本机 Studio API 只接受本机浏览器 Origin。",
+            status_code=403,
+            stage="generation_diagnostics",
+            retryable=False,
+        )
+
+
+__all__ = ["require_local_studio_request", "require_loopback_request"]
 

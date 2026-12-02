@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 
 from ..errors import WebApplicationError
-from ..local_access import require_loopback_request
+from ..local_access import require_local_studio_request
 from ..services.combat_design_guide import read_combat_design_guide
 from ..services.combat_designer import CombatSkillKitDesignerApplication
 
@@ -19,7 +19,7 @@ from ..services.combat_designer import CombatSkillKitDesignerApplication
 router = APIRouter(
     prefix="/combat-designer",
     tags=["combat-designer"],
-    dependencies=[Depends(require_loopback_request)],
+    dependencies=[Depends(require_local_studio_request)],
 )
 
 

@@ -136,12 +136,18 @@ def main() -> int:
             database_path=database_path,
             generation_mode="offline",
         )
-        with TestClient(app) as client:
+        studio_origin = "http://127.0.0.1:3000"
+        with TestClient(
+            app,
+            base_url="http://127.0.0.1",
+            client=("127.0.0.1", 50000),
+        ) as client:
             _expect(client.get("/api/system/health"), 200, "health")
             _expect(client.get("/openapi.json"), 200, "OpenAPI")
             generated = _expect(
                 client.post(
                     "/api/characters/generate",
+                    headers={"Origin": studio_origin},
                     json={
                         "brief": "Design a support character.",
                         "combat_role_profile": {"primary_role": "support", "secondary_roles": []},
@@ -195,7 +201,11 @@ def main() -> int:
                 raise RuntimeError("platform smoke did not bootstrap schema v11")
 
         reopened_app = create_app(database_path=database_path, generation_mode="offline")
-        with TestClient(reopened_app) as client:
+        with TestClient(
+            reopened_app,
+            base_url="http://127.0.0.1",
+            client=("127.0.0.1", 50000),
+        ) as client:
             opened = _expect(
                 client.get(f"/api/saved-characters/{saved['character_id']}"),
                 200,

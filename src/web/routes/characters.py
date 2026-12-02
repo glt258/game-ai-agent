@@ -3,9 +3,10 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 
 from ..errors import WebApplicationError, map_persistence_exception
+from ..local_access import require_local_studio_request
 from ..mappers.character_generation import (
     to_character_draft_proposal_validation_response,
     to_character_generation_response,
@@ -100,6 +101,7 @@ def _status(snapshot: LiveJobSnapshot) -> LiveJobStatusDTO:
 @router.post(
     "/generate",
     response_model=CharacterGenerationResponseDTO | CharacterGenerationProposalResponseDTO,
+    dependencies=[Depends(require_local_studio_request)],
     responses={
         422: {"model": ErrorResponseDTO},
         500: {"model": ErrorResponseDTO},
@@ -120,6 +122,7 @@ def generate(
     "/generate/jobs",
     response_model=LiveJobAcceptedDTO,
     status_code=202,
+    dependencies=[Depends(require_local_studio_request)],
     responses={
         422: {"model": ErrorResponseDTO},
         429: {"model": ErrorResponseDTO},
@@ -216,6 +219,7 @@ def update_saved_proposal(
     "/proposals/{proposal_id}/edit-suggestions/jobs",
     response_model=LiveJobAcceptedDTO,
     status_code=202,
+    dependencies=[Depends(require_local_studio_request)],
     responses={
         404: {"model": ErrorResponseDTO},
         409: {"model": ErrorResponseDTO},

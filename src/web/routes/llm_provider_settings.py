@@ -6,6 +6,7 @@ from urllib.parse import urlparse
 from fastapi import APIRouter, Request
 
 from ..errors import WebApplicationError
+from ..local_access import require_loopback_request
 from ..schemas.llm_provider_settings import (
     LLMProviderConnectionTestRequestDTO,
     LLMProviderConnectionTestResponseDTO,
@@ -25,29 +26,51 @@ def _service(request: Request) -> LLMProviderSettingsService:
 
 
 def _require_local_browser_request(request: Request) -> None:
-    client_host = request.client.host if request.client is not None else ""
     try:
-        is_loopback = ipaddress.ip_address(client_host).is_loopback
-    except ValueError:
-        is_loopback = False
-    if not is_loopback:
+        require_loopback_request(request)
+    except WebApplicationError as error:
         raise WebApplicationError(
             "LLM_SETTINGS_LOCAL_ONLY",
-            "模型设置仅允许从本机 Studio 访问。",
+            "模型设置仅允许通过本机 Host 和本机连接访问。",
             status_code=403,
             stage="provider_settings",
             retryable=False,
             details={},
-        )
+        ) from error
 
     origin = request.headers.get("origin")
     if origin is None:
+        if request.method.upper() in {"POST", "PUT", "PATCH", "DELETE"}:
+            raise WebApplicationError(
+                "LLM_SETTINGS_ORIGIN_REQUIRED",
+                "模型设置的状态变更请求必须携带本机 Studio Origin。",
+                status_code=403,
+                stage="provider_settings",
+                retryable=False,
+                details={},
+            )
         return
-    parsed = urlparse(origin)
+    try:
+        parsed = urlparse(origin)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        hostname = None
+        port = 0
     if (
-        parsed.scheme not in {"http", "https"}
-        or parsed.hostname is None
-        or parsed.hostname.lower() not in {"localhost", "127.0.0.1", "::1"}
+        parsed.scheme.lower() not in {"http", "https"}
+        or hostname is None
+        or parsed.path not in {"", "/"}
+        or parsed.query
+        or parsed.fragment
+        or parsed.username
+        or parsed.password
+        or "@" in parsed.netloc
+        or port == 0
+        or (
+            hostname.lower() not in {"localhost", "127.0.0.1", "::1"}
+            and not _is_loopback_address(hostname)
+        )
     ):
         raise WebApplicationError(
             "LLM_SETTINGS_ORIGIN_REJECTED",
@@ -57,6 +80,13 @@ def _require_local_browser_request(request: Request) -> None:
             retryable=False,
             details={},
         )
+
+
+def _is_loopback_address(hostname: str) -> bool:
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
 
 
 def _raise_settings_error(error: LLMProviderSettingsError) -> None:
