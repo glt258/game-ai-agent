@@ -3738,6 +3738,35 @@ def test_unhandled_generation_future_exception_converges_run_to_failed(tmp_path,
     assert provider.requests == []
 
 
+def test_worker_submission_failure_releases_capacity_and_fails_run(tmp_path, monkeypatch) -> None:
+    provider = FakeProvider([])
+    service, _adapter = _service(tmp_path, provider)
+
+    def fail_submission(*_args, **_kwargs):
+        raise ValueError("injected submission failure")
+
+    monkeypatch.setattr(service, "_submit_generation_worker", fail_submission)
+    with pytest.raises(WebApplicationError) as error:
+        service.start_ai_generation({
+            "character_id": CHARACTER_ID,
+            "brief": BRIEF,
+            "scope": ["all"],
+        })
+
+    assert error.value.code == "COMBAT_SKILLKIT_WORKER_UNAVAILABLE"
+    assert error.value.details["exception_type"] == "ValueError"
+    assert "injected submission failure" not in str(error.value)
+    with PersistenceUnitOfWork(service.database_path) as unit:
+        records = unit.combat_skillkit_generation_runs.list_for_character(CHARACTER_ID)
+    assert len(records) == 1
+    failed = service.get_ai_generation_run(records[0].run_id)
+    assert failed["status"] == "FAILED"
+    assert failed["error"]["reason_code"] == "GENERATION_WORKER_SUBMISSION_FAILED"
+    assert provider.requests == []
+    assert service._generation_capacity.acquire(blocking=False)
+    service._generation_capacity.release()
+
+
 def test_terminal_state_write_failure_has_redacted_independent_record(tmp_path, monkeypatch) -> None:
     import web.services.combat_designer as combat_designer_module
 
@@ -4166,6 +4195,43 @@ def test_offline_replay_accepts_saved_authoring_ir_v1_and_merges_only_missing_sl
     assert "skills.basic_attack" not in [item["field_path"] for item in draft_after["validation"]["issues"]]
     assert adapter.get_character(CHARACTER_ID).kit == formal_before
     assert provider.requests == []
+
+
+def test_resume_configuration_failure_restores_original_error(tmp_path, monkeypatch) -> None:
+    fake_provider = FakeProvider([])
+    service, _adapter = _service(tmp_path, fake_provider)
+    run_id = "resume-provider-configuration-failure"
+    _seed_failed_stage_b_run(
+        service,
+        run_id,
+        _authoring_ir_v1_payload(),
+        save_artifact=False,
+        save_draft=False,
+    )
+    original_error = service.get_ai_generation_run(run_id)["error"]
+
+    def unavailable_provider():
+        raise WebApplicationError(
+            "LLM_PROVIDER_UNCONFIGURED",
+            "合成测试中的 Provider 不可用。",
+            status_code=503,
+            stage="ai_configuration",
+            retryable=False,
+        )
+
+    monkeypatch.setattr(service, "_provider_configuration", unavailable_provider)
+    with pytest.raises(WebApplicationError) as error:
+        service.resume_ai_generation_run(run_id)
+    assert error.value.code == "LLM_PROVIDER_UNCONFIGURED"
+
+    restored = service.get_ai_generation_run(run_id)
+    assert restored["status"] == "FAILED"
+    assert restored["resume_count"] == 0
+    assert restored["error"] == original_error
+    assert any(item.get("attempt_kind") == "RESUME_SOURCE_FAILURE" for item in restored["audits"])
+    assert fake_provider.requests == []
+    assert service._generation_capacity.acquire(blocking=False)
+    service._generation_capacity.release()
 
 
 def test_resume_stage_b_uses_saved_core_without_repeating_stage_a(tmp_path) -> None:
