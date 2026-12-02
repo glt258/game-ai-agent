@@ -25,7 +25,7 @@ sources: ["src/web/services/llm_provider_settings.py", "src/web/local_access.py"
 
 - Provider settings reads, writes, key deletion, and connection tests require a loopback client and an accepted local Host. State-changing settings requests also require a local browser Origin.
 - Character generation, Combat Designer, and opt-in Live Acceptance routes use loopback and Host checks. A supplied Origin must also be local. JSON request bodies plus the configured CORS preflight boundary protect browser state changes.
-- Host and Origin are checked independently: Host protects against DNS rebinding; Origin protects browser request source. The local Studio has no configured trusted reverse proxy, so `X-Forwarded-Host` and `Forwarded: host=...` are rejected rather than trusted.
+- Host and Origin are checked independently: Host protects against DNS rebinding; Origin protects browser request source. Only the explicitly listed loopback Next.js Studio proxy (`127.0.0.1`, `::1`) may supply a forwarded Host, and that value must also pass the local Host allowlist. Remote or LAN proxy addresses are not trusted.
 - The connection-test HTTP client and production OpenAI-compatible client do not follow redirects. Cross-Origin redirect responses therefore cannot cause a second authenticated request.
 - Provider errors and diagnostic responses expose fixed safe messages and metadata, not API keys, Authorization headers, or upstream response bodies.
 

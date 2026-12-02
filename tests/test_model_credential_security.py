@@ -366,6 +366,26 @@ def test_provider_settings_reject_untrusted_host_and_forwarded_host(tmp_path, he
     assert response.json()["error"]["code"] == "LLM_SETTINGS_LOCAL_ONLY"
 
 
+@pytest.mark.parametrize(
+    "forwarded_header",
+    [
+        {"X-Forwarded-Host": "127.0.0.1:3000"},
+        {"Forwarded": "for=127.0.0.1;host=localhost:3000"},
+    ],
+)
+def test_provider_settings_accepts_local_host_from_the_trusted_studio_proxy(
+    tmp_path, forwarded_header
+):
+    service, _requests = _service(tmp_path)
+    response = _client(tmp_path, service).get(
+        "/api/settings/llm",
+        headers={**forwarded_header, "Origin": "http://127.0.0.1:3000"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["configuration_status"] == "needs_configuration"
+
+
 def test_provider_settings_reject_cross_site_origin_and_missing_mutation_origin(tmp_path):
     service, requests = _service(tmp_path)
     client = _client(tmp_path, service)

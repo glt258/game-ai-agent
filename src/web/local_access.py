@@ -12,10 +12,9 @@ WHY 独立模块
    127.0.0.1，诱导本机浏览器发起请求。此时 `client.host` 确实是回环，但
    `Host` header 会是攻击者域名。仅检查 client.host 不足以防御（这正是
    第三阶段发现的 `live_acceptance` 与 `combat_designer` 守卫强度差异）。
-3. **不信任外部转发头**：`X-Forwarded-For` / `X-Real-IP` 由客户端任意伪造，
-   绝不能作为来源判断依据。当前没有配置可信反向代理，因此出现
-   `X-Forwarded-Host` 或 `Forwarded: host=...` 时拒绝请求；以后若确需代理，
-   必须显式配置可信代理来源后再接受其转发 Host。
+3. **只信任明确列出的转发 Host 代理**：`X-Forwarded-For` / `X-Real-IP` 由客户端
+   任意伪造，绝不能作为来源判断依据。只接受来自本机 Next.js Studio 代理地址
+   （`127.0.0.1`、`::1`）且其 Host 仍通过本机白名单的转发值；其他代理来源拒绝。
 4. **不依赖 CORS**：CORS 只约束浏览器，非浏览器客户端完全不受其影响，
    不能承担访问控制职责。
 """
@@ -31,6 +30,9 @@ from .errors import WebApplicationError
 
 # 允许的本机主机名。INVARIANT: 列表必须保守——任何域名都不应进入。
 _LOCAL_HOST_NAMES = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
+# The local Studio's Next.js API rewrite runs on loopback and forwards the
+# browser Host to FastAPI. No remote or LAN proxy is trusted.
+_TRUSTED_LOCAL_STUDIO_PROXY_CLIENTS = frozenset({"127.0.0.1", "::1"})
 
 
 def _classify_client_host(host: str | None) -> str:
@@ -203,12 +205,18 @@ def require_loopback_request(request: Request) -> None:
     # 白名单策略处理，不采信未经配置的转发头。
     #
     # INVARIANT: 缺失、畸形、外部域名及无法证明为本机的 Host 均 fail-closed。
-    # 当前没有配置可信反向代理，因此转发 Host 不能替代实际 Host，也不能被忽略后
-    # 继续放行，以免代理把外部 Host 改写成本机 Host 后绕过 DNS rebinding 防护。
+    # 转发 Host 只来自显式列出的 loopback Studio 代理，并且必须自身也是本机 Host；
+    # 它不会替代实际 Host，Origin 仍由调用方独立验证。
     host_header = request.headers.get("host")
-    if _contains_untrusted_forwarded_host(request.headers) or not _is_safe_host_header(
-        host_header
-    ):
+    if _contains_untrusted_forwarded_host(request.headers, client_host):
+        raise WebApplicationError(
+            "COMBAT_SKILLKIT_DIAGNOSTIC_LOCAL_ONLY",
+            "诊断副本只能通过本机 Web Studio 管理。",
+            status_code=403,
+            stage="generation_diagnostics",
+            retryable=False,
+        )
+    if not _is_safe_host_header(host_header):
         raise WebApplicationError(
             "COMBAT_SKILLKIT_DIAGNOSTIC_LOCAL_ONLY",
             "诊断副本只能通过本机 Web Studio 管理。",
@@ -218,18 +226,25 @@ def require_loopback_request(request: Request) -> None:
         )
 
 
-def _contains_untrusted_forwarded_host(headers) -> bool:
-    """Reject Host forwarding because the Studio has no configured trusted proxy."""
+def _contains_untrusted_forwarded_host(headers, client_host: str | None) -> bool:
+    """Accept local forwarded Hosts only from the explicitly trusted Studio proxy."""
 
-    if headers.get("x-forwarded-host") is not None:
-        return True
+    forwarded_hosts: list[str] = []
+    x_forwarded_host = headers.get("x-forwarded-host")
+    if x_forwarded_host is not None:
+        forwarded_hosts.extend(value.strip() for value in x_forwarded_host.split(","))
     forwarded = headers.get("forwarded")
-    if not forwarded:
+    if forwarded:
+        for element in forwarded.split(","):
+            for parameter in element.split(";"):
+                name, separator, value = parameter.partition("=")
+                if name.strip().lower() == "host" and separator:
+                    forwarded_hosts.append(value.strip().strip('"'))
+    if not forwarded_hosts:
         return False
-    return any(
-        parameter.partition("=")[0].strip().lower() == "host"
-        for element in forwarded.split(",")
-        for parameter in element.split(";")
+    return (
+        client_host not in _TRUSTED_LOCAL_STUDIO_PROXY_CLIENTS
+        or any(not _is_safe_host_header(host) for host in forwarded_hosts)
     )
 
 
