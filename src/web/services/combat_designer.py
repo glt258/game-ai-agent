@@ -14,12 +14,11 @@ import sqlite3
 import traceback
 import unicodedata
 from collections.abc import Callable, Mapping
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from threading import BoundedSemaphore
 from time import sleep
 from types import SimpleNamespace
 from typing import Any
@@ -238,13 +237,32 @@ from persistence.errors import (
 from runtime_paths import resolve_app_data_directory
 
 from ..errors import WebApplicationError, model_invocations_from_error
-from .character_profile_documents import LocalCharacterProfileGuide, profile_text_relevance
+from .character_profile_documents import LocalCharacterProfileGuide
 from .combat_generation_diagnostics import (
     _GENERATION_PROVIDER_FAILURE_MESSAGES,
     _generation_failure_category,
     _generation_failure_issues,
     _generation_failure_stage_label,
 )
+from .combat_generation_request import (
+    _AUTHORING_BRIDGE_SCHEMA_VERSION,
+    _AUTHORING_BRIDGE_SCOPE_KEY,
+    _CONTEXT_BUDGET_METADATA_KEY,
+    _CURRENT_AUTHORING_DRAFT_SNAPSHOT_KEY,
+    _MAX_BRIEF_CHARACTERS,
+    _PRIVATE_PROFILE_DOCUMENT_KEY,
+    _PROFILE_CONTEXT_METADATA_KEY,
+    _SAFE_CHARACTER_ID,
+    _V6_UNIFIED_GENERATION_CONTRACT,
+    CombatGenerationRequestPreparer,
+    _character_profile_version,
+    _compact_character_context,
+    _compact_character_context_with_diagnostics,
+    _content_sha256,
+    _has_context_value,
+    _request_error,
+)
+from .combat_generation_scheduler import ACTIVE_GENERATION_WORKERS, CombatGenerationScheduler
 from .combat_world import CombatWorldError, LocalCombatWorldAdapter
 from .llm_provider_settings import LLMProviderSettingsError
 from .stage_response_artifacts import (
@@ -256,7 +274,6 @@ _KNOWN_PROFESSIONS = frozenset(COMBAT_SKILLKIT_PROFESSIONS)
 _KNOWN_ELEMENTS = frozenset(COMBAT_SKILLKIT_ELEMENTS)
 _TEAM_ROLE_VALUES = frozenset(COMBAT_SKILLKIT_ROLE_LABELS)
 _TEAM_ROLE_ALIASES = {"axis_support": "support"}
-_SAFE_CHARACTER_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$")
 _SKILL_SLOT_LABELS = {
     "basic_attack": "普通攻击",
     "passive": "被动",
@@ -264,24 +281,13 @@ _SKILL_SLOT_LABELS = {
     "q": "Q",
     "support": "Support",
 }
-_MAX_BRIEF_CHARACTERS = 12_000
-_MAX_COMPACT_CONTEXT_BYTES = 16_000
-_MAX_COMPACT_CONTEXT_SECTION_BYTES = 3_000
-_CONTEXT_BUDGET_METADATA_KEY = "_combat_designer_context_budget"
-_PROFILE_CONTEXT_METADATA_KEY = "_combat_designer_profile_version"
-_PRIVATE_PROFILE_DOCUMENT_KEY = "_combat_designer_private_profile_document"
-_CURRENT_AUTHORING_DRAFT_SNAPSHOT_KEY = "_combat_designer_current_authoring_draft"
-_AUTHORING_BRIDGE_SCOPE_KEY = "_combat_designer_legacy_v6_bridge"
-_AUTHORING_BRIDGE_SCHEMA_VERSION = "legacy_to_v6_authoring_bridge/1.0"
 _SCENARIO_MECHANIC_EVENT_TYPES = frozenset({
     "resource_changed",
     "state_changed",
     "object_invalidated",
 })
-_ACTIVE_GENERATION_WORKERS = 2
 _STAGED_PIPELINE_VERSION = 5
 _V6_PIPELINE_VERSION = 6
-_V6_UNIFIED_GENERATION_CONTRACT = "combat_designer_v6_unified"
 _V6_STAGE_B_ONLY_SCOPE = "v6_stage_b_only"
 _V6_STAGE_B_PRO_EXPERIMENT_SCOPE = "v6_stage_b_deepseek_v4_pro_experiment"
 _V6_DESIGN_FIRST_SCOPE = "v6_design_first_markdown_v1"
@@ -1275,34 +1281,6 @@ def _uses_integrated_numeric_design(run: Any) -> bool:
         run.pipeline_version == _STAGED_PIPELINE_VERSION
         and _PRODUCT_WORKBENCH_SCOPE not in run.scope
     ) or _is_v6_unified_run(run)
-
-
-_CANON_CONTEXT_KEYS = (
-    "summary",
-    "identity",
-    "basic_profile",
-    "weapon_design",
-    "personality",
-    "life",
-    "ability",
-    "gameplay",
-    "social_identity",
-    "combat_context",
-    "agent_profile",
-    "narrative",
-    "relationships",
-    "interests",
-    "speech_style",
-    "communication_style",
-    "emotional_expression",
-    "aesthetic",
-    "canon_constraints",
-    "character_hook",
-    "motivation",
-    "history",
-    "official_contact",
-    "office_entry",
-)
 
 
 def _authoring_numeric_proposal_is_applied(audit: Mapping[str, Any], draft_payload: Mapping[str, Any]) -> bool:
@@ -2451,16 +2429,22 @@ class CombatSkillKitDesignerApplication:
         self.mechanic_exploration_policy = mechanic_exploration_policy
         self.model_factory = model_factory
         self.response_artifact_store = response_artifact_store
-        self._generation_executor = ThreadPoolExecutor(
-            max_workers=_ACTIVE_GENERATION_WORKERS,
-            thread_name_prefix="combat-skillkit-generation",
+        self._generation_scheduler = CombatGenerationScheduler(
+            max_workers=ACTIVE_GENERATION_WORKERS,
         )
-        self._generation_capacity = BoundedSemaphore(_ACTIVE_GENERATION_WORKERS)
+        self._generation_request_preparer = CombatGenerationRequestPreparer(
+            world=self.world,
+            read_private_profile_document=self._read_private_profile_document,
+            load_authoring_draft_snapshot=self._load_authoring_draft_generation_snapshot,
+            validate_kit=_validate_kit,
+            conflict_error=_conflict_error,
+            world_error=_world_error,
+        )
 
     def shutdown(self) -> None:
         """Stop accepting new runs without hiding in-flight provider uncertainty."""
 
-        self._generation_executor.shutdown(wait=False, cancel_futures=False)
+        self._generation_scheduler.shutdown()
 
     def recover_after_restart(self) -> int:
         """Mark tasks owned by the previous local service process as uncertain."""
@@ -2520,7 +2504,7 @@ class CombatSkillKitDesignerApplication:
             if is_pro_experiment
             else self._provider_configuration()
         )
-        if not self._generation_capacity.acquire(blocking=False):
+        if not self._generation_scheduler.try_reserve():
             raise WebApplicationError(
                 "COMBAT_SKILLKIT_GENERATION_CAPACITY_REACHED",
                 "当前已有两项技能组生成任务正在执行；请等待任务结束后再提交。",
@@ -2648,7 +2632,7 @@ class CombatSkillKitDesignerApplication:
                         stage_status=stage_status,
                     )
         except sqlite3.IntegrityError as error:
-            self._generation_capacity.release()
+            self._generation_scheduler.release_reservation()
             if "one_active_combat_skillkit_run_per_character" in str(error) or "UNIQUE constraint failed" in str(error):
                 raise _conflict_error("该角色已有一项生成任务正在执行，请先等待或取消现有任务。") from None
             raise WebApplicationError(
@@ -2660,13 +2644,13 @@ class CombatSkillKitDesignerApplication:
                 details={"reason_code": "RUN_CREATE_FAILED"},
             ) from None
         except Exception:
-            self._generation_capacity.release()
+            self._generation_scheduler.release_reservation()
             raise
 
         try:
             self._submit_generation_worker(run_id, provider, start_stage=start_stage)
         except RuntimeError:
-            self._generation_capacity.release()
+            self._generation_scheduler.release_reservation()
             self._mark_run_failed_before_provider(
                 run_id,
                 stage=start_stage,
@@ -2676,7 +2660,7 @@ class CombatSkillKitDesignerApplication:
             with PersistenceUnitOfWork(self.database_path) as unit:
                 record = unit.combat_skillkit_generation_runs.get(run_id)
         except Exception as error:
-            self._generation_capacity.release()
+            self._generation_scheduler.release_reservation()
             self._mark_run_failed_before_provider(
                 run_id,
                 stage=start_stage,
@@ -3516,7 +3500,7 @@ class CombatSkillKitDesignerApplication:
     def resume_ai_generation_run(self, run_id: str) -> dict[str, Any]:
         """Explicitly retry only the failed stage; never replay a paid earlier stage."""
 
-        if not self._generation_capacity.acquire(blocking=False):
+        if not self._generation_scheduler.try_reserve():
             raise WebApplicationError(
                 "COMBAT_SKILLKIT_GENERATION_CAPACITY_REACHED",
                 "当前已有两项技能组生成任务正在执行；请等待任务结束后再恢复。",
@@ -3605,10 +3589,10 @@ class CombatSkillKitDesignerApplication:
                     resume_count=record.resume_count + 1,
                 )
         except sqlite3.IntegrityError:
-            self._generation_capacity.release()
+            self._generation_scheduler.release_reservation()
             raise _conflict_error("该角色已有一项生成任务正在执行，不能同时恢复。") from None
         except Exception:
-            self._generation_capacity.release()
+            self._generation_scheduler.release_reservation()
             raise
 
         try:
@@ -3629,11 +3613,11 @@ class CombatSkillKitDesignerApplication:
                     )
             self._submit_generation_worker(run_id, provider, start_stage=start_stage)
         except WebApplicationError:
-            self._generation_capacity.release()
+            self._generation_scheduler.release_reservation()
             self._restore_resume_failure(queued, previous_error=previous_error)
             raise
         except RuntimeError:
-            self._generation_capacity.release()
+            self._generation_scheduler.release_reservation()
             self._restore_resume_failure(queued, previous_error=previous_error)
             raise WebApplicationError(
                 "COMBAT_SKILLKIT_WORKER_UNAVAILABLE",
@@ -3643,7 +3627,7 @@ class CombatSkillKitDesignerApplication:
                 retryable=False,
             ) from None
         except Exception:
-            self._generation_capacity.release()
+            self._generation_scheduler.release_reservation()
             self._restore_resume_failure(queued, previous_error=previous_error)
             raise
         with PersistenceUnitOfWork(self.database_path) as unit:
@@ -3890,7 +3874,7 @@ class CombatSkillKitDesignerApplication:
                 stage="generation_diagnostics",
                 retryable=False,
             )
-        if not self._generation_capacity.acquire(blocking=False):
+        if not self._generation_scheduler.try_reserve():
             raise WebApplicationError(
                 "COMBAT_SKILLKIT_GENERATION_CAPACITY_REACHED",
                 "当前已有两项技能组生成任务正在执行；请等待任务结束后再重放。",
@@ -3952,13 +3936,13 @@ class CombatSkillKitDesignerApplication:
                 standard_growth_curve=(standard_curve if isinstance(standard_curve, dict) else None),
             )
         except StageResponseArtifactError as error:
-            self._generation_capacity.release()
+            self._generation_scheduler.release_reservation()
             self._record_artifact_replay_failure(run_id, error.reason_code)
             with PersistenceUnitOfWork(self.database_path) as unit:
                 record = _get_generation_run(unit, run_id)
             return self._generation_run_payload(record)
         except ValidationError as error:
-            self._generation_capacity.release()
+            self._generation_scheduler.release_reservation()
             self._record_artifact_replay_failure(
                 run_id,
                 "STAGE_RESPONSE_SCHEMA_INVALID",
@@ -3968,7 +3952,7 @@ class CombatSkillKitDesignerApplication:
                 record = _get_generation_run(unit, run_id)
             return self._generation_run_payload(record)
         except CreativeIRValidationError as error:
-            self._generation_capacity.release()
+            self._generation_scheduler.release_reservation()
             self._record_artifact_replay_failure(
                 run_id,
                 error.reason_code,
@@ -3979,7 +3963,7 @@ class CombatSkillKitDesignerApplication:
                 record = _get_generation_run(unit, run_id)
             return self._generation_run_payload(record)
         except Exception:
-            self._generation_capacity.release()
+            self._generation_scheduler.release_reservation()
             raise
 
         try:
@@ -4009,7 +3993,7 @@ class CombatSkillKitDesignerApplication:
             try:
                 self._submit_generation_worker(run_id, None, start_stage="compile")
             except RuntimeError:
-                self._generation_capacity.release()
+                self._generation_scheduler.release_reservation()
                 self._mark_run_failed_before_provider(
                     run_id,
                     stage="compile",
@@ -4023,7 +4007,7 @@ class CombatSkillKitDesignerApplication:
                 payload["offline_replay_operations"] = operations
             return payload
         except Exception:
-            self._generation_capacity.release()
+            self._generation_scheduler.release_reservation()
             raise
 
     def get_stage_b_repair_workspace(self, run_id: str) -> dict[str, Any]:
@@ -4555,7 +4539,7 @@ class CombatSkillKitDesignerApplication:
                 retryable=False,
                 details={"field_errors": workspace["validation"].get("field_errors", [])},
             )
-        if not self._generation_capacity.acquire(blocking=False):
+        if not self._generation_scheduler.try_reserve():
             raise WebApplicationError(
                 "COMBAT_SKILLKIT_GENERATION_CAPACITY_REACHED",
                 "当前已有两项技能组生成任务正在执行；请等待任务结束后再应用数值修复。",
@@ -4631,7 +4615,7 @@ class CombatSkillKitDesignerApplication:
             try:
                 self._submit_generation_worker(run_id, None, start_stage="compile")
             except RuntimeError:
-                self._generation_capacity.release()
+                self._generation_scheduler.release_reservation()
                 self._mark_run_failed_before_provider(
                     run_id,
                     stage="compile",
@@ -4642,7 +4626,7 @@ class CombatSkillKitDesignerApplication:
                 result = unit.combat_skillkit_generation_runs.get(run_id)
             return self._generation_run_payload(result)
         except Exception:
-            self._generation_capacity.release()
+            self._generation_scheduler.release_reservation()
             raise
 
     def _load_stage_c_repair_context(self, run_id: str):
@@ -5034,21 +5018,15 @@ class CombatSkillKitDesignerApplication:
         *,
         start_stage: str,
     ) -> Future[None]:
-        future = self._generation_executor.submit(
-            self._run_staged_generation,
+        return self._generation_scheduler.submit_reserved(
             run_id,
             provider,
             start_stage=start_stage,
         )
-        future.add_done_callback(
-            lambda completed: self._generation_worker_completed(run_id, completed)
-        )
-        return future
 
     def _generation_worker_completed(self, run_id: str, future: Future[None]) -> None:
-        """Release capacity and converge only genuinely unhandled worker failures."""
+        """Converge only genuinely unhandled worker failures to terminal evidence."""
 
-        self._generation_capacity.release()
         try:
             worker_error = future.exception()
         except Exception as error:
@@ -5071,6 +5049,8 @@ class CombatSkillKitDesignerApplication:
             )
             provider_attempt_id = _latest_generation_stage_attempt_id(current, stage)
             if current.status not in _TERMINAL_GENERATION_STATUSES:
+            worker=self._run_staged_generation,
+            on_completed=self._generation_worker_completed,
                 try:
                     self._persist_run_failure(
                         run_id,
@@ -5167,150 +5147,9 @@ class CombatSkillKitDesignerApplication:
         })
 
     def _prepare_staged_generation(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        character_id = payload.get("character_id")
-        brief = payload.get("brief")
-        scope = payload.get("scope")
-        workflow_mode = payload.get("workflow_mode", "legacy_full")
-        generation_contract = payload.get("generation_contract")
-        if not isinstance(character_id, str) or not _SAFE_CHARACTER_ID.fullmatch(character_id):
-            raise _request_error("AI 设计需要合法的角色 ID。")
-        if not isinstance(brief, str) or not brief.strip():
-            raise _request_error("AI 设计需要非空需求。")
-        if len(brief) > _MAX_BRIEF_CHARACTERS:
-            raise _request_error("完整技能组需求过长，请压缩到 12,000 个字符以内后再生成。")
-        if scope != ["all"]:
-            raise _request_error("分阶段生成仅接受完整技能组范围。")
-        if not isinstance(workflow_mode, str) or workflow_mode not in {"legacy_full", "product_workbench_vnext"}:
-            raise _request_error("创作流程类型不正确。")
-        if generation_contract is not None and generation_contract != _V6_UNIFIED_GENERATION_CONTRACT:
-            raise _request_error("生成契约版本不正确。")
-        if generation_contract == _V6_UNIFIED_GENERATION_CONTRACT and workflow_mode != "product_workbench_vnext":
-            raise _request_error("V6 统一生成契约必须运行在现有 VNext 创作工作台中。")
-        bridge_request = payload.get("authoring_bridge")
-        bridge_slots: list[str] | None = None
-        if bridge_request is not None:
-            if (
-                generation_contract != _V6_UNIFIED_GENERATION_CONTRACT
-                or workflow_mode != "product_workbench_vnext"
-            ):
-                raise _request_error("历史草稿补全必须使用 V6 统一工作流。")
-            if not isinstance(bridge_request, Mapping):
-                raise _request_error("authoring_bridge 必须是明确的技能范围对象。")
-            raw_bridge_slots = bridge_request.get("allowed_skill_slots")
-            if (
-                not isinstance(raw_bridge_slots, list)
-                or not raw_bridge_slots
-                or any(not isinstance(item, str) for item in raw_bridge_slots)
-                or len(raw_bridge_slots) != len(set(raw_bridge_slots))
-                or set(raw_bridge_slots) - set(ALL_SKILL_SLOTS)
-            ):
-                raise _request_error("历史草稿补全必须明确选择不重复且受支持的技能范围。")
-            bridge_slots = list(raw_bridge_slots)
-        try:
-            world_character = self.world.get_character(character_id)
-            current_kit = world_character.kit
-            character_context = copy.deepcopy(world_character.context)
-            source_fingerprint = world_character.source_fingerprint
-            display_name = world_character.display_name
-        except CombatWorldError as error:
-            supplied_kit = payload.get("current_kit")
-            if not isinstance(supplied_kit, Mapping):
-                raise _world_error(error) from error
-            parsed_kit = _validate_kit(supplied_kit)
-            if (
-                parsed_kit.character_id != character_id
-                or parsed_kit.source_world != "new_character"
-                or not character_id.startswith("combat_candidate_")
-                or "未找到" not in str(error)
-            ):
-                raise _request_error("AI 设计的角色 ID 或来源不匹配。")
-            current_kit = parsed_kit.model_dump(mode="json")
-            character_context = payload.get("character_context", {})
-            if not isinstance(character_context, Mapping):
-                raise _request_error("新角色上下文必须是 JSON 对象。")
-            character_context = {
-                key: copy.deepcopy(value)
-                for key, value in character_context.items()
-                if key not in {
-                    _CONTEXT_BUDGET_METADATA_KEY,
-                    _PROFILE_CONTEXT_METADATA_KEY,
-                    _PRIVATE_PROFILE_DOCUMENT_KEY,
-                }
-            }
-            source_fingerprint = parsed_kit.source_fingerprint
-            display_name = parsed_kit.display_name
-        is_new_character = current_kit.get("source_world") == "new_character"
-        if is_new_character:
-            private_profile_metadata = LocalCharacterProfileGuide.unavailable_result(
-                "NOT_APPLICABLE"
-            )
-        else:
-            private_profile_metadata = self._read_private_profile_document(character_id)
-        character_context = copy.deepcopy(dict(character_context))
-        character_context[_PRIVATE_PROFILE_DOCUMENT_KEY] = (
-            LocalCharacterProfileGuide.metadata_only(private_profile_metadata)
-        )
-        character_context[_PROFILE_CONTEXT_METADATA_KEY] = _character_profile_version(
-            character_id,
-            character_context,
-        )
-        growth_curve_reader = getattr(self.world, "standard_skill_growth_curve", None)
-        if callable(growth_curve_reader):
-            try:
-                growth_curve = growth_curve_reader(
-                    None if character_id.startswith("combat_candidate_") else character_id
-                )
-            except CombatWorldError as error:
-                raise _world_error(error) from error
-            if growth_curve is not None:
-                current_kit = copy.deepcopy(dict(current_kit))
-                current_kit["_numeric_growth_curve_snapshot"] = growth_curve
-        compact_context = _compact_character_context(character_context)
-        authoring_draft_snapshot = self._load_authoring_draft_generation_snapshot(
-            payload,
-            character_id=character_id,
-            brief=brief.strip(),
-            allow_unsaved_brief=payload.get("generation_mode") == "design_first",
-        )
-        if authoring_draft_snapshot is not None:
-            compact_context[_CURRENT_AUTHORING_DRAFT_SNAPSHOT_KEY] = authoring_draft_snapshot
-        if bridge_slots is not None:
-            if authoring_draft_snapshot is None:
-                raise _request_error("历史草稿补全必须绑定当前 Authoring Draft；没有创建生成任务。")
-            saved_core = authoring_draft_snapshot["content"].get("core_concept")
-            if saved_core is not None:
-                try:
-                    parsed_core = concept_ir_from_payload(saved_core)
-                except (CreativeIRValidationError, ValidationError, TypeError, ValueError):
-                    raise _conflict_error(
-                        "历史 Draft 的 Stage A 概念无法验证；没有创建生成任务，也没有覆盖原设计。"
-                    ) from None
-                if not isinstance(parsed_core, CombatSkillKitConceptIRV2):
-                    raise _conflict_error(
-                        "历史 Draft 的 Stage A 概念不是 V6 支持的结构；没有创建生成任务。"
-                    )
-            compact_context[_AUTHORING_BRIDGE_SCOPE_KEY] = {
-                "schema_version": _AUTHORING_BRIDGE_SCHEMA_VERSION,
-                "allowed_skill_slots": bridge_slots,
-                "draft_id": authoring_draft_snapshot["draft_id"],
-                "revision": authoring_draft_snapshot["revision"],
-                "numeric_target_catalog_digest": authoring_draft_snapshot["numeric_target_coverage"]["catalog_digest"],
-                "source_content_fingerprint": _content_sha256({
-                    "content": authoring_draft_snapshot["content"],
-                    "numeric_values": authoring_draft_snapshot["numeric_values"],
-                    "numeric_target_catalog_digest": authoring_draft_snapshot["numeric_target_coverage"]["catalog_digest"],
-                }),
-            }
-        return {
-            "character_id": character_id,
-            "display_name": display_name,
-            "brief": brief.strip(),
-            "current_kit": current_kit,
-            "character_context": compact_context,
-            "source_fingerprint": source_fingerprint,
-            "workflow_mode": workflow_mode,
-            "generation_contract": generation_contract,
-        }
+        """Build the source-bound input snapshot for a staged generation Run."""
+
+        return self._generation_request_preparer.prepare(payload)
 
     def _load_authoring_draft_generation_snapshot(
         self,
@@ -16859,7 +16698,7 @@ class CombatSkillKitDesignerApplication:
 
         prepared = self._prepare_staged_generation(payload)
         provider = self._provider_configuration()
-        if not self._generation_capacity.acquire(blocking=False):
+        if not self._generation_scheduler.try_reserve():
             raise WebApplicationError(
                 "COMBAT_SKILLKIT_GENERATION_CAPACITY_REACHED",
                 "当前已有两项技能组生成任务正在执行；请稍候再提交。",
@@ -16903,7 +16742,7 @@ class CombatSkillKitDesignerApplication:
                 },
             )
         finally:
-            self._generation_capacity.release()
+            self._generation_scheduler.release_reservation()
 
     def _provider_configuration(self):
         # INVARIANT: 显式声明的 offline 模式必须在解析任何外部 Provider 之前
@@ -17064,213 +16903,6 @@ def _combat_designer_runtime_view() -> NpcRuntimeView:
         active_case_ids=(),
         active_incident_ids=(),
     )
-
-
-_CONTEXT_VALUE_OMITTED = object()
-
-
-def _context_json_size(value: Any) -> int:
-    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-
-
-def _fit_character_context_value(value: Any, byte_budget: int) -> tuple[Any, bool]:
-    """Keep complete facts where possible and mark bounded excerpts for long text."""
-
-    if byte_budget <= 0:
-        return _CONTEXT_VALUE_OMITTED, True
-    try:
-        if _context_json_size(value) <= byte_budget:
-            return copy.deepcopy(value), False
-    except (TypeError, ValueError) as error:
-        raise _request_error("角色 Canon 摘要不是可安全传递的 JSON 数据。") from error
-
-    if isinstance(value, str):
-        relevant_excerpt = _select_relevant_profile_text(value, byte_budget)
-        if relevant_excerpt is not None:
-            return relevant_excerpt, True
-
-        marker = "…[中间内容因上下文预算省略；完整原文仍保留于 Canon]…"
-        low = 0
-        high = len(value)
-        best: str | None = None
-        while low <= high:
-            kept_characters = (low + high) // 2
-            prefix_length = (kept_characters + 1) // 2
-            suffix_length = kept_characters // 2
-            candidate = value[:prefix_length] + marker
-            if suffix_length:
-                candidate += value[-suffix_length:]
-            try:
-                fits = _context_json_size(candidate) <= byte_budget
-            except (TypeError, ValueError) as error:
-                raise _request_error("角色 Canon 摘要不是可安全传递的 JSON 数据。") from error
-            if fits:
-                best = candidate
-                low = kept_characters + 1
-            else:
-                high = kept_characters - 1
-        return (best if best is not None else _CONTEXT_VALUE_OMITTED), True
-
-    if isinstance(value, Mapping):
-        compact: dict[Any, Any] = {}
-        truncated = False
-        for key, item in value.items():
-            try:
-                key_size = _context_json_size(key)
-                current_size = _context_json_size(compact)
-            except (TypeError, ValueError) as error:
-                raise _request_error("角色 Canon 摘要不是可安全传递的 JSON 数据。") from error
-            comma_size = 1 if compact else 0
-            child_budget = byte_budget - current_size - comma_size - key_size - 1
-            fitted, child_truncated = _fit_character_context_value(item, child_budget)
-            if fitted is _CONTEXT_VALUE_OMITTED:
-                truncated = True
-                continue
-            compact[key] = fitted
-            truncated = truncated or child_truncated
-        if compact:
-            return compact, truncated
-        return _CONTEXT_VALUE_OMITTED, True
-
-    if isinstance(value, (list, tuple)):
-        compact_items: list[Any] = []
-        truncated = False
-        for item in value:
-            try:
-                current_size = _context_json_size(compact_items)
-            except (TypeError, ValueError) as error:
-                raise _request_error("角色 Canon 摘要不是可安全传递的 JSON 数据。") from error
-            comma_size = 1 if compact_items else 0
-            fitted, child_truncated = _fit_character_context_value(
-                item,
-                byte_budget - current_size - comma_size,
-            )
-            if fitted is _CONTEXT_VALUE_OMITTED:
-                truncated = True
-                continue
-            compact_items.append(fitted)
-            truncated = truncated or child_truncated
-        if compact_items:
-            return compact_items, truncated
-        return _CONTEXT_VALUE_OMITTED, True
-
-    return _CONTEXT_VALUE_OMITTED, True
-
-
-def _select_relevant_profile_text(value: str, byte_budget: int) -> str | None:
-    """Keep personality-bearing middle passages before generic long history text."""
-
-    paragraphs = [
-        paragraph.strip()
-        for paragraph in re.split(r"\n\s*\n", value)
-        if paragraph.strip()
-    ]
-    units: list[str] = []
-    for paragraph in paragraphs:
-        sentences = [
-            sentence.strip()
-            for sentence in re.split(r"(?<=[。！？!?；;])\s*", paragraph)
-            if sentence.strip()
-        ]
-        units.extend(sentences or [paragraph])
-
-    # This path is only for long text with recognizable person-level signals.
-    # Generic text keeps the existing head/tail policy and remains traceable.
-    marker = "…[按人物相关性选段；部分长文因上下文预算省略，完整原文仍保留于 Canon]…"
-    selected: list[str] = []
-    for unit in units:
-        if profile_text_relevance(unit) < 3:
-            continue
-        candidate = "\n".join((marker, *selected, unit, marker))
-        if _context_json_size(candidate) <= byte_budget:
-            selected.append(unit)
-        if len(selected) >= 1_000:
-            break
-
-    if not selected:
-        return None
-    candidate = "\n".join((marker, *selected, marker))
-    return candidate if _context_json_size(candidate) <= byte_budget else None
-
-
-def _compact_character_context_with_diagnostics(
-    context: Mapping[str, Any],
-) -> tuple[dict[str, Any], list[str], list[str]]:
-    """Project allowed Canon sections within a budget and report any omissions."""
-
-    compact: dict[str, Any] = {}
-    omitted_sections: list[str] = []
-    truncated_sections: list[str] = []
-    try:
-        for key in _CANON_CONTEXT_KEYS:
-            if key not in context:
-                continue
-            current_size = _context_json_size(compact)
-            comma_size = 1 if compact else 0
-            key_size = _context_json_size(key)
-            available = min(
-                _MAX_COMPACT_CONTEXT_SECTION_BYTES,
-                _MAX_COMPACT_CONTEXT_BYTES - current_size - comma_size - key_size - 1,
-            )
-            fitted, truncated = _fit_character_context_value(context[key], available)
-            if fitted is _CONTEXT_VALUE_OMITTED:
-                omitted_sections.append(key)
-                continue
-            compact[key] = fitted
-            if truncated:
-                truncated_sections.append(key)
-        if _context_json_size(compact) > _MAX_COMPACT_CONTEXT_BYTES:
-            raise _request_error("角色 Canon 摘要超过安全上下文预算。")
-    except (TypeError, ValueError) as error:
-        raise _request_error("角色 Canon 摘要不是可安全传递的 JSON 数据。") from error
-    return compact, omitted_sections, truncated_sections
-
-
-def _compact_character_context(context: Mapping[str, Any]) -> dict[str, Any]:
-    """Preserve the run-snapshot dictionary contract with bounded profile fields."""
-
-    compact, omitted_sections, truncated_sections = _compact_character_context_with_diagnostics(context)
-    compact[_CONTEXT_BUDGET_METADATA_KEY] = {
-        "omitted_sections": omitted_sections,
-        "truncated_sections": truncated_sections,
-    }
-    profile_version = context.get(_PROFILE_CONTEXT_METADATA_KEY)
-    if isinstance(profile_version, str):
-        compact[_PROFILE_CONTEXT_METADATA_KEY] = profile_version
-    private_profile_metadata = context.get(_PRIVATE_PROFILE_DOCUMENT_KEY)
-    if isinstance(private_profile_metadata, Mapping):
-        compact[_PRIVATE_PROFILE_DOCUMENT_KEY] = LocalCharacterProfileGuide.metadata_only(
-            dict(private_profile_metadata)
-        )
-    return compact
-
-
-def _has_context_value(value: Any) -> bool:
-    """Treat nested empty structures as missing instead of claiming coverage."""
-
-    if isinstance(value, str):
-        return bool(value.strip())
-    if isinstance(value, Mapping):
-        return any(_has_context_value(item) for item in value.values())
-    if isinstance(value, (list, tuple)):
-        return any(_has_context_value(item) for item in value)
-    return value is not None
-
-
-def _character_profile_version(character_id: str, context: Mapping[str, Any]) -> str:
-    """Version the selected role's allowlisted facts independently of the roster file."""
-
-    facts, omitted_sections, truncated_sections = _compact_character_context_with_diagnostics(
-        context
-    )
-    payload = {
-        "character_id": character_id,
-        "facts": facts,
-        "omitted_sections": omitted_sections,
-        "truncated_sections": truncated_sections,
-    }
-    serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
 def _source_context_changes(
@@ -27660,22 +27292,6 @@ def _safe_stored_field_paths(details: Any) -> list[str]:
     ]
 
 
-def _content_sha256(value: Any) -> str:
-    """Hash canonical JSON to bind a repair revision to its immutable source."""
-
-    try:
-        encoded = json.dumps(
-            value,
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-            allow_nan=False,
-        ).encode("utf-8")
-    except (TypeError, ValueError):
-        raise _request_error("修复内容不是合法的有限 JSON。") from None
-    return hashlib.sha256(encoded).hexdigest()
-
-
 def _stage_b_source_digest(artifact: Mapping[str, Any]) -> str:
     structured = artifact.get("structured_output")
     source = structured if isinstance(structured, Mapping) else artifact.get("raw_response")
@@ -29532,10 +29148,6 @@ def _bind_reviewed_decision_to_typed_sources(
         if all_current and states_current:
             after = bind_authoring_mechanic_program(after, after.typed_mechanic_program)
     return after
-
-
-def _request_error(message: str) -> WebApplicationError:
-    return WebApplicationError("COMBAT_DESIGN_REQUEST_INVALID", message, status_code=422, stage="combat_request", retryable=False)
 
 
 def _conflict_error(message: str) -> WebApplicationError:
