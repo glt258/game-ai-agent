@@ -3763,8 +3763,8 @@ def test_worker_submission_failure_releases_capacity_and_fails_run(tmp_path, mon
     assert failed["status"] == "FAILED"
     assert failed["error"]["reason_code"] == "GENERATION_WORKER_SUBMISSION_FAILED"
     assert provider.requests == []
-    assert service._generation_capacity.acquire(blocking=False)
-    service._generation_capacity.release()
+    assert service._generation_scheduler.try_reserve()
+    service._generation_scheduler.release_reservation()
 
 
 def test_terminal_state_write_failure_has_redacted_independent_record(tmp_path, monkeypatch) -> None:
@@ -4230,8 +4230,8 @@ def test_resume_configuration_failure_restores_original_error(tmp_path, monkeypa
     assert restored["error"] == original_error
     assert any(item.get("attempt_kind") == "RESUME_SOURCE_FAILURE" for item in restored["audits"])
     assert fake_provider.requests == []
-    assert service._generation_capacity.acquire(blocking=False)
-    service._generation_capacity.release()
+    assert service._generation_scheduler.try_reserve()
+    service._generation_scheduler.release_reservation()
 
 
 def test_resume_stage_b_uses_saved_core_without_repeating_stage_a(tmp_path) -> None:
