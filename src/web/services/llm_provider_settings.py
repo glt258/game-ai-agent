@@ -38,11 +38,15 @@ from agents.provider_profiles import (
 )
 from runtime_paths import resolve_app_data_directory
 
-SETTINGS_SCHEMA_VERSION = 1
+SETTINGS_SCHEMA_VERSION = 2
 SETTINGS_FILE_NAME = "llm-provider-settings.json"
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 MAX_CONNECTION_RESPONSE_BYTES = 64 * 1024
 CONNECTION_TIMEOUT_SECONDS = 12.0
+_CREDENTIAL_REAUTH_MESSAGE = (
+    "已保存的 API Key 未绑定到当前 Provider Origin。"
+    "请为当前目标重新输入 API Key 并保存。"
+)
 # The official alias is a trusted operation route, not a generic Character
 # Studio setting. Keep the existing public settings surface unchanged.
 SUPPORTED_WEB_PROVIDERS = tuple(
@@ -155,6 +159,7 @@ class StoredLLMProviderSettings:
     model: str
     base_url: str | None
     encrypted_api_key: str | None = field(repr=False)
+    credential_origin: str | None = None
 
 
 @dataclass(frozen=True)
@@ -226,8 +231,15 @@ def _validate_public_configuration(
             "LLM_BASE_URL_REQUIRED", "OpenAI Compatible 服务商必须填写 Base URL。"
         )
     if normalized_base_url:
-        parsed = urlparse(normalized_base_url)
-        hostname = parsed.hostname or ""
+        try:
+            parsed = urlparse(normalized_base_url)
+            hostname = parsed.hostname or ""
+            port = parsed.port
+        except ValueError as error:
+            raise LLMProviderSettingsError(
+                "LLM_BASE_URL_INVALID",
+                "Base URL 主机或端口格式无效。",
+            ) from error
         try:
             local_host = ipaddress.ip_address(hostname).is_loopback
         except ValueError:
@@ -235,10 +247,12 @@ def _validate_public_configuration(
         if (
             parsed.scheme not in {"http", "https"}
             or not parsed.netloc
+            or "@" in parsed.netloc
             or parsed.username
             or parsed.password
             or parsed.query
             or parsed.fragment
+            or port == 0
             or (parsed.scheme == "http" and not local_host)
         ):
             raise LLMProviderSettingsError(
@@ -253,6 +267,48 @@ def _validate_public_configuration(
         base_url=normalized_base_url,
         source=source,
     )
+
+
+def _normalized_origin(base_url: str | None) -> str:
+    """Return the canonical scheme/host/port tuple used for credential binding."""
+
+    if not base_url:
+        raise LLMProviderSettingsError(
+            "LLM_BASE_URL_INVALID", "服务商路由没有可绑定的目标 Origin。"
+        )
+    try:
+        parsed = urlparse(base_url)
+        scheme = parsed.scheme.lower()
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError as error:
+        raise LLMProviderSettingsError(
+            "LLM_BASE_URL_INVALID", "Base URL 主机或端口格式无效。"
+        ) from error
+    if scheme not in {"http", "https"} or not hostname or port == 0:
+        raise LLMProviderSettingsError(
+            "LLM_BASE_URL_INVALID", "Base URL 无法解析为有效 Origin。"
+        )
+
+    try:
+        address = ipaddress.ip_address(hostname)
+    except ValueError:
+        try:
+            normalized_host = hostname.encode("idna").decode("ascii").lower()
+        except UnicodeError as error:
+            raise LLMProviderSettingsError(
+                "LLM_BASE_URL_INVALID", "Base URL 主机名格式无效。"
+            ) from error
+    else:
+        if isinstance(address, ipaddress.IPv6Address) and address.scope_id is not None:
+            raise LLMProviderSettingsError(
+                "LLM_BASE_URL_INVALID", "带接口范围的 IPv6 地址不能用作 Provider Origin。"
+            )
+        normalized_host = address.compressed.lower()
+
+    effective_port = port if port is not None else (443 if scheme == "https" else 80)
+    host_part = f"[{normalized_host}]" if ":" in normalized_host else normalized_host
+    return f"{scheme}://{host_part}:{effective_port}"
 
 
 class LocalLLMProviderSettingsStore:
@@ -304,9 +360,19 @@ class LocalLLMProviderSettingsStore:
 
         with self._lock:
             existing = self._load_unlocked()
+            credential_origin = _normalized_origin(route.base_url)
             if normalized_key is not None:
+                protected_payload = json.dumps(
+                    {
+                        "provider": route.provider_id,
+                        "origin": credential_origin,
+                        "api_key": normalized_key,
+                    },
+                    ensure_ascii=True,
+                    separators=(",", ":"),
+                )
                 try:
-                    encrypted_api_key = self.protector.protect(normalized_key)
+                    encrypted_api_key = self.protector.protect(protected_payload)
                 except SecretProtectionError as error:
                     raise LLMProviderSettingsError(
                         "LLM_SECRET_STORAGE_UNAVAILABLE",
@@ -315,31 +381,67 @@ class LocalLLMProviderSettingsStore:
                     ) from error
             elif clear_api_key:
                 encrypted_api_key = None
-            elif existing is not None and existing.provider == route.provider_id:
+                credential_origin = None
+            elif (
+                existing is not None
+                and existing.provider == route.provider_id
+                and existing.encrypted_api_key is not None
+            ):
+                if existing.credential_origin != credential_origin:
+                    raise LLMProviderSettingsError(
+                        "LLM_CREDENTIAL_REAUTH_REQUIRED",
+                        "服务商或 API Origin 已变化，不能沿用已保存的 API Key。请为新目标重新输入 API Key 后保存。",
+                        status_code=409,
+                    )
                 encrypted_api_key = existing.encrypted_api_key
+                credential_origin = existing.credential_origin
             else:
                 encrypted_api_key = None
+                credential_origin = None
 
             settings = StoredLLMProviderSettings(
                 provider=route.provider_id,
                 model=route.model_id,
                 base_url=(base_url.strip() if isinstance(base_url, str) and base_url.strip() else None),
                 encrypted_api_key=encrypted_api_key,
+                credential_origin=credential_origin,
             )
             self._write_unlocked(settings)
             return settings
 
     def decrypt_api_key(self, settings: StoredLLMProviderSettings) -> str | None:
-        if settings.encrypted_api_key is None:
+        if settings.encrypted_api_key is None or settings.credential_origin is None:
             return None
         try:
-            return self.protector.unprotect(settings.encrypted_api_key)
+            protected_payload = self.protector.unprotect(settings.encrypted_api_key)
         except SecretProtectionError as error:
             raise LLMProviderSettingsError(
                 "LLM_SECRET_STORAGE_UNREADABLE",
                 "已保存的 API Key 无法由当前 Windows 用户读取。",
                 status_code=503,
             ) from error
+        try:
+            payload = json.loads(protected_payload)
+        except (TypeError, json.JSONDecodeError) as error:
+            raise LLMProviderSettingsError(
+                "LLM_CREDENTIAL_BINDING_INVALID",
+                "已保存的 API Key 无法验证目标绑定，请重新输入并保存。",
+                status_code=503,
+            ) from error
+        if (
+            not isinstance(payload, dict)
+            or set(payload) != {"provider", "origin", "api_key"}
+            or payload.get("provider") != settings.provider
+            or payload.get("origin") != settings.credential_origin
+            or not isinstance(payload.get("api_key"), str)
+            or not payload["api_key"]
+        ):
+            raise LLMProviderSettingsError(
+                "LLM_CREDENTIAL_BINDING_INVALID",
+                "已保存的 API Key 无法验证目标绑定，请重新输入并保存。",
+                status_code=503,
+            )
+        return payload["api_key"]
 
     def _load_unlocked(self) -> StoredLLMProviderSettings | None:
         if not self.path.exists():
@@ -350,8 +452,20 @@ class LocalLLMProviderSettingsStore:
             raise LLMProviderSettingsError(
                 "LLM_SETTINGS_UNREADABLE", "本地模型配置文件无法读取。", status_code=503
             ) from error
-        expected = {"schema_version", "provider", "model", "base_url", "api_key_ciphertext"}
-        if not isinstance(raw, dict) or set(raw) != expected or raw.get("schema_version") != SETTINGS_SCHEMA_VERSION:
+        legacy_expected = {
+            "schema_version", "provider", "model", "base_url", "api_key_ciphertext"
+        }
+        current_expected = legacy_expected | {"credential_origin"}
+        if not isinstance(raw, dict):
+            raise LLMProviderSettingsError(
+                "LLM_SETTINGS_INVALID", "本地模型配置文件格式无效，请重新保存设置。", status_code=503
+            )
+        schema_version = raw.get("schema_version")
+        if schema_version == 1 and set(raw) == legacy_expected:
+            credential_origin = None
+        elif schema_version == SETTINGS_SCHEMA_VERSION and set(raw) == current_expected:
+            credential_origin = raw.get("credential_origin")
+        else:
             raise LLMProviderSettingsError(
                 "LLM_SETTINGS_INVALID", "本地模型配置文件格式无效，请重新保存设置。", status_code=503
             )
@@ -363,6 +477,7 @@ class LocalLLMProviderSettingsStore:
             or not isinstance(model, str)
             or (base_url is not None and not isinstance(base_url, str))
             or (encrypted is not None and not isinstance(encrypted, str))
+            or (credential_origin is not None and not isinstance(credential_origin, str))
         ):
             raise LLMProviderSettingsError(
                 "LLM_SETTINGS_INVALID", "本地模型配置文件格式无效，请重新保存设置。", status_code=503
@@ -370,7 +485,9 @@ class LocalLLMProviderSettingsStore:
         # Keep retired provider IDs readable so the settings UI can explain
         # that the saved route must be replaced. Live resolution validates the
         # route before obtaining or using its credential.
-        return StoredLLMProviderSettings(provider, model, base_url, encrypted)
+        return StoredLLMProviderSettings(
+            provider, model, base_url, encrypted, credential_origin
+        )
 
     def _write_unlocked(self, settings: StoredLLMProviderSettings) -> None:
         try:
@@ -382,6 +499,7 @@ class LocalLLMProviderSettingsStore:
                 "model": settings.model,
                 "base_url": settings.base_url,
                 "api_key_ciphertext": settings.encrypted_api_key,
+                "credential_origin": settings.credential_origin,
             }
             descriptor, temporary_name = tempfile.mkstemp(
                 prefix=".llm-provider-settings-", suffix=".tmp", dir=self.path.parent
@@ -446,8 +564,8 @@ class LLMProviderSettingsService:
                 route = _validate_public_configuration(
                     stored.provider, stored.model, stored.base_url, source="user_settings"
                 )
-                saved_key = self.store.decrypt_api_key(stored)
-                env_key = self._environment_key_for_provider(route.provider_id)
+                saved_key = self._saved_api_key_for_route(stored, route)
+                env_key = self._environment_key_for_route(route)
             except LLMProviderSettingsError as error:
                 return self._snapshot(
                     source="user_settings",
@@ -460,6 +578,13 @@ class LLMProviderSettingsService:
                     error_code=error.code,
                 )
             key_source = "user_settings" if saved_key else ("environment" if env_key else "missing")
+            credential_error = (
+                "LLM_CREDENTIAL_REAUTH_REQUIRED"
+                if not saved_key
+                and not env_key
+                and self._stored_credential_needs_reentry(stored, route)
+                else "LLM_API_KEY_MISSING"
+            )
             return self._snapshot(
                 source="user_settings",
                 status="ready" if saved_key or env_key else "missing_credentials",
@@ -468,7 +593,7 @@ class LLMProviderSettingsService:
                 base_url=route.base_url,
                 credential_source=key_source,
                 configured=bool(saved_key or env_key),
-                error_code=None if saved_key or env_key else "LLM_API_KEY_MISSING",
+                error_code=None if saved_key or env_key else credential_error,
             )
 
         try:
@@ -527,9 +652,9 @@ class LLMProviderSettingsService:
                 source="user_settings",
                 operation=operation,
             )
-            api_key = self.store.decrypt_api_key(stored)
+            api_key = self._saved_api_key_for_route(stored, route)
             if not api_key:
-                api_key = self._environment_key_for_provider(route.provider_id)
+                api_key = self._environment_key_for_route(route)
             source = "user_settings"
         else:
             try:
@@ -554,6 +679,12 @@ class LLMProviderSettingsService:
                 ) from error
             source = "environment"
         if not api_key:
+            if stored is not None and self._stored_credential_needs_reentry(stored, route):
+                raise LLMProviderSettingsError(
+                    "LLM_CREDENTIAL_REAUTH_REQUIRED",
+                    _CREDENTIAL_REAUTH_MESSAGE,
+                    status_code=503,
+                )
             raise LLMProviderSettingsError(
                 "LLM_API_KEY_MISSING",
                 "当前服务商没有可用的 API Key，请在模型/API 设置页面配置。",
@@ -693,18 +824,29 @@ class LLMProviderSettingsService:
             )
         normalized_key = api_key.strip() if isinstance(api_key, str) else ""
         if not normalized_key:
+            requires_reentry = False
             try:
                 saved = self.store.load()
                 if saved is not None and saved.provider == route.provider_id:
-                    normalized_key = self.store.decrypt_api_key(saved) or ""
+                    normalized_key = self._saved_api_key_for_route(saved, route) or ""
+                    requires_reentry = self._stored_credential_needs_reentry(saved, route)
                 if not normalized_key:
-                    normalized_key = self._environment_key_for_provider(route.provider_id)
+                    normalized_key = self._environment_key_for_route(route)
             except LLMProviderSettingsError as error:
                 return ConnectionTestResult(
                     "FAILED", error.code, error.message, route.provider_id, route.model_id,
                     (time.perf_counter() - started) * 1000,
                 )
         if not normalized_key:
+            if requires_reentry:
+                return ConnectionTestResult(
+                    "FAILED",
+                    "LLM_CREDENTIAL_REAUTH_REQUIRED",
+                    _CREDENTIAL_REAUTH_MESSAGE,
+                    route.provider_id,
+                    route.model_id,
+                    (time.perf_counter() - started) * 1000,
+                )
             return ConnectionTestResult(
                 "FAILED",
                 "LLM_API_KEY_MISSING",
@@ -714,6 +856,75 @@ class LLMProviderSettingsService:
                 (time.perf_counter() - started) * 1000,
             )
         return self.connection_tester.test(route, normalized_key)
+
+    def _saved_api_key_for_route(
+        self,
+        stored: StoredLLMProviderSettings,
+        route: ProviderRoute,
+    ) -> str | None:
+        if (
+            stored.provider != route.provider_id
+            or stored.credential_origin != _normalized_origin(route.base_url)
+        ):
+            return None
+        return self.store.decrypt_api_key(stored)
+
+    @staticmethod
+    def _stored_credential_needs_reentry(
+        stored: StoredLLMProviderSettings,
+        route: ProviderRoute,
+    ) -> bool:
+        return (
+            stored.provider == route.provider_id
+            and stored.encrypted_api_key is not None
+            and stored.credential_origin != _normalized_origin(route.base_url)
+        )
+
+    def _environment_key_for_route(self, route: ProviderRoute) -> str:
+        """Use an environment credential only for its own configured route."""
+
+        environment_route = None
+        if self._environment_route_configured():
+            try:
+                environment_route = resolve_provider_route(
+                    route.operation, environment=self.environment
+                )
+                environment_route = _validate_public_configuration(
+                    environment_route.provider_id,
+                    environment_route.model_id,
+                    environment_route.base_url,
+                    source="environment",
+                    operation=route.operation,
+                )
+            except (ModelConfigurationError, LLMProviderSettingsError):
+                # An explicitly configured but invalid route must fail closed.
+                return ""
+        if environment_route is not None:
+            if (
+                environment_route.provider_id == route.provider_id
+                and _normalized_origin(environment_route.base_url)
+                == _normalized_origin(route.base_url)
+            ):
+                return self._environment_key_for_provider(route.provider_id)
+
+        # OPENAI_API_KEY and DEEPSEEK_API_KEY name a logical provider, so their
+        # implicit target is only that profile's registered default Origin.
+        # The generic NPC_LLM_API_KEY has no such provider/origin identity and
+        # remains usable only through an exact environment-route match above.
+        provider_key_name = {
+            "openai": "OPENAI_API_KEY",
+            "deepseek": "DEEPSEEK_API_KEY",
+        }.get(route.provider_id)
+        default_base_url = route.profile.default_base_url
+        if provider_key_name and default_base_url:
+            provider_key = self.environment.get(provider_key_name, "").strip()
+            if (
+                provider_key
+                and _normalized_origin(default_base_url)
+                == _normalized_origin(route.base_url)
+            ):
+                return provider_key
+        return ""
 
     def _environment_key_for_provider(self, provider: str) -> str:
         if provider == DEEPSEEK_OFFICIAL_PROVIDER_ID:

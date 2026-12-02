@@ -5,7 +5,7 @@ description: Durable project-memory entry point for Game AI Agent.
 status: current
 confidence: high
 created: 2026-09-14
-updated: 2026-10-21
+updated: 2026-12-02
 tags: [index, project-memory]
 related: ["[[00-overview]]", "[[roadmap/current]]"]
 sources: ["README.md", "CONTEXT.md", "pyproject.toml"]
@@ -19,6 +19,7 @@ Read this page, [[00-overview]], and [[roadmap\current]] before substantial work
 - [Story and Canon data source](../docs/story_state_v0.1.md) — Story Canon, StoryDefinition, and StoryState boundaries.
 - [[architecture\knowledge-and-memory]] — KnowledgeResolver and memory boundary.
 - [[architecture\art-assets]] — local private art uploads, version chains, and the current portrait pointer.
+- [[architecture\model-credential-security]] — provider credential origin binding and local request boundaries.
 - [[decisions\canon-authority]] — why Canon is not written by an LLM.
 - [Frozen contracts](../docs/project_memory/frozen_contracts.md) — current validation and authority constraints.
 - [[experiments\current-baseline]] — current evidence limits.

@@ -8,6 +8,7 @@ from fastapi import APIRouter, Request, Response
 from agents.reliability import provider_attempt_observer
 
 from ..errors import WebApplicationError
+from ..local_access import require_local_studio_request
 from ..schemas.live_acceptance import (
     LiveAcceptanceReserveDTO,
     LiveAcceptanceRunStatusDTO,
@@ -37,12 +38,20 @@ def _ensure_enabled_and_local(request: Request) -> None:
             stage="acceptance_gate",
             retryable=False,
         )
-    client_host = request.client.host if request.client is not None else None
-    host_name = request.url.hostname
-    if not _is_loopback(client_host) or not _is_local_host_name(host_name):
+    try:
+        require_local_studio_request(request)
+    except WebApplicationError as error:
         raise WebApplicationError(
             "LIVE_ACCEPTANCE_LOCAL_ONLY",
-            "Live acceptance is available only through a loopback local Web connection.",
+            "Live acceptance is available only through a loopback local Studio connection and Origin.",
+            status_code=403,
+            stage="acceptance_gate",
+            retryable=False,
+        ) from error
+    if not _is_local_host_name(request.url.hostname):
+        raise WebApplicationError(
+            "LIVE_ACCEPTANCE_LOCAL_ONLY",
+            "Live acceptance is available only through a loopback local Studio connection.",
             status_code=403,
             stage="acceptance_gate",
             retryable=False,
