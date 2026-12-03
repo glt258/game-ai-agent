@@ -32,15 +32,24 @@ async function openRNameField(editor: Locator): Promise<Locator> {
 
 test("Optional R stays UNKNOWN while incomplete and becomes durable when fully designed", async ({page}) => {
   const characterId = "char_office_006";
-  const createResponse = await page.request.post("/api/combat-designer/authoring-drafts", {
-    data: {
-      character_id: characterId,
-      creative_brief: "离线验收可选 R：确认未完成前保持 UNKNOWN，完整后可保存。",
-      display_name: "Optional R 浏览器验收",
-    },
-  });
-  expect(createResponse.ok()).toBeTruthy();
-  const created = await createResponse.json() as AuthoringDraftResponse;
+  await page.goto("/skills");
+  const createResult = await page.evaluate(async (requestedCharacterId) => {
+    const response = await fetch("/api/combat-designer/authoring-drafts", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        character_id: requestedCharacterId,
+        creative_brief: "离线验收可选 R：确认未完成前保持 UNKNOWN，完整后可保存。",
+        display_name: "Optional R 浏览器验收",
+      }),
+    });
+    return {ok: response.ok, status: response.status, body: await response.json()};
+  }, characterId);
+  expect(
+    createResult.ok,
+    `Authoring Draft creation failed (HTTP ${createResult.status}): ${JSON.stringify(createResult.body)}`,
+  ).toBeTruthy();
+  const created = createResult.body as AuthoringDraftResponse;
   expect(created.draft.r_status).toBe("UNKNOWN");
 
   await page.goto(`/skills?character_id=${characterId}&draft_id=${created.draft_id}`);
