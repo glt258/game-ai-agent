@@ -3187,7 +3187,10 @@ class CombatSkillKitDesignerApplication:
         if not isinstance(selection, Mapping):
             raise _request_error("候选采纳需要明确的 selection 对象。")
         try:
-            with PersistenceUnitOfWork(self.database_path) as unit:
+            with PersistenceUnitOfWork(
+                self.database_path,
+                transaction_mode="IMMEDIATE",
+            ) as unit:
                 run = _get_generation_run(unit, run_id)
                 candidate, context = _v6_candidate_review_context(unit, run)
                 plan = plan_v6_candidate_selection(
