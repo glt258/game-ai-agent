@@ -78,6 +78,7 @@ from web.services.combat_designer import (
     _skill_mechanics_digest,
     _StagedGenerationFailure,
 )
+from web.services.combat_skill_references import typed_skill_references
 from web.services.combat_world import LocalCombatWorldAdapter
 from web.services.stage_response_artifacts import StageResponseArtifactStore
 
@@ -3110,7 +3111,7 @@ def test_v6_typed_skill_reference_index_includes_conditioned_damage_state():
         typed_mechanic=q_skill.model_copy(update={"actions": actions}),
     )
 
-    assert ("state", "second_beat") in combat_designer_module._v6_typed_skill_references(skill)
+    assert ("state", "second_beat") in typed_skill_references(skill)
 
 
 def test_legacy_draft_v6_bridge_scopes_skills_and_applies_edited_numeric_value(tmp_path) -> None:
