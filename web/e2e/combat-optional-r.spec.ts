@@ -31,8 +31,16 @@ async function openRNameField(editor: Locator): Promise<Locator> {
 }
 
 test("Optional R stays UNKNOWN while incomplete and becomes durable when fully designed", async ({page}) => {
-  const characterId = "char_office_006";
   await page.goto("/skills");
+  const rosterResponse = await page.request.get("/api/combat-designer/characters");
+  expect(rosterResponse.ok()).toBeTruthy();
+  const roster = await rosterResponse.json() as {
+    characters: Array<{character_id: string}>;
+  };
+  const character = roster.characters.find(({character_id}) => !character_id.startsWith("combat_candidate_"));
+  expect(character, "Combat roster must include a registered Canon role for draft creation").toBeDefined();
+  const characterId = character!.character_id;
+
   const createResult = await page.evaluate(async (requestedCharacterId) => {
     const response = await fetch("/api/combat-designer/authoring-drafts", {
       method: "POST",
