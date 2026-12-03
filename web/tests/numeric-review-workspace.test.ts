@@ -41,7 +41,13 @@ test("numeric labels stay bound to saved state names, units, and skill slots", (
     level_12: null,
     level_15: null,
     level_values: [],
-  }, {states: ["echo · 回声印记"]});
+  }, {
+    states: ["echo · 回声印记"],
+    typed_states: [],
+    skills: {},
+    core_concept: null,
+    numeric: null,
+  });
 
   assert.equal(label, "回声印记持续时间");
   assert.equal(numericUnitLabel("seconds"), "秒");
