@@ -264,6 +264,7 @@ from .combat_v6_candidate_review import (
     decision_numeric_issue_context,
     merge_v6_candidate_selection,
     plan_v6_candidate_selection,
+    v6_candidate_acceptance_fingerprint,
 )
 from .combat_world import CombatWorldError, LocalCombatWorldAdapter
 from .llm_provider_settings import LLMProviderSettingsError
@@ -3201,9 +3202,25 @@ class CombatSkillKitDesignerApplication:
                     payload.get("expected_draft_revision"),
                 )
                 if plan["blockers"]:
+                    scope_conflict = next((
+                        blocker for blocker in plan["blockers"]
+                        if blocker.get("code") in {
+                            "V6_FULL_AFTER_PARTIAL_NOT_ALLOWED",
+                            "V6_CANDIDATE_SCOPE_ALREADY_ACCEPTED",
+                            "V6_ACCEPTANCE_HISTORY_UNVERIFIABLE",
+                        }
+                    ), None)
                     raise WebApplicationError(
-                        "COMBAT_V6_CANDIDATE_REVIEW_BLOCKED",
-                        "所选组合存在未解决的机制或数值依赖；草稿未修改。",
+                        (
+                            f"COMBAT_{scope_conflict['code']}"
+                            if scope_conflict is not None
+                            else "COMBAT_V6_CANDIDATE_REVIEW_BLOCKED"
+                        ),
+                        (
+                            scope_conflict["message"]
+                            if scope_conflict is not None
+                            else "所选组合存在未解决的机制或数值依赖；草稿未修改。"
+                        ),
                         status_code=409,
                         stage="v6_candidate_review",
                         retryable=False,
@@ -3263,25 +3280,34 @@ class CombatSkillKitDesignerApplication:
                     )
                     from_revision = current.revision
 
+                candidate_fingerprint = context["candidate_fingerprint"]
+                source_fingerprint = current.source_fingerprint if current is not None else run.source_fingerprint
+                acceptance_fingerprint = v6_candidate_acceptance_fingerprint(
+                    run_id=run.run_id,
+                    draft_id=updated_draft.draft_id,
+                    source_fingerprint=source_fingerprint,
+                    candidate_fingerprint=candidate_fingerprint,
+                    selection=plan["selection"],
+                )
+                acceptance_history = context["acceptance_history"]
                 acceptance_audit = {
                     "stage": "v6_candidate_acceptance",
                     "outcome": "SUCCEEDED",
                     "draft_id": updated_draft.draft_id,
+                    "source_fingerprint": source_fingerprint,
                     "from_revision": from_revision,
                     "to_revision": updated_draft.revision,
                     "selection": plan["selection"],
+                    "acceptance_fingerprint": acceptance_fingerprint,
+                    "acceptance_kind": "INCREMENTAL" if acceptance_history else "INITIAL",
+                    "acceptance_status_after": "FULL" if plan["selection"]["mode"] == "FULL" else "PARTIAL",
                     "numeric_sources": plan["numeric_sources"],
                     "dependencies": plan["dependencies"],
                     "known_issues": plan.get("known_issues", []),
                     "invalidated_mechanic_decisions": plan.get(
                         "_invalidated_mechanic_decisions", []
                     ),
-                    "candidate_fingerprint": _content_sha256({
-                        "run_id": run.run_id,
-                        "core_proposal": run.core_proposal,
-                        "skill_proposal": run.skill_proposal,
-                        "integrated_numeric_design": _integrated_numeric_design_payload(run),
-                    }),
+                    "candidate_fingerprint": candidate_fingerprint,
                 }
                 updated_run = unit.combat_skillkit_generation_runs.update(
                     run.run_id,
@@ -22546,9 +22572,25 @@ def _v6_candidate_review_context(
             if item.schema_version == "combat_authoring_draft_v1"
         ]
 
+    if draft_record is not None and draft_record.source_fingerprint != run.source_fingerprint:
+        raise _conflict_error(
+            "候选来源与当前 Authoring Draft 的角色来源指纹不一致；请从最新 Draft 重新生成候选。"
+        )
+
     numeric_audits = _authoring_numeric_audit_history(unit, draft_record, run)
+    candidate_fingerprint = _v6_candidate_fingerprint(run)
+    acceptance_history = [
+        item for item in run.audits
+        if isinstance(item, Mapping)
+        and item.get("stage") == "v6_candidate_acceptance"
+        and item.get("outcome") == "SUCCEEDED"
+    ]
 
     context = {
+        "run_id": run.run_id,
+        "source_fingerprint": run.source_fingerprint,
+        "candidate_fingerprint": candidate_fingerprint,
+        "acceptance_history": acceptance_history,
         "draft_record": draft_record,
         "target_draft_id": target_draft_id,
         "authorized_revision": authorized_revision,
@@ -22570,6 +22612,17 @@ def _v6_candidate_review_context(
         "numeric_audits": numeric_audits,
     }
     return candidate, context
+
+
+def _v6_candidate_fingerprint(run: Any) -> str:
+    """Bind acceptance audits to the immutable proposals saved on this Run."""
+
+    return _content_sha256({
+        "run_id": run.run_id,
+        "core_proposal": run.core_proposal,
+        "skill_proposal": run.skill_proposal,
+        "integrated_numeric_design": _integrated_numeric_design_payload(run),
+    })
 
 
 def _authoring_numeric_audit_history(

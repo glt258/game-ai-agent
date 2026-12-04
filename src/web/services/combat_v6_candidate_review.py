@@ -797,6 +797,7 @@ def plan_v6_candidate_selection(
         "include_core_concept": include_core,
         "include_states": include_states,
     }
+    blockers.extend(_accepted_scope_blockers(selection, context))
     public_plan: dict[str, Any] = {
         "draft_state": "STALE" if stale else "CURRENT" if draft_record is not None else "NEW",
         "target_draft": {
@@ -872,6 +873,209 @@ def plan_v6_candidate_selection(
             )
     public_plan["blockers"] = blockers
     return public_plan
+
+
+def v6_candidate_acceptance_fingerprint(
+    *,
+    run_id: str,
+    draft_id: str,
+    source_fingerprint: str,
+    candidate_fingerprint: str,
+    selection: Mapping[str, Any],
+) -> str:
+    """Identify one normalized candidate scope for a specific source and Draft."""
+
+    normalized_selection = {
+        "mode": selection.get("mode"),
+        "skill_slots": sorted(selection.get("skill_slots", [])),
+        "constellation_ids": sorted(selection.get("constellation_ids", [])),
+        "numeric_target_ids": sorted(selection.get("numeric_target_ids", [])),
+        "numeric_source_default": selection.get("numeric_source_default"),
+        "numeric_source_overrides": dict(sorted(
+            selection.get("numeric_source_overrides", {}).items()
+        )) if isinstance(selection.get("numeric_source_overrides", {}), Mapping) else None,
+        "numeric_value_overrides": dict(sorted(
+            selection.get("numeric_value_overrides", {}).items()
+        )) if isinstance(selection.get("numeric_value_overrides", {}), Mapping) else None,
+        "include_core_concept": selection.get("include_core_concept"),
+        "include_states": selection.get("include_states"),
+    }
+    return _content_sha256({
+        "schema": "combat-v6-candidate-acceptance/1",
+        "run_id": run_id,
+        "draft_id": draft_id,
+        "source_fingerprint": source_fingerprint,
+        "candidate_fingerprint": candidate_fingerprint,
+        "selection": normalized_selection,
+    })
+
+
+def _accepted_scope_blockers(
+    selection: Mapping[str, Any],
+    context: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Prevent an accepted Run scope from being replayed against a newer revision.
+
+    The caller runs this planner inside the same IMMEDIATE transaction that performs
+    Draft CAS and appends the audit, so two concurrent requests cannot both observe
+    the same unaccepted scope.
+    """
+
+    history = context.get("acceptance_history", [])
+    if not isinstance(history, list) or not history:
+        return []
+
+    run_id = context.get("run_id")
+    draft_id = context.get("target_draft_id")
+    source_fingerprint = context.get("source_fingerprint")
+    candidate_fingerprint = context.get("candidate_fingerprint")
+    if not all(isinstance(value, str) and value for value in (
+        run_id, draft_id, source_fingerprint, candidate_fingerprint,
+    )):
+        return [_acceptance_history_blocker()]
+
+    allowed_numeric_targets = set(context.get("targets", {}))
+    current_scope = _acceptance_scope(selection, allowed_numeric_targets)
+    if current_scope is None:
+        return [_acceptance_history_blocker()]
+
+    accepted_scopes: list[dict[str, Any]] = []
+    for audit in history:
+        if not isinstance(audit, Mapping):
+            return [_acceptance_history_blocker()]
+        if (
+            audit.get("draft_id") != draft_id
+            or audit.get("candidate_fingerprint") != candidate_fingerprint
+            or audit.get("source_fingerprint", source_fingerprint) != source_fingerprint
+        ):
+            return [_acceptance_history_blocker()]
+        prior_selection = audit.get("selection")
+        if not isinstance(prior_selection, Mapping):
+            return [_acceptance_history_blocker()]
+        prior_scope = _acceptance_scope(prior_selection, allowed_numeric_targets)
+        if prior_scope is None:
+            return [_acceptance_history_blocker()]
+        recorded_fingerprint = audit.get("acceptance_fingerprint")
+        if recorded_fingerprint is not None:
+            expected_fingerprint = v6_candidate_acceptance_fingerprint(
+                run_id=run_id,
+                draft_id=draft_id,
+                source_fingerprint=source_fingerprint,
+                candidate_fingerprint=candidate_fingerprint,
+                selection=prior_selection,
+            )
+            if recorded_fingerprint != expected_fingerprint:
+                return [_acceptance_history_blocker()]
+        accepted_scopes.append(prior_scope)
+
+    if selection["mode"] == "FULL" and any(
+        scope["mode"] == "PARTIAL" for scope in accepted_scopes
+    ):
+        return [{
+            "code": "V6_FULL_AFTER_PARTIAL_NOT_ALLOWED",
+            "message": "此 Run 已有局部内容写入 Draft；当前合同只允许继续采纳尚未接受的局部范围，完整替换必须从新的 V6 Run 开始。",
+            "required_fields": [],
+            "required_slots": [],
+        }]
+
+    for prior_scope in accepted_scopes:
+        overlap = {
+            "skill_slots": sorted(current_scope["skill_slots"] & prior_scope["skill_slots"]),
+            "constellation_ids": sorted(current_scope["constellation_ids"] & prior_scope["constellation_ids"]),
+            "numeric_target_ids": sorted(current_scope["numeric_target_ids"] & prior_scope["numeric_target_ids"]),
+            "include_core_concept": current_scope["include_core_concept"] and prior_scope["include_core_concept"],
+            "include_states": current_scope["include_states"] and prior_scope["include_states"],
+        }
+        if any((
+            overlap["skill_slots"],
+            overlap["constellation_ids"],
+            overlap["numeric_target_ids"],
+            overlap["include_core_concept"],
+            overlap["include_states"],
+        )):
+            return [{
+                "code": "V6_CANDIDATE_SCOPE_ALREADY_ACCEPTED",
+                "message": "本次选择与同一候选 Run 已成功采纳的范围重叠；不能重复写入 Draft 修订或采纳审计。",
+                "accepted_scope": overlap,
+                "required_fields": [],
+                "required_slots": [],
+            }]
+    return []
+
+
+def _acceptance_scope(
+    selection: Mapping[str, Any],
+    allowed_numeric_targets: set[str],
+) -> dict[str, Any] | None:
+    mode = selection.get("mode")
+    if mode not in {"FULL", "PARTIAL"}:
+        return None
+
+    def read_set(field: str, allowed: set[str]) -> set[str] | None:
+        raw_value = selection.get(field, [])
+        if (
+            not isinstance(raw_value, list)
+            or any(not isinstance(item, str) for item in raw_value)
+            or len(raw_value) != len(set(raw_value))
+            or set(raw_value) - allowed
+        ):
+            return None
+        return set(raw_value)
+
+    slots = read_set("skill_slots", set(ALL_SKILL_SLOTS))
+    constellations = read_set("constellation_ids", {f"C{index}" for index in range(1, 7)})
+    numeric_targets = read_set("numeric_target_ids", allowed_numeric_targets)
+    include_core = selection.get("include_core_concept", False)
+    include_states = selection.get("include_states", False)
+    numeric_source_default = selection.get("numeric_source_default", "INITIAL")
+    numeric_source_overrides = selection.get("numeric_source_overrides", {})
+    numeric_value_overrides = selection.get("numeric_value_overrides", {})
+    if (
+        slots is None or constellations is None or numeric_targets is None
+        or not isinstance(include_core, bool) or not isinstance(include_states, bool)
+        or numeric_source_default not in {"INITIAL", "CALIBRATED"}
+        or not isinstance(numeric_source_overrides, Mapping)
+        or any(
+            not isinstance(key, str)
+            or key not in allowed_numeric_targets
+            or value not in {"INITIAL", "CALIBRATED"}
+            for key, value in numeric_source_overrides.items()
+        )
+        or not isinstance(numeric_value_overrides, Mapping)
+        or any(
+            not isinstance(key, str)
+            or key not in allowed_numeric_targets
+            or not isinstance(value, (str, int, float, Decimal))
+            or isinstance(value, bool)
+            for key, value in numeric_value_overrides.items()
+        )
+    ):
+        return None
+    if mode == "FULL":
+        slots = set(ALL_SKILL_SLOTS)
+        constellations = {f"C{index}" for index in range(1, 7)}
+        numeric_targets = set(allowed_numeric_targets)
+        include_core = True
+        include_states = True
+    elif not any((slots, constellations, numeric_targets, include_core, include_states)):
+        return None
+    return {
+        "mode": mode,
+        "skill_slots": slots,
+        "constellation_ids": constellations,
+        "numeric_target_ids": numeric_targets,
+        "include_core_concept": include_core,
+        "include_states": include_states,
+    }
+
+
+def _acceptance_history_blocker() -> dict[str, Any]:
+    return {
+        "code": "V6_ACCEPTANCE_HISTORY_UNVERIFIABLE",
+        "message": "现有采纳审计无法与当前 Draft、候选及角色来源指纹核对；为避免重复写入，本次采纳已拒绝。",
+        "required_fields": [],
+        "required_slots": [],
+    }
 
 def merge_v6_candidate_selection(
     current_record: Any | None,
