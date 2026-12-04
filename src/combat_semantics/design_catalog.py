@@ -7,14 +7,24 @@ mechanic prototypes as experimental fixtures.
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
+from importlib.resources import files
 from typing import Any
+
+from yaml import YAMLError
 
 from along_street_resources import data_root
 from knowledge.loader import Resource, join_resource, load_yaml, normalize_resource
+
+_DATA_ROOT_ENV_VAR = "ALONG_STREET_DATA_ROOT"
+_PRIVATE_REGISTRY_NAME = "combat_design_v1.yaml"
+_PUBLIC_REGISTRY_NAME = "combat_design_public_v1.yaml"
+_PRIVATE_SOURCE = "PRIVATE"
+_PUBLIC_SOURCE = "SYNTHETIC_PUBLIC"
 
 _DESIGN_STATUSES = frozenset(
     {"CONFIRMED_DESIGN", "PROPOSED_DESIGN", "EXPERIMENTAL_FIXTURE"}
@@ -38,7 +48,7 @@ _LIST_GROUPS = {
 
 
 class CombatDesignCatalogError(ValueError):
-    """Raised when the formal combat design document violates its contract."""
+    """Raised when a combat design registry violates its contract or selection policy."""
 
 
 @dataclass(frozen=True)
@@ -50,9 +60,15 @@ class _CatalogRecord:
 class CombatDesignCatalog:
     """Immutable-by-interface, deterministic read-only view of combat design."""
 
-    def __init__(self, document: Mapping[str, Any]) -> None:
+    def __init__(
+        self,
+        document: Mapping[str, Any],
+        *,
+        source_kind: str = "IN_MEMORY",
+    ) -> None:
         validate_combat_design_document(document)
         self._schema_version = str(document["schema_version"])
+        self._source_kind = source_kind
         self._records: dict[str, _CatalogRecord] = {}
         self._categories = set(_LIST_GROUPS.values()) | {
             "reaction",
@@ -82,6 +98,12 @@ class CombatDesignCatalog:
     @property
     def schema_version(self) -> str:
         return self._schema_version
+
+    @property
+    def source_kind(self) -> str:
+        """Identify the selected data boundary for read-only presentation code."""
+
+        return self._source_kind
 
     @property
     def categories(self) -> tuple[str, ...]:
@@ -195,15 +217,89 @@ class CombatDesignCatalog:
 def load_combat_design_catalog(
     data_dir: Resource | str | None = None,
 ) -> CombatDesignCatalog:
-    """Load and validate the formal combat design source using packaged resources."""
+    """Load a configured private registry or the packaged synthetic public registry.
 
-    root = data_root() if data_dir is None else normalize_resource(data_dir)
-    document_path = join_resource(root, "combat_design", "combat_design_v1.yaml")
-    document = load_yaml(document_path)
+    An explicit ``data_dir`` or ``ALONG_STREET_DATA_ROOT`` always selects the private
+    ``combat_design_v1.yaml`` contract and fails if it is missing. With no explicit
+    override, source checkouts keep using their local private registry when present;
+    clean checkouts and installed distributions use the separate public resource.
+    """
+
+    if data_dir is not None:
+        root = normalize_resource(data_dir)
+        return _load_combat_design_catalog(
+            root,
+            join_resource(root, "combat_design", _PRIVATE_REGISTRY_NAME),
+            source_kind=_PRIVATE_SOURCE,
+            missing_message="The explicitly selected private combat registry is missing.",
+        )
+
+    root = data_root()
+    private_document_path = join_resource(root, "combat_design", _PRIVATE_REGISTRY_NAME)
+    if os.environ.get(_DATA_ROOT_ENV_VAR) is not None:
+        return _load_combat_design_catalog(
+            root,
+            private_document_path,
+            source_kind=_PRIVATE_SOURCE,
+            missing_message=(
+                "ALONG_STREET_DATA_ROOT is configured, but its private combat registry "
+                "combat_design/combat_design_v1.yaml is missing."
+            ),
+        )
+
+    if private_document_path.is_file():
+        return _load_combat_design_catalog(
+            root,
+            private_document_path,
+            source_kind=_PRIVATE_SOURCE,
+            missing_message="The local private combat registry is missing.",
+        )
+
+    public_root = files("along_street_resources").joinpath("public")
+    public_document_path = join_resource(
+        public_root,
+        "combat_design",
+        _PUBLIC_REGISTRY_NAME,
+    )
+    return _load_combat_design_catalog(
+        public_root,
+        public_document_path,
+        source_kind=_PUBLIC_SOURCE,
+        missing_message="The packaged synthetic public combat registry is missing.",
+    )
+
+
+def _load_combat_design_catalog(
+    root: Resource,
+    document_path: Resource,
+    *,
+    source_kind: str,
+    missing_message: str,
+) -> CombatDesignCatalog:
+    if not document_path.is_file():
+        raise CombatDesignCatalogError(missing_message)
+
+    try:
+        document = load_yaml(document_path)
+    except YAMLError as error:
+        mark = getattr(error, "problem_mark", None)
+        location = (
+            f"line {mark.line + 1}, column {mark.column + 1}"
+            if mark is not None
+            else "an unknown location"
+        )
+        raise CombatDesignCatalogError(
+            f"The selected combat registry contains invalid YAML at {location}."
+        ) from None
+    except (OSError, UnicodeDecodeError):
+        raise CombatDesignCatalogError(
+            "The selected combat registry could not be read."
+        ) from None
+
     if not isinstance(document, Mapping):
         raise CombatDesignCatalogError("combat design document must be a mapping")
 
-    catalog = CombatDesignCatalog(document)
+    catalog = CombatDesignCatalog(document, source_kind=source_kind)
     _validate_character_references(root, document)
     return catalog
 
