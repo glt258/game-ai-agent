@@ -57,10 +57,10 @@ def _run_combat_design_guide_smoke() -> None:
 
     package_root = files("along_street_resources")
     public_registry = package_root.joinpath(
-        "public", "combat_design", "combat_design_public_v1.yaml"
-    )
-    private_registry = package_root.joinpath(
-        "data", "combat_design", "combat_design_v1.yaml"
+        "public"
+    ).joinpath("combat_design").joinpath("combat_design_public_v1.yaml")
+    private_registry = package_root.joinpath("data").joinpath("combat_design").joinpath(
+        "combat_design_v1.yaml"
     )
     if not public_registry.is_file():
         raise RuntimeError("installed package is missing the synthetic public combat registry")
@@ -91,8 +91,11 @@ def _run_combat_design_guide_smoke() -> None:
             module.__file__ = str(package_path / "__init__.py")
             sys.modules[package_name] = module
         route_module = importlib.import_module("web.routes.combat_designer")
+        route_file = route_module.__file__
+        if route_file is None:
+            raise RuntimeError("installed Combat Design Guide route has no source file")
         try:
-            Path(route_module.__file__).resolve().relative_to(SOURCE_ROOT)
+            Path(route_file).resolve().relative_to(SOURCE_ROOT)
         except ValueError:
             pass
         else:
