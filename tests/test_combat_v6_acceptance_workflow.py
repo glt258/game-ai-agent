@@ -44,7 +44,7 @@ def _candidate_acceptance_scenario(tmp_path):
         combat_designer_service=service,
     )
 
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         started = _start_v6(client, source.draft_id, source.revision)
         run = _poll(client, started["run_id"])
 
@@ -79,7 +79,7 @@ def test_v6_candidate_acceptance_retry_does_not_add_a_second_revision(tmp_path):
         "selection": _support_acceptance_selection(),
     }
 
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         accepted = client.post(_acceptance_url(run["run_id"]), json=payload)
         retried = client.post(_acceptance_url(run["run_id"]), json=payload)
 
@@ -127,7 +127,7 @@ def test_v6_candidate_acceptance_rolls_back_draft_when_run_audit_write_fails(
         "update",
         fail_acceptance_audit,
     )
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         response = client.post(
             _acceptance_url(run["run_id"]),
             json={
@@ -194,7 +194,7 @@ def test_v6_candidate_acceptance_waits_for_writer_before_checking_draft_revision
 
     reservation = None
     try:
-        with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as executor:
+        with TestClient(app, client=("127.0.0.1", 50000)) as client, ThreadPoolExecutor(max_workers=1) as executor:
             reservation = PersistenceUnitOfWork(
                 service.database_path,
                 transaction_mode="IMMEDIATE",

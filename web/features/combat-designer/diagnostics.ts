@@ -1,4 +1,4 @@
-import type {CombatSkillKitGenerationRunV2, CombatSkillSlotV2} from "../../lib/api/types";
+import type {CombatAuthoringDraftValidation, CombatSkillKitGenerationRunV2, CombatSkillSlotV2} from "../../lib/api/types";
 
 export type RepairCenterSection = "open" | "automatic" | "gaps" | "history";
 export type RepairCenterStatus =
@@ -43,12 +43,7 @@ export type RepairDiagnosticGroup = {
   issueIds: string[];
 };
 
-export type CurrentDraftValidation = {
-  contract: "combat_authoring_draft_v1";
-  status: "PASSED" | "INCOMPLETE";
-  revision: number;
-  issues: Array<{field_path: string; rule_code: string; message: string}>;
-};
+export type CurrentDraftValidation = CombatAuthoringDraftValidation;
 
 export type RepairCenterModel = {
   issues: RepairDiagnostic[];

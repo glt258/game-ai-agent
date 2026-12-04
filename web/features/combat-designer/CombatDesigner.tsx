@@ -4,11 +4,14 @@ import {useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore}
 
 import {ApiClientError, apiClient} from "../../lib/api/client";
 import {AIReviewFeedback, useAIReviewNavigation, type ReviewFeedback} from "../../lib/use-ai-review-navigation";
-import type {CharacterCreativeContextStatus, CombatAuthoringDraftListItem, CombatDesignerRosterResponse, CombatMechanicDecision, CombatSkillKitAiResult, CombatSkillKitDraftRecord, CombatSkillKitEvaluation, CombatSkillKitGenerationRunV2, CombatSkillKitV2, CombatSkillSlotV2, LLMProviderSettingsResponse} from "../../lib/api/types";
+import type {CharacterCreativeContextStatus, CombatAuthoringDraftListItem, CombatAuthoringDraftRecord as AuthoringDraftRecord, CombatAuthoringDraftSkill as AuthoringDraftSkill, CombatAuthoringNumericTarget as AuthoringNumericTarget, CombatDesignerRosterResponse, CombatMechanicDecision, CombatSkillKitAiResult, CombatSkillKitDraftRecord, CombatSkillKitEvaluation, CombatSkillKitGenerationRunV2, CombatSkillKitV2, CombatSkillSlotV2, LLMProviderSettingsResponse} from "../../lib/api/types";
 import {DiagnosisRepairCenter} from "./DiagnosisRepairCenter";
 import {PDFExportDialog} from "../pdf-export/PDFExportDialog";
 import {StageBRepairWorkspace} from "./StageBRepairWorkspace";
 import {StageCRepairWorkspace} from "./StageCRepairWorkspace";
+import {V6CandidateAcceptancePanel} from "./V6CandidateAcceptancePanel";
+import {V6SkillRevisionWorkspace} from "./V6SkillRevisionWorkspace";
+import {combatDesignerModuleSearch, parseCombatDesignerModuleRoute, type CombatDesignerModuleRoute, type CombatDesignerModuleView} from "./module-navigation";
 import {
   AUTHORING_SKILL_LEVEL_COUNT,
   COMBAT_SKILL_SLOTS as SLOTS,
@@ -53,7 +56,6 @@ type Panel = typeof PANELS[number]["id"];
 type AiCreationMode = "full" | "continue" | "scoped";
 type EditorValidityChange = (editorId: string, invalid: boolean) => void;
 
-type AuthoringDraftSkill = {name: string; description: string; trigger: string; actions: string[]; required_numeric_fields?: string[]; typed_mechanic?: Record<string, unknown> | null; mechanic_binding_fingerprint?: string | null};
 
 
 
@@ -61,21 +63,6 @@ type AuthoringDraftSkill = {name: string; description: string; trigger: string; 
 
 
 
-type AuthoringNumericTarget = {
-  key: string;
-  field_path: string;
-  unit: string;
-  purpose: string;
-  kind: string;
-  allowed_units: string[];
-  eligible?: boolean;
-  required?: boolean;
-  growth_policy?: string;
-  source_fingerprint?: string;
-  skill_slot?: string;
-  constellation_id?: string;
-  saved_authoring_id?: string;
-};
 
 
 
@@ -589,58 +576,6 @@ function authoringNeedsNumericValues(record: AuthoringDraftRecord): boolean {
   return savedValues === 0 && legacyValues === 0;
 }
 
-type AuthoringDraftRecord = {
-  draft_id: string;
-  revision: number;
-  linked_generation_run?: CombatSkillKitGenerationRunV2 | null;
-  draft_status: "PARTIAL_DRAFT" | "COMPLETE_DRAFT";
-  product_status: "NEEDS_AI_COMPLETION" | "COMPLETE_DRAFT";
-  mechanism_status: string;
-  creative_status?: "DRAFT" | "FINALIZED";
-  creative_finalized?: boolean;
-  canon_publication_status?: "NOT_PUBLISHED" | "RUNTIME_KIT_WRITTEN" | "HISTORICAL_AUTHORING_RECORD";
-  runtime_status?: "NOT_FINALIZED" | "NOT_COMPILED" | "COMPILED_NOT_VERIFIED" | "RUNTIME_GAP" | "VERIFIED" | "STALE";
-  runtime_gaps?: Array<{field_path: string; rule_code: string; message: string}>;
-  runtime_gap_digest?: string | null;
-  runtime_candidate?: {
-    draft_id: string;
-    revision: number;
-    review_state: string;
-    status: "COMPILED_NOT_VERIFIED" | "RUNTIME_GAP" | "VERIFIED" | "STALE";
-    design_id: string | null;
-    source_authoring_revision: number | null;
-    content_digest: string | null;
-    mechanism_verification: Record<string, unknown>;
-  } | null;
-  typed_mechanic_sync?: {skills: Record<string, "CURRENT" | "MISSING" | "NEEDS_REVIEW">; states: "CURRENT" | "MISSING" | "NEEDS_REVIEW"; generic_program: "CURRENT" | "MISSING" | "NEEDS_REVIEW"; approved_mechanic_decisions_persisted: boolean};
-  canon_finalized?: boolean;
-  current_formal_combat_design?: CombatSkillKitV2 | null;
-  formal_design_read_error?: string | null;
-  source_compatibility?: {
-    status: "MATCH" | "PROFILE_EXTENDED" | "SOURCE_VERSION_CHANGED" | "PROFILE_CONFLICT" | "UNVERIFIABLE";
-    editor_available: boolean;
-    can_reassociate: boolean;
-    changed_fields: Array<{field_path: string; change_kind: "ADDED" | "REMOVED" | "CHANGED"}>;
-    unverified_current_fields: string[];
-    run_source_matches_current: boolean;
-    draft_source_matches_current: boolean;
-    formal_design_association: "THIS_DRAFT" | "ANOTHER_DRAFT" | "NO_FORMAL_DESIGN" | "UNAVAILABLE";
-    formal_design_id: string | null;
-    formal_design_source_draft_id: string | null;
-    formal_design_source_revision: number | null;
-  };
-  missing_slots: string[];
-  completion_plan?: {missing_core_concept: boolean; missing_skill_slots: string[]; needs_constellations?: boolean; needs_numeric_values?: boolean; needs_numeric?: boolean};
-  numeric_target_catalog?: {
-    catalog_digest: string;
-    targets: AuthoringNumericTarget[];
-    unresolved_targets: AuthoringNumericTarget[];
-    gaps: Array<{field_path: string; target_id?: string; rule_code: string; message: string; blocking_numeric?: boolean}>;
-  };
-  validation: CurrentDraftValidation;
-  draft: {schema_version: string; run_id: string; source_artifact_id: string | null; character_name: string; creative_brief?: string; combat_identity: Record<string, unknown>; core_concept: Record<string, unknown> | null; skills: Record<string, AuthoringDraftSkill>; mechanism_notes: string[]; states: string[]; typed_states?: unknown[] | null; typed_states_binding_fingerprint?: string | null; typed_mechanic_program?: Record<string, unknown> | null; typed_mechanic_source_fingerprint?: string | null; approved_mechanic_decisions?: Record<string, Record<string, unknown>>; mechanism_gap: boolean; r_status: string; numeric: AuthoringNumeric | null; stage_c_proposal: Record<string, unknown> | null; standard_growth_curve: Record<string, unknown> | null; skill_growth_curves: Record<string, Record<string, string[]>>; finalization?: {status: "IN_PROGRESS" | "FINALIZED"; finalized_at: string | null; finalized_revision: number | null; source_revision?: number | null; design_id?: string | null; content_version?: number | null; content_digest?: string | null; runtime_gap_acknowledgement_digest?: string | null} | null};
-};
-
 function runtimeStatusLabel(status: AuthoringDraftRecord["runtime_status"]): string {
   switch (status) {
     case "NOT_FINALIZED": return "尚未创作定稿";
@@ -663,10 +598,14 @@ function SavedAuthoringDraftEditor({
   record,
   onSaved,
   onOpenRuntimeDraft,
+  onDirtyChange,
+  onBusyChange,
 }: {
   record: AuthoringDraftRecord;
   onSaved: (saved: AuthoringDraftRecord) => void;
   onOpenRuntimeDraft?: (draftId: string) => void;
+  onDirtyChange?: (dirty: boolean) => void;
+  onBusyChange?: (busy: boolean) => void;
 }) {
   const [draft, setDraft] = useState(() => record.draft);
   const [revision, setRevision] = useState(record.revision);
@@ -686,6 +625,9 @@ function SavedAuthoringDraftEditor({
   const [message, setMessage] = useState("");
   const [confirmedMechanicTextSlots, setConfirmedMechanicTextSlots] = useState<string[]>([]);
   const [confirmStatesAsWording, setConfirmStatesAsWording] = useState(false);
+
+  useEffect(() => {onDirtyChange?.(dirty);}, [dirty, onDirtyChange]);
+  useEffect(() => {onBusyChange?.(saving || finalizing || compiling);}, [saving, finalizing, compiling, onBusyChange]);
 
   const updateSkill = (
     slot: CombatSkillSlotV2,
@@ -5885,11 +5827,30 @@ function useCreativeBriefStorage(characterId: string): string | null | typeof CR
   return useSyncExternalStore(subscribeToCreativeBriefStorage, getSnapshot, () => null);
 }
 
-function replaceAuthoringDraftQuery(draftId: string | null): void {
+function replaceAuthoringDraftQuery(draftId: string | null, characterId?: string | null): void {
   const url = new URL(window.location.href);
   if (draftId) url.searchParams.set("draft_id", draftId);
   else url.searchParams.delete("draft_id");
+  if (characterId !== undefined) {
+    if (characterId) url.searchParams.set("character_id", characterId);
+    else url.searchParams.delete("character_id");
+  }
   window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+}
+
+const COMBAT_DESIGNER_LOCATION_CHANGE_EVENT = "combat-designer-location-change";
+
+function subscribeToCombatDesignerLocation(onChange: () => void): () => void {
+  window.addEventListener("popstate", onChange);
+  window.addEventListener(COMBAT_DESIGNER_LOCATION_CHANGE_EVENT, onChange);
+  return () => {
+    window.removeEventListener("popstate", onChange);
+    window.removeEventListener(COMBAT_DESIGNER_LOCATION_CHANGE_EVENT, onChange);
+  };
+}
+
+function getCombatDesignerLocationSearch(): string {
+  return window.location.search;
 }
 
 export function CombatDesigner() {
@@ -5905,6 +5866,10 @@ export function CombatDesigner() {
     selection: SavedDraftSelection;
   } | null>(null);
   const [directAuthoringDraft, setDirectAuthoringDraft] = useState<AuthoringDraftRecord | null>(null);
+  const directAuthoringDraftRef = useRef<AuthoringDraftRecord | null>(null);
+  useEffect(() => {
+    directAuthoringDraftRef.current = directAuthoringDraft;
+  }, [directAuthoringDraft]);
   const [selectedCharacterId, setSelectedCharacterId] = useState("");
   const [characterContext, setCharacterContext] = useState<Record<string, unknown>>({});
   const [creativeContextStatus, setCreativeContextStatus] = useState<CharacterCreativeContextStatus | null>(null);
@@ -5913,6 +5878,22 @@ export function CombatDesigner() {
   const [draftRecord, setDraftRecord] = useState<CombatSkillKitDraftRecord | null>(null);
   const [activePanel, setActivePanel] = useState<Panel>("kit");
   const [activeSkill, setActiveSkill] = useState<CombatSkillSlotV2>("basic_attack");
+  const moduleLocationSearch = useSyncExternalStore(
+    subscribeToCombatDesignerLocation,
+    getCombatDesignerLocationSearch,
+    () => "",
+  );
+  const moduleRoute = useMemo(
+    () => parseCombatDesignerModuleRoute(moduleLocationSearch),
+    [moduleLocationSearch],
+  );
+  const [v6CandidateRun, setV6CandidateRun] = useState<CombatSkillKitGenerationRunV2 | null>(null);
+  const [v6CandidateState, setV6CandidateState] = useState<"idle" | "loading" | "loaded" | "error">("idle");
+  const [v6CandidateError, setV6CandidateError] = useState<string | null>(null);
+  const [v6CandidateBusy, setV6CandidateBusy] = useState(false);
+  const [v6RevisionBusy, setV6RevisionBusy] = useState(false);
+  const [savedAuthoringEditorDirty, setSavedAuthoringEditorDirty] = useState(false);
+  const [savedAuthoringEditorBusy, setSavedAuthoringEditorBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -5968,6 +5949,24 @@ export function CombatDesigner() {
   const guidedCompletionRequestSequence = useRef(0);
   const creativeBriefSavePromiseRef = useRef<Promise<boolean> | null>(null);
 
+  const replaceModuleRoute = (route: CombatDesignerModuleRoute) => {
+    const url = new URL(window.location.href);
+    url.search = combatDesignerModuleSearch(url.search, route);
+    window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+    window.dispatchEvent(new Event(COMBAT_DESIGNER_LOCATION_CHANGE_EVENT));
+  };
+
+  const navigateModuleView = (view: CombatDesignerModuleView, focus: string | null = null) => {
+    replaceModuleRoute({...moduleRoute, view, focus, skill: moduleRoute.skill ?? activeSkill});
+  };
+
+  const selectActiveSkill = (slot: CombatSkillSlotV2) => {
+    setActiveSkill(slot);
+    replaceModuleRoute({...moduleRoute, skill: slot});
+  };
+
+  const selectedActiveSkill = moduleRoute.skill ?? activeSkill;
+
   const reportAuthoringWorkflow = useCallback((snapshot: AuthoringWorkflowSnapshot | null) => {
     setAuthoringWorkflow(snapshot);
   }, []);
@@ -5995,6 +5994,44 @@ export function CombatDesigner() {
   const currentGenerationRun = generationRun?.character_id === selectedCharacterId ? generationRun : null;
   const productWorkflowRun = Boolean(currentGenerationRun
     && (currentGenerationRun.workflow_mode === "product_workbench_vnext" || currentGenerationRun.pipeline_version >= 4));
+  const currentWorkflowHasWrites = Boolean(currentGenerationRun && authoringWorkflow?.runId === currentGenerationRun.run_id && (authoringWorkflow.dirty || authoringWorkflow.busy));
+  const v6WritesDisabled = busy || generationActive || hasEdits || hasInvalidEditor || savedAuthoringEditorDirty || savedAuthoringEditorBusy || currentWorkflowHasWrites || v6CandidateBusy || v6RevisionBusy;
+  const activeV6CandidateScope = directAuthoringDraft?.character_id === selectedCharacterId && directAuthoringDraft.source_fingerprint
+    ? JSON.stringify([selectedCharacterId, directAuthoringDraft.draft_id, directAuthoringDraft.source_fingerprint])
+    : null;
+
+  useEffect(() => {
+    const draft = directAuthoringDraft;
+    const characterId = selectedCharacterId;
+    let current = true;
+    queueMicrotask(() => {
+      if (!current) return;
+      if (!activeV6CandidateScope || !draft) {
+        setV6CandidateRun(null);
+        setV6CandidateState("idle");
+        return;
+      }
+      setV6CandidateState("loading");
+      setV6CandidateError(null);
+      void apiClient.getLatestCombatSkillKitGenerationRun(characterId, {draftId: draft.draft_id, sourceFingerprint: draft.source_fingerprint})
+        .then((run) => {
+          if (!current || selectedCharacterIdRef.current !== characterId || directAuthoringDraftRef.current?.draft_id !== draft.draft_id || directAuthoringDraftRef.current.source_fingerprint !== draft.source_fingerprint) return;
+          const acceptedForDraft = run?.audits.some((audit) => audit.stage === "v6_candidate_acceptance" && audit.outcome === "SUCCEEDED" && asRecord(audit)?.draft_id === draft.draft_id);
+          const matches = run && run.character_id === characterId && run.source_fingerprint === draft.source_fingerprint
+            && (acceptedForDraft || (run.input_authoring_draft?.draft_id === draft.draft_id && run.input_authoring_draft.revision === draft.revision));
+          if (!matches) {setV6CandidateRun(null); setV6CandidateState("error"); setV6CandidateError("候选任务与当前角色、来源或 Draft 不匹配，已忽略。"); return;}
+          setV6CandidateRun(run); setV6CandidateState("loaded");
+        })
+        .catch((caught: unknown) => {if (current && selectedCharacterIdRef.current === characterId) {setV6CandidateRun(null); setV6CandidateState("error"); setV6CandidateError(safeMessage(caught, "无法读取当前 Draft 的 V6 候选。"));}});
+    });
+    return () => {current = false;};
+  }, [activeV6CandidateScope, selectedCharacterId, directAuthoringDraft]);
+
+  const latestV6Acceptance = v6CandidateRun?.audits.filter((audit) => audit.stage === "v6_candidate_acceptance" && audit.outcome === "SUCCEEDED").at(-1);
+  const acceptedDraftId = asRecord(latestV6Acceptance)?.draft_id;
+  const acceptedDraftRevision = asRecord(latestV6Acceptance)?.to_revision;
+  const v6CandidateIsStale = Boolean(v6CandidateRun && directAuthoringDraft && (v6CandidateRun.source_fingerprint !== directAuthoringDraft.source_fingerprint || (acceptedDraftId === directAuthoringDraft.draft_id ? acceptedDraftRevision !== directAuthoringDraft.revision : v6CandidateRun.input_authoring_draft?.draft_id !== directAuthoringDraft.draft_id || v6CandidateRun.input_authoring_draft.revision !== directAuthoringDraft.revision)));
+  const v6RunForCurrentDraft = v6CandidateRun && directAuthoringDraft && v6CandidateRun.status === "SUCCEEDED" && v6CandidateRun.character_id === directAuthoringDraft.character_id && v6CandidateRun.source_fingerprint === directAuthoringDraft.source_fingerprint && v6CandidateRun.audits.some((audit) => audit.stage === "v6_candidate_acceptance" && audit.outcome === "SUCCEEDED" && asRecord(audit)?.draft_id === directAuthoringDraft.draft_id) ? v6CandidateRun : null;
 
   const storedCreativeBrief = useCreativeBriefStorage(selectedCharacterId);
   const draftCreativeBrief = authoringWorkflow
@@ -7023,6 +7060,46 @@ export function CombatDesigner() {
     }
   };
 
+  const startV6CandidateGeneration = async () => {
+    const draft = directAuthoringDraft;
+    if (!draft || draft.character_id !== selectedCharacterId || !providerReady || v6WritesDisabled) return;
+    const brief = draft.draft.creative_brief?.trim() ?? "";
+    if (!brief) {setError("当前已保存 Draft 没有设计要求；请先保存后再启动 V6。"); return;}
+    if (!window.confirm("V6 将基于已保存 Draft 的设计要求和修订启动模型生成；Provider 用量可能产生费用。继续吗？")) return;
+    setBusy(true); setError(null);
+    let accepted: CombatSkillKitGenerationRunV2 | null = null;
+    try {
+      const response = await fetch(`/api/combat-designer/authoring-drafts/${encodeURIComponent(draft.draft_id)}`, {cache: "no-store"});
+      if (!response.ok) throw new Error(`重新读取已保存 Draft 失败（HTTP ${response.status}）。`);
+      const saved = await response.json() as AuthoringDraftRecord;
+      if (saved.character_id !== draft.character_id || saved.draft_id !== draft.draft_id || saved.source_fingerprint !== draft.source_fingerprint || saved.revision !== draft.revision || (saved.draft.creative_brief?.trim() ?? "") !== brief) {
+        setNotice("已保存 Draft 在启动前发生变化；本次未调用模型，正在重新读取。");
+        await openAuthoringDraft(draft.draft_id, draft.character_id);
+        return;
+      }
+      const run = await apiClient.startCombatSkillKitGeneration({character_id: draft.character_id, brief, scope: ["all"], workflow_mode: "product_workbench_vnext", generation_contract: "combat_designer_v6_unified", authoring_draft_id: draft.draft_id, authoring_draft_revision: saved.revision});
+      if (run.character_id !== draft.character_id || run.source_fingerprint !== draft.source_fingerprint || run.generation_contract !== "combat_designer_v6_unified" || run.input_authoring_draft?.draft_id !== draft.draft_id || run.input_authoring_draft.revision !== saved.revision) throw new Error("V6 启动响应没有绑定到当前角色、来源和 Draft 修订；未切换工作区。");
+      if (selectedCharacterIdRef.current !== draft.character_id || directAuthoringDraftRef.current?.draft_id !== draft.draft_id) return;
+      accepted = run; setGenerationRun(run); setV6CandidateRun(run); setV6CandidateState("loaded");
+      navigateModuleView("generation");
+      setNotice("V6 联合候选任务已接受；候选在单独审核前不会写入 Draft。");
+    } catch (caught) {setError(safeMessage(caught, "V6 联合候选启动失败；已保存 Draft 保持不变。"));}
+    finally {setBusy(false);}
+    if (!accepted) return;
+    try {
+      const completed = await pollGenerationRun(accepted.run_id, accepted.character_id, () => mountedRef.current && selectedCharacterIdRef.current === accepted!.character_id && directAuthoringDraftRef.current?.draft_id === draft.draft_id);
+      if (selectedCharacterIdRef.current === draft.character_id && directAuthoringDraftRef.current?.draft_id === draft.draft_id && completed.generation_contract === "combat_designer_v6_unified") {setV6CandidateRun(completed); setV6CandidateState("loaded");}
+    } catch (caught) {if (selectedCharacterIdRef.current === draft.character_id) setNotice(safeMessage(caught, "V6 任务已接受，但状态查询失败；稍后可重新读取。"));}
+  };
+
+  const acceptV6Candidate = async (saved: {draft_id: string; revision: number; character_id: string}, run: CombatSkillKitGenerationRunV2) => {
+    await openAuthoringDraft(saved.draft_id, saved.character_id);
+    if (selectedCharacterIdRef.current !== saved.character_id) return;
+    setGenerationRun(run); setV6CandidateRun(run); setV6CandidateState("loaded"); setActivePanel("skills");
+    navigateModuleView("skill_editor");
+    setNotice(`已重新读取 Draft ${saved.draft_id}；V6 Run 保留供 Typed 修订。`);
+  };
+
   const cancelGeneration = async () => {
     if (!generationRun || (generationRun.status !== "QUEUED" && generationRun.status !== "RUNNING")) return;
     try {
@@ -7789,6 +7866,7 @@ export function CombatDesigner() {
           <button className="button-secondary" disabled={!kit || busy || !hasEdits || hasInvalidEditor} onClick={() => void saveDraft()}>{saveState === "saving" ? "正在保存…" : draftRecord ? "保存草稿" : "保存为草稿"}</button>
         </div>
       </header>
+      <nav className="tabs" aria-label="Combat V6 工作区">{([ ["generation", "生成"], ["review", "审核候选"], ["skill_editor", "技能编辑"] ] as const).map(([view, label]) => <button key={view} type="button" className="tab" aria-pressed={moduleRoute.view === view} data-testid={`combat-v6-view-${view}`} onClick={() => navigateModuleView(view)}>{label}</button>)}</nav>
       <section className={`combat-current-task${productWorkflowRun ? " combat-workbench-next-action" : ""}`} aria-label={productWorkflowRun ? "工作台下一步" : "当前任务"} data-next-action={guidedAction.kind} data-status={generationActive || guidedProgress?.status === "RUNNING" ? "running" : authoringWorkflow && !authoringWorkflow.loading ? authoringWorkflow.needsNumeric || authoringWorkflow.validation?.status === "INCOMPLETE" ? "partial" : "ready" : productWorkflowRun ? "ready" : currentGenerationRun?.status === "FAILED" ? "partial" : "ready"}>
         <div className="combat-current-task-heading">
           <div>
@@ -7848,7 +7926,7 @@ export function CombatDesigner() {
             <label className="skill-field"><span>世界观角色</span><select aria-label="选择世界观角色" value={rosterItems.some((item) => item.character_id === selectedCharacterId) ? selectedCharacterId : ""} onChange={(event) => {
               const characterId = event.target.value;
               if (!characterId) return;
-              replaceAuthoringDraftQuery(null);
+              replaceAuthoringDraftQuery(null, characterId);
               authoringDraftLoadRef.current = null;
               setSelectedAuthoringDraftId("");
               setDirectAuthoringDraft(null);
@@ -7881,7 +7959,7 @@ export function CombatDesigner() {
               && authoringDraftsForSelectedCharacter.length === 0
               && <p role="status">该角色目前没有已保存设计草稿。</p>}
           </section>
-          <section className="combat-ai-card combat-creative-brief-card" aria-label="AI 创作工作台">
+          <section className="combat-ai-card combat-creative-brief-card" aria-label="AI 创作工作台" hidden={moduleRoute.view !== "generation"}>
             <header className="combat-ai-heading"><div><p className="section-label">AI 创作工作台</p><h2>角色战斗设计要求</h2></div></header>
             <label className="combat-ai-brief-label"><span>告诉 AI 你希望如何设计</span><textarea id="combat-ai-brief" aria-label="角色战斗设计要求" rows={6} maxLength={12000} value={aiBrief} disabled={!kit || authoringRunUnavailable || generationActive || (busy && pendingAiScope === "all")} onChange={(event) => {
               const value = event.target.value;
@@ -7908,6 +7986,7 @@ export function CombatDesigner() {
                     : "未配置可用的真实模型"}</span>
               <a href="/studio/settings">模型 / API 设置</a>
             </div>
+            <button className="button-secondary combat-ai-submit" type="button" data-testid="combat-v6-start" disabled={!directAuthoringDraft || !providerReady || v6WritesDisabled || !directAuthoringDraft?.draft.creative_brief?.trim()} onClick={() => void startV6CandidateGeneration()}>启动 V6 联合候选</button>
             {showCreativeGenerationAction && <button className="button-primary combat-ai-submit" type="button" disabled={!aiBrief.trim() || busy || generationActive || !providerReady} onClick={() => void requestAiDesign("all", false, true)}>
               {currentGenerationRun ? "按新要求重新生成技能" : "AI 生成技能"}
             </button>}
@@ -7923,14 +8002,14 @@ export function CombatDesigner() {
                   : "首次生成将创建并自动保存该角色的 Authoring Draft。"}</p>
             {!providerReady && <small className="error-text">{providerSettingsError ?? (providerSettings ? "没有可用的模型配置；请先完成模型设置。" : "正在读取模型配置；配置确认前不能生成。")}</small>}
           </section>
-          {!authoringRunUnavailable && !productWorkflowRun && hasAnyDefinedKitSkill && <details className="combat-ai-card combat-ai-advanced" id="combat-ai-creation" aria-label="高级 AI 操作">
+          {!authoringRunUnavailable && !productWorkflowRun && hasAnyDefinedKitSkill && <details className="combat-ai-card combat-ai-advanced" id="combat-ai-creation" aria-label="高级 AI 操作" hidden={moduleRoute.view !== "generation"}>
             <summary>高级 AI 操作</summary>
             <div className="combat-ai-advanced-body">
             <header className="combat-ai-heading"><div><p className="section-label">高级入口</p><h2>局部修改与完整重提案</h2></div></header>
             <div className="combat-ai-mode-switch" role="group" aria-label="AI 创作方式">
               <button type="button" aria-pressed={aiMode === "full"} onClick={() => {setAiMode("full"); setAiScope("all");}}>生成技能初稿</button>
               <button type="button" aria-pressed={aiMode === "continue"} onClick={() => setAiMode("continue")}>继续补全</button>
-              <button type="button" aria-pressed={aiMode === "scoped"} onClick={() => {setAiMode("scoped"); if (aiScope === "all") setAiScope(`skills.${activeSkill}`);}}>局部修改</button>
+              <button type="button" aria-pressed={aiMode === "scoped"} onClick={() => {setAiMode("scoped"); if (aiScope === "all") setAiScope(`skills.${selectedActiveSkill}`);}}>局部修改</button>
             </div>
             {aiMode === "continue" && <p className="combat-ai-hint">只补全待设计内容；现有技能和已配置的 R 不会作为缺失项。</p>}
             {aiMode === "continue" && missingSkillSlots.length === 0 && <p className="combat-ai-empty">没有待补全技能。R 未配置属于合法状态。</p>}
@@ -7980,6 +8059,7 @@ export function CombatDesigner() {
         </aside>
         <section className="combat-designer-main">
           {!kit && !directAuthoringDraft ? <div className="empty-state"><strong>{loading ? "正在读取角色与草稿…" : "选择一个角色或新建草稿"}</strong></div> : <>
+            <div hidden={moduleRoute.view !== "skill_editor"} data-testid="combat-v6-authoring-editor-workspace">
             {productWorkflowRun && currentGenerationRun && <AuthoringDraftPanel
               key={`${currentGenerationRun.run_id}:${directAuthoringDraft?.draft_id ?? ""}`}
               run={currentGenerationRun}
@@ -8001,19 +8081,24 @@ export function CombatDesigner() {
               key={directAuthoringDraft.draft_id}
               record={directAuthoringDraft}
               onOpenRuntimeDraft={(runtimeDraftId) => { void openDraft(runtimeDraftId); }}
+              onDirtyChange={setSavedAuthoringEditorDirty}
+              onBusyChange={setSavedAuthoringEditorBusy}
               onSaved={(saved) => {
                 setDirectAuthoringDraft(saved);
                 void refreshDrafts().catch((caught) => {
                   setNotice(safeMessage(caught, "草稿已保存，但列表刷新失败。"));
                 });
               }}
-            />}
-            {productWorkflowRun && generationRunPanel
+             />}
+             </div>
+             <div hidden={moduleRoute.view !== "generation"} data-testid="combat-v6-generation-workspace">
+             {productWorkflowRun && generationRunPanel
               ? <details className="combat-authoring-advanced combat-workbench-history" aria-label="高级信息">
                 <summary>高级信息</summary>
                 {generationRunPanel}
               </details>
               : !productWorkflowRun && generationRunPanel}
+            </div>
             <AIReviewFeedback feedback={legacyReviewFeedback} source="legacy-design" />
             {pendingAiResult && <section className="field-card full combat-ai-proposal" data-ai-review-key={legacyReviewKey} aria-label="AI 提案预览" data-testid="ai-proposal-preview">
               <div>
@@ -8052,7 +8137,8 @@ export function CombatDesigner() {
                 <small>{pendingScope === "all" ? "接受即覆盖并保存整个工作草稿，随后自动运行结构校验；不会写入正式世界观。" : "接受即替换并保存所选范围，随后自动运行结构校验；其他内容保持不变。"}</small>
               </div>
             </section>}
-            {kit && showLegacyKitViews && <>
+             <div hidden={moduleRoute.view !== "skill_editor"} data-testid="combat-v6-legacy-kit-workspace">
+             {kit && showLegacyKitViews && <>
             <div className="tabs" role="tablist" aria-label="战斗技能设计工作台">{PANELS.map((panel) => <button key={panel.id} className="tab" role="tab" aria-selected={activePanel === panel.id} onClick={() => setActivePanel(panel.id)}>{panel.label}</button>)}</div>
             {activePanel === "kit" && <KitPanel
               kit={kit}
@@ -8069,15 +8155,29 @@ export function CombatDesigner() {
                 window.requestAnimationFrame(() => document.getElementById("combat-ai-brief")?.focus({preventScroll: true}));
               }}
             />}
-            {activePanel === "skills" && <SkillPanel kit={kit} activeSkill={activeSkill} setActiveSkill={setActiveSkill} updateKit={updateKit} onEditorValidityChange={updateEditorValidity} />}
-            {activePanel === "growth" && <GrowthPanel kit={kit} activeSkill={activeSkill} setActiveSkill={setActiveSkill} updateKit={updateKit} onEditorValidityChange={updateEditorValidity} />}
-            {activePanel === "logic" && <LogicPanel kit={kit} activeSkill={activeSkill} setActiveSkill={setActiveSkill} updateKit={updateKit} onEditorValidityChange={updateEditorValidity} />}
+            {activePanel === "skills" && <SkillPanel kit={kit} activeSkill={selectedActiveSkill} setActiveSkill={selectActiveSkill} updateKit={updateKit} onEditorValidityChange={updateEditorValidity} />}
+            {activePanel === "growth" && <GrowthPanel kit={kit} activeSkill={selectedActiveSkill} setActiveSkill={selectActiveSkill} updateKit={updateKit} onEditorValidityChange={updateEditorValidity} />}
+            {activePanel === "logic" && <LogicPanel kit={kit} activeSkill={selectedActiveSkill} setActiveSkill={selectActiveSkill} updateKit={updateKit} onEditorValidityChange={updateEditorValidity} />}
             {activePanel === "simulation" && <SimulationPanel roster={roster} teamCharacterIds={teamCharacterIds} setTeamCharacterIds={setTeamCharacterIds} kit={kit} eventsJson={eventsJson} setEventsJson={setEventsJson} teamRulesJson={teamRulesJson} setTeamRulesJson={setTeamRulesJson} initialMeter={initialMeter} setInitialMeter={setInitialMeter} simulation={simulation} busy={busy} runSimulation={runSimulation} />}
             {activePanel === "evaluation" && <EvaluationPanel kit={kit} evaluation={evaluation} busy={busy} onEvaluate={() => void evaluate()} draft={draftRecord} hasUnsavedChanges={hasEdits || hasInvalidEditor} onPersistReview={() => void persistReview()} onPreview={() => void previewWriteback()} preview={writebackPreview} confirmed={writebackConfirmed} setConfirmed={setWritebackConfirmed} onWriteback={() => void confirmWriteback()} />}
-            </>}
-          </>}
-        </section>
-      </div>
+             </>}
+             </div>
+           </>}
+         </section>
+         <section hidden={moduleRoute.view !== "review"} aria-label="V6 候选审核工作区" data-testid="combat-v6-review-workspace">
+           <h2>V6 候选审核</h2>
+           {v6CandidateState === "loading" && <p role="status">正在读取当前角色和 Draft 的 V6 候选…</p>}
+           {v6CandidateState === "error" && <p role="alert">{v6CandidateError}</p>}
+           {v6CandidateState === "idle" && <p role="status">请先选择角色并打开已保存的 Authoring Draft。</p>}
+           {v6CandidateState === "loaded" && !v6CandidateRun && <p role="status">当前 Draft 暂无 V6 候选；可在“生成”中启动一份绑定当前修订的候选。</p>}
+           {v6CandidateRun && v6CandidateRun.status !== "SUCCEEDED" && <p role="status">Run {v6CandidateRun.run_id}：{generationRunStatusLabel(v6CandidateRun)}；原始任务记录仍保留。</p>}
+           {v6CandidateIsStale && <p role="alert" data-testid="combat-v6-candidate-stale">候选基于旧 Draft 修订或来源；保留历史供查看，不能写入当前 Draft。</p>}
+           {v6CandidateRun?.status === "SUCCEEDED" && directAuthoringDraft && <V6CandidateAcceptancePanel run={v6CandidateRun} expectedDraftId={directAuthoringDraft.draft_id} expectedDraftRevision={directAuthoringDraft.revision} hasUnboundAuthoringDrafts={false} numericTargets={directAuthoringDraft.numeric_target_catalog?.targets ?? []} currentDraft={directAuthoringDraft.draft} currentDraftIssues={directAuthoringDraft.validation?.issues ?? []} disabled={v6WritesDisabled || v6CandidateIsStale} onBusyChange={setV6CandidateBusy} onLocateNumericTarget={(location) => {const focus = location.fieldPath ?? location.targetId ?? location.authoringId ?? null; setActivePanel("skills"); navigateModuleView("skill_editor", focus);}} onApplied={(saved, run) => {void acceptV6Candidate(saved, run);}} onActivateRun={() => setGenerationRun(v6CandidateRun)} />}
+         </section>
+         <section hidden={moduleRoute.view !== "skill_editor"} aria-label="V6 Typed 技能修订" data-testid="combat-v6-view-skill-revision">
+           {v6RunForCurrentDraft && directAuthoringDraft ? <V6SkillRevisionWorkspace draft={directAuthoringDraft} run={v6RunForCurrentDraft} preferredSlot={moduleRoute.skill ?? activeSkill} providerReady={providerReady} disabled={v6WritesDisabled} onBusyChange={setV6RevisionBusy} onSaved={(saved) => {void openAuthoringDraft(saved.draft_id, saved.character_id);}} onRunRefresh={refreshGenerationRun} /> : <p role="status">Typed 修订仅在成功采纳的 V6 Run 与当前 Draft 角色、来源和审计匹配时显示。</p>}
+         </section>
+       </div>
       {inspectorOpen && kit && <div className="combat-inspector-backdrop">
         <button className="combat-inspector-scrim" type="button" aria-label="关闭设计详情" onClick={() => setInspectorOpen(false)} />
         <aside className="combat-inspector-drawer" id="combat-design-inspector" aria-label="设计详情">

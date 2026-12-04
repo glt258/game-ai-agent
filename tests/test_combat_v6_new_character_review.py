@@ -37,8 +37,8 @@ def _review_app(tmp_path, *, invalid_response=False):
 
 
 def test_v6_review_exposes_exact_candidate_target_metadata(tmp_path):
-    service, source, app = _review_app(tmp_path)
-    with TestClient(app) as client:
+    _service, source, app = _review_app(tmp_path)
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         run = _poll(client, _start_v6(client, source.draft_id, source.revision)["run_id"])
         assert run["status"] == "SUCCEEDED", run.get("error")
         design = run["integrated_numeric_design"]
@@ -49,7 +49,7 @@ def test_v6_review_exposes_exact_candidate_target_metadata(tmp_path):
 
 def test_v6_discovery_filters_draft_prioritizes_pending_and_keeps_get_read_only(tmp_path):
     service, source, app = _review_app(tmp_path)
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         run = _poll(client, _start_v6(client, source.draft_id, source.revision)["run_id"])
         assert run["status"] == "SUCCEEDED", run.get("error")
         # A later failed Run must remain visible in history without hiding the
@@ -86,8 +86,8 @@ def test_v6_discovery_filters_draft_prioritizes_pending_and_keeps_get_read_only(
 
 
 def test_v6_discovery_distinguishes_applied_runs_from_pending_and_rejected(tmp_path):
-    service, source, app = _review_app(tmp_path)
-    with TestClient(app) as client:
+    _service, source, app = _review_app(tmp_path)
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         earlier = _poll(client, _start_v6(client, source.draft_id, source.revision)["run_id"])
         later = _poll(client, _start_v6(client, source.draft_id, source.revision)["run_id"])
         assert earlier["run_id"] != later["run_id"]
@@ -111,7 +111,7 @@ def test_v6_discovery_distinguishes_applied_runs_from_pending_and_rejected(tmp_p
 
 def test_v6_rejection_survives_discovery_is_idempotent_and_does_not_modify_draft(tmp_path):
     service, source, app = _review_app(tmp_path)
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         run = _poll(client, _start_v6(client, source.draft_id, source.revision)["run_id"])
         params = {"character_id": CHARACTER_ID, "generation_contract": "combat_designer_v6_unified", "authoring_draft_id": source.draft_id}
         url = "/api/combat-designer/ai/generation-runs/latest"
@@ -133,7 +133,7 @@ def test_v6_rejection_survives_discovery_is_idempotent_and_does_not_modify_draft
 
 def test_failed_generation_is_history_and_never_restored_as_pending_candidate(tmp_path):
     service, source, app = _review_app(tmp_path, invalid_response=True)
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         run = _poll(client, _start_v6(client, source.draft_id, source.revision)["run_id"])
         assert run["status"] == "FAILED"
         response = client.get("/api/combat-designer/ai/generation-runs/latest", params={
