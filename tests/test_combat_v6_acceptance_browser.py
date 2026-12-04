@@ -89,15 +89,16 @@ def test_partial_acceptance_is_locked_and_restored_after_reload(tmp_path, combat
             page.route("**/api/**", route_api)
             page.goto(combat_browser_url(
                 f"/skills?character_id={source.character_id}&draft_id={source.draft_id}"
-                "&view=review&skill=sk-e"
-            ))
+                "&view=review&skill=sk-e",
+            ), wait_until="networkidle")
             panel = page.get_by_test_id("v6-candidate-acceptance")
             expect(panel).to_be_visible(timeout=30_000)
 
             mode_radios = panel.locator(
                 f'input[type="radio"][name="v6-accept-mode-{run["run_id"]}"]'
             )
-            mode_radios.nth(1).check()
+            mode_radios.nth(1).click()
+            expect(mode_radios.nth(1)).to_be_checked(timeout=5_000)
             panel.get_by_label("采纳技能 Support", exact=False).check()
             with page.expect_response(
                 lambda response: response.request.method == "POST"
