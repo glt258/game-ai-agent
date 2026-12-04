@@ -2252,32 +2252,30 @@ def test_v6_candidate_review_applies_full_and_partial_choices_with_cas(tmp_path)
             assert after_partial.payload["skills"][slot] == source.payload["skills"][slot]
         assert after_partial.payload["skills"]["support"]["name"] != source.payload["skills"]["support"]["name"]
 
-        change = run["integrated_numeric_design"]["calibration_changes"][0]
-        full_saved = client.post(
+        full_after_partial = client.post(
             f"/api/combat-designer/ai/generation-runs/{accepted_run['run_id']}/authoring-draft/apply-candidate",
             json={
                 "expected_draft_revision": partial_saved.json()["draft"]["revision"],
                 "selection": {
                     "mode": "FULL",
-                    "skill_slots": [],
-                    "constellation_ids": [],
-                    "numeric_target_ids": [],
                     "numeric_source_default": "INITIAL",
-                    "numeric_source_overrides": {change["target_id"]: "CALIBRATED"},
-                    "include_core_concept": False,
-                    "include_states": False,
                 },
             },
         )
-        assert full_saved.status_code == 200, full_saved.text
-        full_record = full_saved.json()["draft"]
-        assert full_record["draft_id"] == source.draft_id
-        assert full_record["revision"] == source.revision + 2
-        accepted_values = {item["target_id"] or item["authoring_id"]: str(item["value"])
-                           for item in full_record["draft"]["numeric"]["values"]}
-        assert accepted_values[change["target_id"]] == str(change["after"])
-        assert len(full_record["draft"]["numeric"]["constellations"]) == 6
-        assert full_record["draft"]["finalization"]["status"] == "IN_PROGRESS"
+        assert full_after_partial.status_code == 409, full_after_partial.text
+        assert full_after_partial.json()["error"]["code"] == "COMBAT_V6_FULL_AFTER_PARTIAL_NOT_ALLOWED"
+        assert any(
+            blocker["code"] == "V6_FULL_AFTER_PARTIAL_NOT_ALLOWED"
+            for blocker in full_after_partial.json()["error"]["details"]["blockers"]
+        )
+        with PersistenceUnitOfWork(service.database_path) as unit:
+            after_rejected_full = unit.combat_skillkit_drafts.get(source.draft_id)
+            run_after_rejected_full = unit.combat_skillkit_generation_runs.get(accepted_run["run_id"])
+        assert after_rejected_full.revision == partial_draft["revision"]
+        assert len([
+            item for item in run_after_rejected_full.audits
+            if item.get("stage") == "v6_candidate_acceptance"
+        ]) == 1
 
         # An unrelated editor update makes the accepted candidate stale. A later
         # apply must retain this newer content and report a CAS conflict.
@@ -2296,7 +2294,7 @@ def test_v6_candidate_review_applies_full_and_partial_choices_with_cas(tmp_path)
         stale_apply = client.post(
             f"/api/combat-designer/ai/generation-runs/{accepted_run['run_id']}/authoring-draft/apply-candidate",
             json={
-                "expected_draft_revision": full_record["revision"],
+                "expected_draft_revision": partial_draft["revision"],
                 "selection": partial_selection,
             },
         )
@@ -2307,8 +2305,7 @@ def test_v6_candidate_review_applies_full_and_partial_choices_with_cas(tmp_path)
         assert after_stale_apply.revision == newest.revision
         assert after_stale_apply.payload["creative_brief"] == "并发编辑后保留的内容。"
         assert preserved_run.status == "SUCCEEDED"
-        assert len([item for item in preserved_run.audits if item.get("stage") == "v6_candidate_acceptance"]) == 2
-
+        assert len([item for item in preserved_run.audits if item.get("stage") == "v6_candidate_acceptance"]) == 1
 
 @pytest.fixture
 def accepted_v6_for_skill_revision(tmp_path):

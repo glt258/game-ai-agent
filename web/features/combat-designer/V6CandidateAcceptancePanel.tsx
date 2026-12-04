@@ -26,6 +26,16 @@ function safeMessage(error: unknown, fallback: string): string {
   return error instanceof ApiClientError ? error.message : fallback;
 }
 
+// Parent Run activation can change its write-disabled state, so form controls must finish their own event first.
+function isInteractiveTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.closest("button, input, select, textarea, summary, a, [role=button], [role=radio], [role=checkbox]")) {
+    return true;
+  }
+  const label = target.closest("label");
+  return Boolean(label?.querySelector("input, select, textarea"));
+}
+
 function skillSlotFromFieldPath(fieldPath: string): CombatSkillSlotV2 | null {
   const slotId = /^skills\.([a-z_]+)(?:\.|$)/.exec(fieldPath)?.[1];
   return SLOTS.find((slot) => slot.id === slotId)?.id ?? null;
@@ -524,8 +534,12 @@ function V6CandidateAcceptancePanelState({
     data-testid={stageBOnly ? "v6-stage-b-review" : historyOnly ? "v6-candidate-history" : "v6-candidate-acceptance"}
     data-run-id={run.run_id}
     data-acceptance-state={acceptanceCoverage.status}
-    onPointerDownCapture={() => onActivateRun?.(run.run_id)}
-    onFocusCapture={() => onActivateRun?.(run.run_id)}
+    onPointerDownCapture={(event) => {
+      if (!isInteractiveTarget(event.target)) onActivateRun?.(run.run_id);
+    }}
+    onFocusCapture={(event) => {
+      if (!isInteractiveTarget(event.target)) onActivateRun?.(run.run_id);
+    }}
   >
     <h3>{stageBOnly ? "Stage B 技能机制 · 待人工审核" : readOnly
       ? "已采纳的 V6 方案 · 历史快照"

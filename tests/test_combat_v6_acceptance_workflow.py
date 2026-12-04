@@ -27,6 +27,7 @@ from persistence.combat_skillkit_generation_runs import (
 )
 from persistence.errors import PersistenceWriteConflictError
 from web.app import create_app
+from web.errors import WebApplicationError
 
 
 def _candidate_acceptance_scenario(tmp_path):
@@ -82,9 +83,15 @@ def test_v6_candidate_acceptance_retry_does_not_add_a_second_revision(tmp_path):
     with TestClient(app, client=("127.0.0.1", 50000)) as client:
         accepted = client.post(_acceptance_url(run["run_id"]), json=payload)
         retried = client.post(_acceptance_url(run["run_id"]), json=payload)
+        latest_revision_retried = client.post(
+            _acceptance_url(run["run_id"]),
+            json={**payload, "expected_draft_revision": source.revision + 1},
+        )
 
     assert accepted.status_code == 200, accepted.text
     assert retried.status_code == 409, retried.text
+    assert latest_revision_retried.status_code == 409, latest_revision_retried.text
+    assert latest_revision_retried.json()["error"]["code"] == "COMBAT_V6_CANDIDATE_SCOPE_ALREADY_ACCEPTED"
     assert accepted.json()["draft"]["revision"] == source.revision + 1
 
     with PersistenceUnitOfWork(service.database_path) as unit:
@@ -102,7 +109,115 @@ def test_v6_candidate_acceptance_retry_does_not_add_a_second_revision(tmp_path):
     assert acceptance_audits[0]["from_revision"] == source.revision
     assert acceptance_audits[0]["to_revision"] == source.revision + 1
     assert acceptance_audits[0]["candidate_fingerprint"]
+    assert acceptance_audits[0]["source_fingerprint"] == source.source_fingerprint
+    assert len(acceptance_audits[0]["acceptance_fingerprint"]) == 64
+    assert acceptance_audits[0]["acceptance_kind"] == "INITIAL"
+    assert acceptance_audits[0]["acceptance_status_after"] == "PARTIAL"
     assert acceptance_audits[0]["selection"] == accepted.json()["generation_run"]["audits"][-1]["selection"]
+    assert persisted_run.revision == run["revision"] + 1
+
+
+def test_v6_full_acceptance_cannot_be_replayed_at_the_latest_draft_revision(tmp_path):
+    service, source, _app, run = _candidate_acceptance_scenario(tmp_path)
+    payload = {
+        "expected_draft_revision": source.revision,
+        "selection": {"mode": "FULL", "numeric_source_default": "INITIAL"},
+    }
+
+    accepted = service.apply_v6_candidate(run["run_id"], payload)
+    replay = None
+    try:
+        replay = service.apply_v6_candidate(
+            run["run_id"],
+            {**payload, "expected_draft_revision": accepted["draft"]["revision"]},
+        )
+    except WebApplicationError as error:
+        assert error.status_code == 409
+        assert error.code == "COMBAT_V6_CANDIDATE_SCOPE_ALREADY_ACCEPTED"
+        assert any(
+            blocker["code"] == "V6_CANDIDATE_SCOPE_ALREADY_ACCEPTED"
+            for blocker in error.details["blockers"]
+        )
+    assert replay is None
+
+    with PersistenceUnitOfWork(service.database_path) as unit:
+        draft = unit.combat_skillkit_drafts.get(source.draft_id)
+        persisted_run = unit.combat_skillkit_generation_runs.get(run["run_id"])
+    assert draft.revision == source.revision + 1
+    assert sum(
+        audit.get("stage") == "v6_candidate_acceptance"
+        for audit in persisted_run.audits
+    ) == 1
+
+
+def test_v6_disjoint_partial_acceptances_remain_available(tmp_path):
+    service, source, app, run = _candidate_acceptance_scenario(tmp_path)
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        first = client.post(
+            _acceptance_url(run["run_id"]),
+            json={
+                "expected_draft_revision": source.revision,
+                "selection": _support_acceptance_selection(),
+            },
+        )
+        second = client.post(
+            _acceptance_url(run["run_id"]),
+            json={
+                "expected_draft_revision": source.revision + 1,
+                "selection": {
+                    "mode": "PARTIAL",
+                    "skill_slots": [],
+                    "constellation_ids": ["C1"],
+                    "numeric_target_ids": [],
+                    "numeric_source_default": "INITIAL",
+                    "numeric_source_overrides": {},
+                    "include_core_concept": False,
+                    "include_states": False,
+                },
+            },
+        )
+
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    assert second.json()["draft"]["revision"] == source.revision + 2
+    with PersistenceUnitOfWork(service.database_path) as unit:
+        persisted_run = unit.combat_skillkit_generation_runs.get(run["run_id"])
+    acceptance_audits = [
+        audit for audit in persisted_run.audits
+        if audit.get("stage") == "v6_candidate_acceptance"
+    ]
+    assert len(acceptance_audits) == 2
+    assert [audit["acceptance_kind"] for audit in acceptance_audits] == ["INITIAL", "INCREMENTAL"]
+    assert all(audit["acceptance_status_after"] == "PARTIAL" for audit in acceptance_audits)
+
+
+def test_concurrent_v6_submissions_for_the_same_scope_have_one_winner(tmp_path):
+    service, source, _app, run = _candidate_acceptance_scenario(tmp_path)
+    payload = {
+        "expected_draft_revision": source.revision,
+        "selection": _support_acceptance_selection(),
+    }
+
+    def submit():
+        try:
+            service.apply_v6_candidate(run["run_id"], payload)
+        except WebApplicationError as error:
+            return error.status_code
+        return 200
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(submit) for _ in range(2)]
+        statuses = sorted(future.result(timeout=20) for future in futures)
+
+    assert statuses == [200, 409]
+    with PersistenceUnitOfWork(service.database_path) as unit:
+        draft = unit.combat_skillkit_drafts.get(source.draft_id)
+        persisted_run = unit.combat_skillkit_generation_runs.get(run["run_id"])
+    assert draft.revision == source.revision + 1
+    assert sum(
+        audit.get("stage") == "v6_candidate_acceptance"
+        for audit in persisted_run.audits
+    ) == 1
 
 
 def test_v6_candidate_acceptance_rolls_back_draft_when_run_audit_write_fails(
