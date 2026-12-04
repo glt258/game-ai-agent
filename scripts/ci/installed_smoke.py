@@ -8,6 +8,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+from importlib.resources import files
 from pathlib import Path
 from types import ModuleType
 
@@ -20,6 +21,7 @@ def _assert_installed_module_sources() -> None:
     import agents.official_character_authoring as authoring
     import along_street_resources as resources
     import character_intelligence.intent.parser as intent_parser
+    import combat_semantics.design_catalog as design_catalog
     import knowledge.loader as knowledge_loader
     import reference_corpus.loader as reference_loader
     import story.loader as story_loader
@@ -27,6 +29,7 @@ def _assert_installed_module_sources() -> None:
     modules: tuple[tuple[str, ModuleType], ...] = (
         ("agents.official_character_authoring", authoring),
         ("along_street_resources", resources),
+        ("combat_semantics.design_catalog", design_catalog),
         ("character_intelligence.intent.parser", intent_parser),
         ("knowledge.loader", knowledge_loader),
         ("reference_corpus.loader", reference_loader),
@@ -42,6 +45,91 @@ def _assert_installed_module_sources() -> None:
         except ValueError:
             continue
         raise RuntimeError(f"{name} was imported from the repository source tree")
+
+
+def _run_combat_design_guide_smoke() -> None:
+    import importlib
+    import importlib.util
+    from types import ModuleType
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    package_root = files("along_street_resources")
+    public_registry = package_root.joinpath(
+        "public"
+    ).joinpath("combat_design").joinpath("combat_design_public_v1.yaml")
+    private_registry = package_root.joinpath("data").joinpath("combat_design").joinpath(
+        "combat_design_v1.yaml"
+    )
+    if not public_registry.is_file():
+        raise RuntimeError("installed package is missing the synthetic public combat registry")
+    if private_registry.is_file():
+        raise RuntimeError("installed package unexpectedly contains the private combat registry")
+
+    # Import this one router without eagerly importing every installed Web route.
+    # That keeps the smoke bounded to the Guide even when optional local modules exist.
+    web_spec = importlib.util.find_spec("web")
+    if web_spec is None or web_spec.origin is None:
+        raise RuntimeError("installed web package could not be located")
+    web_root = Path(web_spec.origin).resolve().parent
+    packages = {
+        "web": web_root,
+        "web.routes": web_root / "routes",
+        "web.services": web_root / "services",
+    }
+    previous_web_modules = {
+        name: module
+        for name, module in sys.modules.items()
+        if name == "web" or name.startswith("web.")
+    }
+    try:
+        for package_name, package_path in packages.items():
+            module = ModuleType(package_name)
+            module.__path__ = [str(package_path)]
+            module.__package__ = package_name
+            module.__file__ = str(package_path / "__init__.py")
+            sys.modules[package_name] = module
+        route_module = importlib.import_module("web.routes.combat_designer")
+        route_file = route_module.__file__
+        if route_file is None:
+            raise RuntimeError("installed Combat Design Guide route has no source file")
+        try:
+            Path(route_file).resolve().relative_to(SOURCE_ROOT)
+        except ValueError:
+            pass
+        else:
+            raise RuntimeError(
+                "Combat Design Guide route was imported from the repository source tree"
+            )
+
+        app = FastAPI()
+        app.include_router(route_module.router, prefix="/api")
+        with TestClient(
+            app,
+            base_url="http://127.0.0.1",
+            client=("127.0.0.1", 50_000),
+        ) as client:
+            response = client.get("/api/combat-designer/design-guide")
+    finally:
+        for name in tuple(sys.modules):
+            if name == "web" or name.startswith("web."):
+                del sys.modules[name]
+        sys.modules.update(previous_web_modules)
+    if response.status_code != 200:
+        raise RuntimeError(
+            "installed Combat Design Guide request failed: "
+            f"HTTP {response.status_code}"
+        )
+    guide = response.json()
+    if (
+        guide.get("schema_version") != "web-combat-design-guide/0.1"
+        or len(guide.get("attributes", [])) != 6
+        or len(guide.get("professions", [])) != 6
+        or guide.get("reaction_summary", {}).get("approval_status")
+        != "NOT_APPLICABLE_SYNTHETIC_DEMO"
+    ):
+        raise RuntimeError("installed Combat Design Guide returned an invalid public demo payload")
 
 
 def _console_command(name: str = "along-street-character-author") -> list[str]:
@@ -183,8 +271,11 @@ def main() -> int:
         raise RuntimeError("installed smoke must run outside the repository checkout")
     if str(SCRIPT_ROOT) not in sys.path:
         sys.path.insert(0, str(SCRIPT_ROOT))
+    # Exercise the bundled default, not a private data-root override inherited from a shell.
+    os.environ.pop("ALONG_STREET_DATA_ROOT", None)
 
     _assert_installed_module_sources()
+    _run_combat_design_guide_smoke()
     from runtime_paths import resolve_database_path
 
     if (
@@ -208,6 +299,7 @@ def main() -> int:
         "doctor": True,
         "installed_modules": True,
         "runtime_persistence": True,
+        "combat_design_guide": True,
     }
     print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
     return 0

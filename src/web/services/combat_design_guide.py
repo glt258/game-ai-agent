@@ -12,10 +12,13 @@ def read_combat_design_guide() -> dict[str, Any]:
     """Return confirmed taxonomy and unapproved reaction/role design evidence."""
 
     catalog = _load_public_catalog()
-    proposal_document = _read_reaction_proposal_document()
-    proposal_metadata, common_trigger, proposals = _parse_reaction_proposals(
-        proposal_document
-    )
+    if getattr(catalog, "source_kind", None) == "SYNTHETIC_PUBLIC":
+        proposal_metadata, common_trigger, proposals = _synthetic_public_metadata()
+    else:
+        proposal_document = _read_reaction_proposal_document()
+        proposal_metadata, common_trigger, proposals = _parse_reaction_proposals(
+            proposal_document
+        )
 
     attributes = [
         {
@@ -76,6 +79,8 @@ def read_combat_design_guide() -> dict[str, Any]:
 
 def _experiment_summary(record: dict[str, Any]) -> str:
     concept_status = record.get("concept_status")
+    if concept_status == "SYNTHETIC_PUBLIC_DEMO":
+        return "合成公共 Registry 示例；不引用历史实验、角色 Canon 或 Runtime 规则。"
     if concept_status == "SHARED_GENERIC_EXPERIMENTAL_ASSIGNMENT":
         return "历史实验只覆盖共用通用配置；未发现独立机制或正式批准。"
     if concept_status == "USER_PROVIDED_EXPERIMENT_CONCEPT":
@@ -118,14 +123,24 @@ def _read_reaction_proposal_document() -> str:
         ) from error
 
 
-def _load_public_catalog() -> Any:
-    """Read the repository's packaged public registry, never an external world root."""
+def _synthetic_public_metadata() -> tuple[dict[str, str], str, dict[str, dict[str, str]]]:
+    """Describe the public demo without reading project-specific design documents."""
 
-    project_root = Path(__file__).resolve().parents[3]
-    public_data_root = project_root / "src" / "along_street_resources" / "data"
-    if not public_data_root.is_dir():
-        raise RuntimeError("The packaged public combat-design data directory is unavailable.")
-    return load_combat_design_catalog(public_data_root)
+    return (
+        {
+            "design_status": "SYNTHETIC_PUBLIC_DEMO",
+            "experiment_status": "SYNTHETIC_PUBLIC_DEMO",
+            "approval_status": "NOT_APPLICABLE_SYNTHETIC_DEMO",
+        },
+        "合成公共 Registry 不定义游戏内触发条件。",
+        {},
+    )
+
+
+def _load_public_catalog() -> Any:
+    """Use the explicit private override or packaged synthetic public default."""
+
+    return load_combat_design_catalog()
 
 
 def _parse_reaction_proposals(

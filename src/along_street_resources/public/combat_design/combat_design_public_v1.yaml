@@ -1,0 +1,235 @@
+schema_version: along-street-combat-design/1.0.0
+
+# These six labels and IDs preserve the existing shared taxonomy. All explanatory
+# examples below are synthetic display data and are not Canon or Runtime rules.
+attribute_registry:
+  - id: kinetic
+    name: 动能
+    design_status: CONFIRMED_DESIGN
+    confirmed_scope: name_and_stable_id
+    mechanic_status: EXPERIMENTAL_FIXTURE
+    mechanic_scope: 合成示例不定义属性机制。
+    source_refs: [synthetic:combat-guide-demo/attribute/kinetic]
+  - id: heat
+    name: 灼热
+    design_status: CONFIRMED_DESIGN
+    confirmed_scope: name_and_stable_id
+    mechanic_status: EXPERIMENTAL_FIXTURE
+    mechanic_scope: 合成示例不定义属性机制。
+    source_refs: [synthetic:combat-guide-demo/attribute/heat]
+  - id: frost
+    name: 凝霜
+    design_status: CONFIRMED_DESIGN
+    confirmed_scope: name_and_stable_id
+    mechanic_status: EXPERIMENTAL_FIXTURE
+    mechanic_scope: 合成示例不定义属性机制。
+    source_refs: [synthetic:combat-guide-demo/attribute/frost]
+  - id: electromagnetic
+    name: 电磁
+    design_status: CONFIRMED_DESIGN
+    confirmed_scope: name_and_stable_id
+    mechanic_status: EXPERIMENTAL_FIXTURE
+    mechanic_scope: 合成示例不定义属性机制。
+    source_refs: [synthetic:combat-guide-demo/attribute/electromagnetic]
+  - id: sonic
+    name: 声振
+    design_status: CONFIRMED_DESIGN
+    confirmed_scope: name_and_stable_id
+    mechanic_status: EXPERIMENTAL_FIXTURE
+    mechanic_scope: 合成示例不定义属性机制。
+    source_refs: [synthetic:combat-guide-demo/attribute/sonic]
+  - id: interference
+    name: 干涉
+    design_status: CONFIRMED_DESIGN
+    confirmed_scope: name_and_stable_id
+    mechanic_status: EXPERIMENTAL_FIXTURE
+    mechanic_scope: 合成示例不定义属性机制。
+    source_refs: [synthetic:combat-guide-demo/attribute/interference]
+
+archetype_registry:
+  - id: assault
+    name: 强袭
+    design_status: CONFIRMED_DESIGN
+    confirmed_scope: taxonomy_name_and_stable_id
+    mechanic_status: EXPERIMENTAL_FIXTURE
+    mechanic_scope: 以下定位字段只是公共演示文本。
+    source_refs: [synthetic:combat-guide-demo/archetype/assault]
+    core_mechanics_proposal_v1:
+      status: SYNTHETIC_PUBLIC_DEMO
+      review_status: NOT_A_FORMAL_PROPOSAL
+      core_action_verbs: [示例动作]
+      player_pursuit: 合成示例，只演示定位文本字段，不定义正式职业追求。
+      basic_mechanic:
+        name: 示例职责
+        definition: 合成文本，不代表可执行机制或角色技能。
+      complete_loop: 合成占位内容，不定义正式战斗循环。
+      design_limits: [不含游戏数值, 不写入 Canon, 不代表 Runtime 实现]
+    core_mechanics_proposal_v1_1:
+      status: SYNTHETIC_PUBLIC_DEMO
+      review_status: NOT_A_FORMAL_PROPOSAL
+  - id: breaker
+    name: 破势
+    design_status: CONFIRMED_DESIGN
+    confirmed_scope: taxonomy_name_and_stable_id
+    mechanic_status: EXPERIMENTAL_FIXTURE
+    mechanic_scope: 以下定位字段只是公共演示文本。
+    source_refs: [synthetic:combat-guide-demo/archetype/breaker]
+    core_mechanics_proposal_v1:
+      status: SYNTHETIC_PUBLIC_DEMO
+      review_status: NOT_A_FORMAL_PROPOSAL
+      core_action_verbs: [示例动作]
+      player_pursuit: 合成示例，只演示定位文本字段，不定义正式职业追求。
+      basic_mechanic:
+        name: 示例职责
+        definition: 合成文本，不代表可执行机制或角色技能。
+      complete_loop: 合成占位内容，不定义正式战斗循环。
+      design_limits: [不含游戏数值, 不写入 Canon, 不代表 Runtime 实现]
+    core_mechanics_proposal_v1_1:
+      status: SYNTHETIC_PUBLIC_DEMO
+      review_status: NOT_A_FORMAL_PROPOSAL
+  - id: catalyst
+    name: 触媒
+    design_status: CONFIRMED_DESIGN
+    confirmed_scope: taxonomy_name_and_stable_id
+    mechanic_status: EXPERIMENTAL_FIXTURE
+    mechanic_scope: 以下定位字段只是公共演示文本。
+    source_refs: [synthetic:combat-guide-demo/archetype/catalyst]
+    core_mechanics_proposal_v1:
+      status: SYNTHETIC_PUBLIC_DEMO
+      review_status: NOT_A_FORMAL_PROPOSAL
+      core_action_verbs: [示例动作]
+      player_pursuit: 合成示例，只演示定位文本字段，不定义正式职业追求。
+      basic_mechanic:
+        name: 示例职责
+        definition: 合成文本，不代表可执行机制或角色技能。
+      complete_loop: 合成占位内容，不定义正式战斗循环。
+      design_limits: [不含游戏数值, 不写入 Canon, 不代表 Runtime 实现]
+    core_mechanics_proposal_v1_1:
+      status: SYNTHETIC_PUBLIC_DEMO
+      review_status: NOT_A_FORMAL_PROPOSAL
+  - id: coordinator
+    name: 协击
+    design_status: CONFIRMED_DESIGN
+    confirmed_scope: taxonomy_name_and_stable_id
+    mechanic_status: EXPERIMENTAL_FIXTURE
+    mechanic_scope: 以下定位字段只是公共演示文本。
+    source_refs: [synthetic:combat-guide-demo/archetype/coordinator]
+    core_mechanics_proposal_v1:
+      status: SYNTHETIC_PUBLIC_DEMO
+      review_status: NOT_A_FORMAL_PROPOSAL
+      core_action_verbs: [示例动作]
+      player_pursuit: 合成示例，只演示定位文本字段，不定义正式职业追求。
+      basic_mechanic:
+        name: 示例职责
+        definition: 合成文本，不代表可执行机制或角色技能。
+      complete_loop: 合成占位内容，不定义正式战斗循环。
+      design_limits: [不含游戏数值, 不写入 Canon, 不代表 Runtime 实现]
+    core_mechanics_proposal_v1_1:
+      status: SYNTHETIC_PUBLIC_DEMO
+      review_status: NOT_A_FORMAL_PROPOSAL
+  - id: amplifier
+    name: 增幅
+    design_status: CONFIRMED_DESIGN
+    confirmed_scope: taxonomy_name_and_stable_id
+    mechanic_status: EXPERIMENTAL_FIXTURE
+    mechanic_scope: 以下定位字段只是公共演示文本。
+    source_refs: [synthetic:combat-guide-demo/archetype/amplifier]
+    core_mechanics_proposal_v1:
+      status: SYNTHETIC_PUBLIC_DEMO
+      review_status: NOT_A_FORMAL_PROPOSAL
+      core_action_verbs: [示例动作]
+      player_pursuit: 合成示例，只演示定位文本字段，不定义正式职业追求。
+      basic_mechanic:
+        name: 示例职责
+        definition: 合成文本，不代表可执行机制或角色技能。
+      complete_loop: 合成占位内容，不定义正式战斗循环。
+      design_limits: [不含游戏数值, 不写入 Canon, 不代表 Runtime 实现]
+    core_mechanics_proposal_v1_1:
+      status: SYNTHETIC_PUBLIC_DEMO
+      review_status: NOT_A_FORMAL_PROPOSAL
+  - id: guard
+    name: 守护
+    design_status: CONFIRMED_DESIGN
+    confirmed_scope: taxonomy_name_and_stable_id
+    mechanic_status: EXPERIMENTAL_FIXTURE
+    mechanic_scope: 以下定位字段只是公共演示文本。
+    source_refs: [synthetic:combat-guide-demo/archetype/guard]
+    core_mechanics_proposal_v1:
+      status: SYNTHETIC_PUBLIC_DEMO
+      review_status: NOT_A_FORMAL_PROPOSAL
+      core_action_verbs: [示例动作]
+      player_pursuit: 合成示例，只演示定位文本字段，不定义正式职业追求。
+      basic_mechanic:
+        name: 示例职责
+        definition: 合成文本，不代表可执行机制或角色技能。
+      complete_loop: 合成占位内容，不定义正式战斗循环。
+      design_limits: [不含游戏数值, 不写入 Canon, 不代表 Runtime 实现]
+    core_mechanics_proposal_v1_1:
+      status: SYNTHETIC_PUBLIC_DEMO
+      review_status: NOT_A_FORMAL_PROPOSAL
+
+character_combat_references: []
+
+experimental_actor_fixtures:
+  - id: public-demo-training-actor
+    name: 合成训练单位
+    design_status: EXPERIMENTAL_FIXTURE
+    archetype_id: assault
+    attribute_id: kinetic
+    source_refs: [synthetic:combat-guide-demo/actor/training-unit]
+
+concept_boundaries:
+  - id: archetype-vs-combat-role-profile
+    statement: 合成示例不推导任何生产 CombatRoleProfile 映射。
+    archetype_to_combat_role_mapping: []
+    source_refs: [synthetic:combat-guide-demo/boundary/role-profile]
+
+recovery_status:
+  - id: public-demo-recovery-boundary
+    status: SYNTHETIC_PUBLIC_DEMO
+    description: 公共演示 Registry 是只读示例，不代表角色设计或持久化状态。
+    source_refs: [synthetic:combat-guide-demo/recovery-boundary]
+
+reaction_registry:
+  historical_runtime_contract:
+    id: public-demo-reaction-contract
+    design_status: EXPERIMENTAL_FIXTURE
+    trigger: 合成示例不定义任何游戏内触发条件。
+    state_consumption: 不适用；没有关联正式 State。
+    cooldown: 不适用；没有 Runtime 行为。
+    source_refs: [synthetic:combat-guide-demo/reaction-contract]
+  confirmed_rules: []
+  experimental_fixtures:
+    - id: public-demo-reaction-example
+      name: 合成反应示例
+      elements: [kinetic, heat]
+      design_status: EXPERIMENTAL_FIXTURE
+      concept_status: SYNTHETIC_PUBLIC_DEMO
+      prototype_summary: 仅展示目录字段，不声明机制、触发条件、数值或 Runtime 效果。
+      historical_runtime_contract_ref: public-demo-reaction-contract
+      source_refs: [synthetic:combat-guide-demo/reaction/example]
+
+skill_slot_contract:
+  id: skill-slot-contract-v1
+  source_semantics:
+    fields:
+      - skill_slot
+      - source_skill_id
+      - action_kind
+      - trigger_kind
+      - actor_id
+      - owner_actor_id
+      - action_id
+      - cause_damage_id
+    source_refs: [synthetic:combat-guide-demo/skill-source-semantics]
+  slots:
+    - id: passive
+      demo_note: 只保留既有槽位 ID，不提供正式技能语义。
+    - id: E
+      demo_note: 只保留既有槽位 ID，不提供正式技能语义。
+    - id: Q
+      demo_note: 只保留既有槽位 ID，不提供正式技能语义。
+    - id: support
+      demo_note: 只保留既有槽位 ID，不提供正式技能语义。
+    - id: R
+      demo_note: 只保留既有槽位 ID，不提供正式技能语义。
