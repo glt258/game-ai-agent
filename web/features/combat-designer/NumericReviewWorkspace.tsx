@@ -2,18 +2,13 @@
 
 import {useState} from "react";
 import type {ComponentType} from "react";
-import type {CombatMechanicDecision, CombatSkillSlotV2, CombatNumericDesignBasis, CombatNumericMechanismExplanation, CombatNumericOverallAssessment, CombatNumericParameterRationale, CombatSkillKitGenerationRunV2} from "../../lib/api/types";
+import {COMBAT_SKILL_SLOTS} from "./combat-labels";
+import type {CombatAuthoringDraftNumeric, CombatMechanicDecision, CombatSkillSlotV2, CombatNumericDesignBasis, CombatNumericMechanismExplanation, CombatNumericOverallAssessment, CombatNumericParameterRationale, CombatSkillKitGenerationRunV2} from "../../lib/api/types";
 import {diffNumericLevels, numericGroupId, presentAuthoringAction, presentNumericUnit} from "./presentation";
 
+export {COMBAT_SKILL_SLOTS};
+
 export const AUTHORING_SKILL_LEVEL_COUNT = 15;
-export const COMBAT_SKILL_SLOTS: Array<{id: CombatSkillSlotV2; label: string}> = [
-  {id: "basic_attack", label: "普通攻击"},
-  {id: "passive", label: "被动"},
-  {id: "e", label: "E"},
-  {id: "q", label: "Q"},
-  {id: "support", label: "Support"},
-  {id: "r", label: "R"},
-];
 const SLOTS = COMBAT_SKILL_SLOTS;
 export type NumericReviewDiffProps = {
   label: string;
@@ -23,32 +18,7 @@ export type NumericReviewDiffProps = {
   afterLabel?: string;
 };
 type NumericReviewDiffComponent = ComponentType<NumericReviewDiffProps>;
-export type AuthoringNumeric = {
-  schema_version: string;
-  values: Array<{
-    authoring_id: string;
-    target_id?: string | null;
-    target_fingerprint?: string | null;
-    label: string;
-    value: string;
-    unit: string;
-    level_12: string | null;
-    level_15: string | null;
-    level_values: string[];
-  }>;
-  constellations: Array<{
-    id: string;
-    name: string;
-    effect: string;
-    progression_modifiers?: unknown;
-    q_mode_overrides?: unknown[];
-    target_reassignment_on_invalidation?: boolean;
-    axis_followup?: Record<string, unknown> | null;
-    mechanic_modifiers?: unknown[];
-    mechanic_binding_fingerprint?: string | null;
-  }>;
-  rotations: string[];
-};
+export type AuthoringNumeric = CombatAuthoringDraftNumeric;
 export type AuthoringConstellationProposalItem = {
   id: string;
   status: "AVAILABLE" | "CONFLICT" | "APPLIED" | "KEPT_CURRENT" | "REJECTED";

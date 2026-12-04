@@ -46,6 +46,7 @@ BACKEND = [
     "tests/test_combat_numeric_blockers.py::test_known_design_gap_does_not_trigger_another_model_call_and_can_be_rejected",
 ]
 BROWSER = [
+    "tests/test_combat_v6_authoring_browser.py",
     "tests/test_combat_phase3_closure.py::test_complete_authoring_to_runtime_writeback_by_real_browser_clicks",
     "tests/test_combat_mechanic_decisions.py::test_decisions_are_reviewed_by_real_clicks_without_accepting_the_whole_numeric_proposal",
     "tests/test_combat_numeric_blockers.py::test_group_numeric_issue_requires_action_choice_then_reuses_pending_value_in_original_browser",
