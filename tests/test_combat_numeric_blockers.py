@@ -1069,11 +1069,11 @@ def test_partial_failure_is_visible_editable_revalidated_and_accepted_in_browser
             restored_draft = restored_states['draft']
             assert restored_draft['states'][0] == resource_source_text
             assert restored_draft['states'][1:len(original_states)] == original_states[1:]
-            assert [
-                state['state_id'] for state in restored_draft['typed_states']
-            ] == [
-                state['state_id'] for state in before['draft']['typed_states']
-            ]
+            assert {
+                state['state_id']: state for state in restored_draft['typed_states']
+            } == {
+                state['state_id']: state for state in before['draft']['typed_states']
+            }
             source_decision = restored_draft['approved_mechanic_decisions'][
                 'historical_state_source:0'
             ]
