@@ -1,6 +1,7 @@
 import type {
   CombatAuthoringDraftListItem,
   CombatAuthoringDraftRecord,
+  CombatAuthoringDraftValue,
   CombatAuthoringDraftSkill,
   CombatV6CandidateImpact,
   CombatV6CandidateSelection,
@@ -68,6 +69,12 @@ import type {
   SkillPlaygroundRequest,
   SkillPlaygroundResponse,
 } from "./types";
+import type {
+  CombatAuthoringDraftCreateResponse,
+  CombatDesignFirstHistoryResponse,
+  CombatDesignerGenerationRun,
+  CombatProviderBudgetStatus,
+} from "./combat-designer-types";
 
 const API_PREFIX = "/api";
 
@@ -734,16 +741,15 @@ function isCombatSkillKitDraft(value: unknown): value is CombatSkillKitDraftReco
     && (value.review === null || isRecord(value.review));
 }
 
-function isCombatAuthoringDraftRecord(value: unknown): value is CombatAuthoringDraftRecord {
-  if (!isRecord(value) || !isRecord(value.draft) || !isRecord(value.validation)) return false;
-  return typeof value.draft_id === "string"
+function isCombatAuthoringDraftCreateResponse(value: unknown): value is CombatAuthoringDraftCreateResponse {
+  return isRecord(value)
+    && typeof value.draft_id === "string"
     && typeof value.character_id === "string"
-    && typeof value.source_fingerprint === "string"
     && typeof value.revision === "number"
-    && typeof value.draft.schema_version === "string"
-    && isRecord(value.draft.skills)
-    && (value.draft.numeric === null || isRecord(value.draft.numeric))
-    && Array.isArray(value.validation.issues);
+    && typeof value.created_at === "string"
+    && typeof value.updated_at === "string"
+    && (typeof value.run_id === "string" || value.run_id === null)
+    && isRecord(value.draft);
 }
 
 function isCombatAuthoringDraftSkill(value: unknown): value is CombatAuthoringDraftSkill {
@@ -752,42 +758,103 @@ function isCombatAuthoringDraftSkill(value: unknown): value is CombatAuthoringDr
     && typeof value.description === "string"
     && typeof value.trigger === "string"
     && Array.isArray(value.actions)
-    && value.actions.every((action: unknown) => typeof action === "string")
+    && value.actions.every((action) => typeof action === "string")
     && (value.required_numeric_fields === undefined
       || (Array.isArray(value.required_numeric_fields)
-        && value.required_numeric_fields.every((field: unknown) => typeof field === "string")))
+        && value.required_numeric_fields.every((field) => typeof field === "string")))
     && (value.typed_mechanic === undefined || value.typed_mechanic === null || isRecord(value.typed_mechanic))
     && (value.mechanic_binding_fingerprint === undefined
       || value.mechanic_binding_fingerprint === null
       || typeof value.mechanic_binding_fingerprint === "string");
 }
 
-function isCombatSkillSlot(value: unknown): value is CombatSkillSlotV2 {
-  return value === "basic_attack" || value === "passive" || value === "e"
-    || value === "q" || value === "support" || value === "r";
+function isCombatDesignFirstPlan(value: unknown): boolean {
+  return isRecord(value)
+    && typeof value.schema_version === "string"
+    && typeof value.source_run_id === "string"
+    && typeof value.source_fingerprint === "string"
+    && typeof value.original_markdown === "string"
+    && typeof value.reviewed_markdown === "string"
+    && typeof value.saved_at === "string"
+    && value.engineering_status === "NOT_ENGINEERED"
+    && (value.draft_revision === undefined || value.draft_revision === null || typeof value.draft_revision === "number");
 }
 
-function isCombatV6CandidateImpact(value: unknown): value is CombatV6CandidateImpact {
-  if (!isRecord(value) || !isRecord(value.target_draft) || !isRecord(value.selection)) return false;
-  const selection = value.selection;
-  return ["CURRENT", "STALE", "NEW"].includes(String(value.draft_state))
-    && (value.target_draft.draft_id === null || typeof value.target_draft.draft_id === "string")
-    && (value.target_draft.revision === null || typeof value.target_draft.revision === "number")
-    && typeof value.target_draft.will_create === "boolean"
-    && typeof value.target_draft.source === "string"
-    && ["FULL", "PARTIAL"].includes(String(selection.mode))
-    && Array.isArray(selection.skill_slots)
-    && Array.isArray(selection.constellation_ids)
-    && Array.isArray(selection.numeric_target_ids)
-    && isRecord(selection.numeric_source_overrides)
-    && isRecord(selection.numeric_value_overrides)
-    && Array.isArray(value.replaces)
-    && Array.isArray(value.preserves)
-    && Array.isArray(value.dependencies)
-    && Array.isArray(value.blockers)
-    && Array.isArray(value.known_issues)
-    && Array.isArray(value.invalidated_mechanic_decisions)
-    && Array.isArray(value.warnings);
+function isCombatAuthoringDraftValue(value: unknown): value is CombatAuthoringDraftValue {
+  if (!isRecord(value)
+    || typeof value.schema_version !== "string"
+    || typeof value.run_id !== "string"
+    || !(value.source_artifact_id === null || typeof value.source_artifact_id === "string")
+    || typeof value.character_name !== "string"
+    || !isRecord(value.combat_identity)
+    || !(value.core_concept === null || isRecord(value.core_concept))
+    || !isRecord(value.skills)
+    || !Object.values(value.skills).every(isCombatAuthoringDraftSkill)
+    || !Array.isArray(value.mechanism_notes)
+    || !value.mechanism_notes.every((note) => typeof note === "string")
+    || !Array.isArray(value.states)
+    || !value.states.every((state) => typeof state === "string")
+    || typeof value.mechanism_gap !== "boolean"
+    || typeof value.r_status !== "string"
+    || !(value.numeric === null
+      || (isRecord(value.numeric)
+        && typeof value.numeric.schema_version === "string"
+        && Array.isArray(value.numeric.values)
+        && value.numeric.values.every((item) => isRecord(item)
+          && typeof item.authoring_id === "string"
+          && typeof item.label === "string"
+          && typeof item.value === "string"
+          && typeof item.unit === "string"
+          && (item.level_12 === null || typeof item.level_12 === "string")
+          && (item.level_15 === null || typeof item.level_15 === "string")
+          && Array.isArray(item.level_values)
+          && item.level_values.every((level) => typeof level === "string"))
+        && Array.isArray(value.numeric.constellations)
+        && value.numeric.constellations.every((item) => isRecord(item)
+          && typeof item.id === "string"
+          && typeof item.name === "string"
+          && typeof item.effect === "string")
+        && Array.isArray(value.numeric.rotations)
+        && value.numeric.rotations.every((rotation) => typeof rotation === "string")))
+    || !(value.stage_c_proposal === null || isRecord(value.stage_c_proposal))
+    || !(value.standard_growth_curve === null || isRecord(value.standard_growth_curve))
+    || !isRecord(value.skill_growth_curves)
+    || !Object.values(value.skill_growth_curves).every((curve) => isRecord(curve)
+      && Object.values(curve).every((levels) => Array.isArray(levels)
+        && levels.every((level) => typeof level === "string")))
+    || (value.design_first_plan !== undefined
+      && value.design_first_plan !== null && !isCombatDesignFirstPlan(value.design_first_plan))
+    || (value.design_first_plan_history !== undefined
+      && (!Array.isArray(value.design_first_plan_history)
+        || !value.design_first_plan_history.every(isCombatDesignFirstPlan)))
+    || (value.display_name !== undefined && typeof value.display_name !== "string")
+    || (value.creative_brief !== undefined && typeof value.creative_brief !== "string")
+    || (value.finalization !== undefined && value.finalization !== null && !isRecord(value.finalization))) return false;
+  return true;
+}
+
+function isCombatAuthoringDraftRecord(value: unknown): value is CombatAuthoringDraftRecord {
+  if (!isRecord(value) || !isRecord(value.validation)) return false;
+  return typeof value.draft_id === "string"
+    && typeof value.character_id === "string"
+    && typeof value.source_fingerprint === "string"
+    && typeof value.revision === "number"
+    && typeof value.updated_at === "string"
+    && (typeof value.run_id === "string" || value.run_id === null)
+    && (value.draft_status === "PARTIAL_DRAFT" || value.draft_status === "COMPLETE_DRAFT")
+    && (value.product_status === "NEEDS_AI_COMPLETION" || value.product_status === "COMPLETE_DRAFT")
+    && typeof value.mechanism_status === "string"
+    && Array.isArray(value.missing_slots)
+    && value.missing_slots.every((slot) => typeof slot === "string")
+    && isCombatAuthoringDraftValue(value.draft)
+    && value.validation.contract === "combat_authoring_draft_v1"
+    && (value.validation.status === "PASSED" || value.validation.status === "INCOMPLETE")
+    && typeof value.validation.revision === "number"
+    && Array.isArray(value.validation.issues)
+    && value.validation.issues.every((issue) => isRecord(issue)
+      && typeof issue.field_path === "string"
+      && typeof issue.rule_code === "string"
+      && typeof issue.message === "string");
 }
 
 function isCombatV6TypedTextReview(value: unknown): value is CombatV6TypedTextReview {
@@ -799,11 +866,67 @@ function isCombatV6TypedTextReview(value: unknown): value is CombatV6TypedTextRe
     && typeof value.draft_revision === "number"
     && typeof value.source_fingerprint === "string"
     && typeof value.target_skill_id === "string"
-    && ["PENDING", "MAPPED", "PRESENTATION_ONLY", "UNVERIFIED", "UNSUPPORTED"].includes(String(value.status))
+    && (value.status === "PENDING"
+      || value.status === "MAPPED"
+      || value.status === "PRESENTATION_ONLY"
+      || value.status === "UNVERIFIED"
+      || value.status === "UNSUPPORTED")
     && Array.isArray(value.typed_mappings)
+    && value.typed_mappings.every((mapping) => isRecord(mapping)
+      && typeof mapping.claim === "string"
+      && Array.isArray(mapping.typed_paths)
+      && mapping.typed_paths.every((path) => typeof path === "string")
+      && typeof mapping.evidence === "string")
     && typeof value.rationale === "string"
-    && (typeof value.reviewed_at === "string" || value.reviewed_at === null)
+    && (value.reviewed_at === null || typeof value.reviewed_at === "string")
     && (value.binding_status === undefined || ["CURRENT", "STALE", "APPLIED"].includes(String(value.binding_status)));
+}
+
+function isCombatSkillSlot(value: unknown): value is CombatSkillSlotV2 {
+  return value === "basic_attack" || value === "passive" || value === "e"
+    || value === "q" || value === "support" || value === "r";
+}
+
+function isCombatAuthoringSkillProposal(
+  value: unknown,
+): value is NonNullable<CombatDesignerGenerationRun["authoring_skill_proposals"]>[number] {
+  if (!isRecord(value)
+    || typeof value.attempt_id !== "string"
+    || !isCombatSkillSlot(value.slot)
+    || typeof value.expected_revision !== "number"
+    || !isCombatAuthoringDraftSkill(value.skill)
+    || (Object.hasOwn(value, "draft_id") && typeof value.draft_id !== "string")
+    || (Object.hasOwn(value, "current_draft_revision")
+      && value.current_draft_revision !== null && typeof value.current_draft_revision !== "number")
+    || (Object.hasOwn(value, "before")
+      && value.before !== null && !isCombatAuthoringDraftSkill(value.before))
+    || (Object.hasOwn(value, "scope_conflicts")
+      && (!Array.isArray(value.scope_conflicts) || !value.scope_conflicts.every(isCombatSkillRevisionScopeConflict)))
+    || (Object.hasOwn(value, "typed_text_review") && !isCombatV6TypedTextReview(value.typed_text_review))) return false;
+
+  const typedSource = value.typed_source_mechanics;
+  return (value.compatibility_status === "CURRENT" || value.compatibility_status === "STALE")
+    && (value.status === "REVIEW_REQUIRED" || value.status === "STALE")
+    && (!Object.hasOwn(value, "typed_source_mechanics")
+    || (isRecord(typedSource)
+      && (!Object.hasOwn(typedSource, "reactive_damage")
+        || (Array.isArray(typedSource.reactive_damage) && typedSource.reactive_damage.every(isRecord)))));
+}
+
+function isCombatSkillRevisionScopeConflict(value: unknown): boolean {
+  return isRecord(value)
+    && value.code === "SINGLE_SKILL_SHARED_DEPENDENCY_CHANGED"
+    && (value.namespace === "resource" || value.namespace === "state")
+    && typeof value.reference_id === "string"
+    && typeof value.reference_label === "string"
+    && isCombatSkillSlot(value.target_slot)
+    && Array.isArray(value.dependent_skill_slots)
+    && value.dependent_skill_slots.every(isCombatSkillSlot)
+    && Array.isArray(value.target_actions_before)
+    && value.target_actions_before.every((item) => isRecord(item) && typeof item.kind === "string" && typeof item.field_path === "string")
+    && Array.isArray(value.target_actions_after)
+    && value.target_actions_after.every((item) => isRecord(item) && typeof item.kind === "string" && typeof item.field_path === "string")
+    && typeof value.message === "string";
 }
 
 function isCombatAuthoringDraftListItem(value: unknown): value is CombatAuthoringDraftListItem {
@@ -817,6 +940,12 @@ function isCombatAuthoringDraftListItem(value: unknown): value is CombatAuthorin
     && (typeof value.run_id === "string" || value.run_id === null)
     && typeof value.character_name === "string"
     && (value.r_status === "DEFINED" || value.r_status === "NO_SKILL" || value.r_status === "UNKNOWN")
+    && (value.creative_status === undefined || value.creative_status === "DRAFT" || value.creative_status === "FINALIZED")
+    && (value.design_content_status === undefined
+      || value.design_content_status === "EMPTY"
+      || value.design_content_status === "STRUCTURED"
+      || value.design_content_status === "PLAN_SAVED")
+    && (value.display_name === undefined || typeof value.display_name === "string")
     && isRecord(value.skill_names)
     && Object.values(value.skill_names).every((name) => typeof name === "string");
 }
@@ -845,16 +974,53 @@ function isCombatSkillKitAiResult(value: unknown): value is CombatSkillKitAiResu
     && isRecord(value.provider_audit);
 }
 
-function isCombatSkillKitGenerationRun(value: unknown): value is CombatSkillKitGenerationRunV2 {
+function isIntegratedNumericDesign(value: unknown): boolean {
+  if (!isRecord(value) || value.schema_version !== "integrated_skill_numeric_design/1")
+    return false;
+  const isStageProposal = (stageValue: unknown, stage: "stage_b" | "stage_c") => {
+    if (!isRecord(stageValue) || stageValue.source_stage !== stage || !isRecord(stageValue.proposal))
+      return false;
+    return Array.isArray(stageValue.proposal.values)
+      && stageValue.proposal.values.every((entry) => isRecord(entry)
+        && typeof entry.authoring_id === "string"
+        && (entry.target_id === null || typeof entry.target_id === "string")
+        && typeof entry.label === "string"
+        && (typeof entry.value === "string" || typeof entry.value === "number")
+        && typeof entry.unit === "string")
+      && Array.isArray(stageValue.proposal.constellations)
+      && stageValue.proposal.constellations.every((item) => isRecord(item)
+        && typeof item.id === "string"
+        && typeof item.name === "string"
+        && typeof item.effect === "string")
+      && isRecord(stageValue.proposal.design_basis);
+  };
+  return (value.status === "INITIAL_DESIGN_READY" || value.status === "CALIBRATED")
+    && isStageProposal(value.initial, "stage_b")
+    && (value.calibrated === null || isStageProposal(value.calibrated, "stage_c"))
+    && Array.isArray(value.calibration_changes)
+    && value.calibration_changes.every((change) => isRecord(change)
+      && typeof change.target_id === "string"
+      && (typeof change.before === "string" || typeof change.before === "number")
+      && (typeof change.after === "string" || typeof change.after === "number")
+      && typeof change.reason === "string"
+      && typeof change.affected_design === "string"
+      && change.mechanism_impact === "NONE")
+    && Array.isArray(value.mechanism_adjustment_suggestions)
+    && value.mechanism_adjustment_suggestions.every((item) => typeof item === "string")
+    && isRecord(value.fingerprints)
+    && Object.values(value.fingerprints).every((item) => typeof item === "string");
+}
+
+function isCombatSkillKitGenerationRun(value: unknown): value is CombatDesignerGenerationRun {
   return isRecord(value)
     && value.schema_version === "combat-skillkit-generation-run/2.0"
     && (value.pipeline_version === 1 || value.pipeline_version === 2 || value.pipeline_version === 3 || value.pipeline_version === 4 || value.pipeline_version === 5 || value.pipeline_version === 6)
+    && (!Object.hasOwn(value, "generation_contract") || value.generation_contract === null || value.generation_contract === "combat_designer_v6_unified")
+    && (!Object.hasOwn(value, "generation_mode") || value.generation_mode === null || value.generation_mode === "runtime" || value.generation_mode === "design_first")
+    && (!Object.hasOwn(value, "input_authoring_draft") || value.input_authoring_draft === null || (isRecord(value.input_authoring_draft) && typeof value.input_authoring_draft.draft_id === "string" && typeof value.input_authoring_draft.revision === "number"))
+    && (!Object.hasOwn(value, "authoring_name_recovery_available") || typeof value.authoring_name_recovery_available === "boolean")
+    && (value.pipeline_version !== 6 || (value.workflow_mode === "product_workbench_vnext" && value.generation_contract === "combat_designer_v6_unified"))
     && (!Object.hasOwn(value, "workflow_mode") || value.workflow_mode === null || value.workflow_mode === "legacy_full" || value.workflow_mode === "product_workbench_vnext")
-    && (!Object.hasOwn(value, "generation_contract")
-      || value.generation_contract === null
-      || (value.generation_contract === "combat_designer_v6_unified"
-        && value.workflow_mode === "product_workbench_vnext"
-        && value.pipeline_version === 6))
     && typeof value.run_id === "string"
     && typeof value.character_id === "string"
     && (!Object.hasOwn(value, "brief") || typeof value.brief === "string")
@@ -867,13 +1033,12 @@ function isCombatSkillKitGenerationRun(value: unknown): value is CombatSkillKitG
     && (value.core_proposal === null || isRecord(value.core_proposal))
     && (value.skill_proposal === null || isRecord(value.skill_proposal))
     && (value.numeric_proposal === null || isRecord(value.numeric_proposal))
+    && (!Object.hasOwn(value, "integrated_numeric_design")
+      || value.integrated_numeric_design === null
+      || isIntegratedNumericDesign(value.integrated_numeric_design))
     && (!Object.hasOwn(value, "authoring_skill_proposals")
       || (Array.isArray(value.authoring_skill_proposals)
-        && value.authoring_skill_proposals.every((proposal: unknown) => isRecord(proposal)
-          && typeof proposal.attempt_id === "string"
-          && isCombatSkillSlot(proposal.slot)
-          && typeof proposal.expected_revision === "number"
-          && isCombatAuthoringDraftSkill(proposal.skill))))
+        && value.authoring_skill_proposals.every(isCombatAuthoringSkillProposal)))
     && (!Object.hasOwn(value, "authoring_name_proposals")
       || (Array.isArray(value.authoring_name_proposals)
         && value.authoring_name_proposals.every((proposal) => isRecord(proposal)
@@ -912,19 +1077,24 @@ function isCombatSkillKitGenerationRun(value: unknown): value is CombatSkillKitG
         && (value.recent_authoring_change.before === null || isRecord(value.recent_authoring_change.before))
         && isRecord(value.recent_authoring_change.after)))
     && (value.final_kit === null || isCombatKit(value.final_kit))
+    && (!Object.hasOwn(value, "generation_base_kit")
+      || value.generation_base_kit === null
+      || isCombatKit(value.generation_base_kit))
     && (value.error === null || isRecord(value.error))
     && Array.isArray(value.audits)
     && typeof value.cancel_requested === "boolean"
     && typeof value.resume_available === "boolean"
     && typeof value.resume_count === "number"
-    && value.max_provider_calls === (
-      value.generation_contract === "combat_designer_v6_unified"
-        ? 6
-        : value.workflow_mode === "product_workbench_vnext"
-          ? 4
+    && (value.generation_mode === "design_first"
+      ? (value.max_provider_calls === 1 || value.max_provider_calls === 2)
+      : value.max_provider_calls === (
+        value.pipeline_version === 6
+          ? 6
+          : value.workflow_mode === "product_workbench_vnext"
+            ? 4
           : value.pipeline_version >= 4 ? 6 : value.pipeline_version >= 2 ? 3 : 2
-    )
-    && value.manual_resume_call_limit === 1
+      ))
+    && value.manual_resume_call_limit === (value.generation_mode === "design_first" ? 0 : 1)
     && typeof value.created_at === "string"
     && typeof value.updated_at === "string";
 }
@@ -979,7 +1149,7 @@ function isStageCRepairWorkspace(value: unknown): value is CombatSkillKitStageCR
 }
 
 function isLLMProviderName(value: unknown): value is LLMProviderName {
-  return value === "deepseek" || value === "openai" || value === "opencode_go" || value === "openai_compatible";
+  return value === "deepseek" || value === "openai" || value === "openai_compatible";
 }
 
 function isLLMProviderSettings(value: unknown): value is LLMProviderSettingsResponse {
@@ -992,7 +1162,7 @@ function isLLMProviderSettings(value: unknown): value is LLMProviderSettingsResp
   return validSource
     && validStatus
     && validCredentialSource
-    && (value.provider === null || isLLMProviderName(value.provider))
+    && (value.provider === null || typeof value.provider === "string")
     && (value.model === null || typeof value.model === "string")
     && (value.base_url === null || typeof value.base_url === "string")
     && typeof value.api_key_configured === "boolean"
@@ -1005,6 +1175,28 @@ function isLLMProviderSettings(value: unknown): value is LLMProviderSettingsResp
       && Array.isArray(provider.known_transport_models)
       && provider.known_transport_models.every((model) => typeof model === "string")
       && typeof provider.supports_chat_completions === "boolean");
+}
+
+function isCombatProviderBudgetStatus(value: unknown): value is CombatProviderBudgetStatus {
+  return isRecord(value)
+    && value.schema_version === "combat-provider-budget-status/1.0"
+    && typeof value.guard_version === "string"
+    && typeof value.guard_enabled === "boolean"
+    && typeof value.ready === "boolean"
+    && typeof value.provider === "string"
+    && value.provider.length > 0
+    && typeof value.model === "string"
+    && value.model.length > 0
+    && (value.configuration_error === null || typeof value.configuration_error === "string")
+    && value.max_transport_attempts === 6
+    && value.max_attempts_per_logical_call === 3
+    && value.stage_b_max_auto_repairs === 1
+    && isRecord(value.output_token_budgets)
+    && value.output_token_budgets.stage_a === 3072
+    && value.output_token_budgets.stage_b_mechanics === 8192
+    && value.output_token_budgets.stage_b_initial_values === 8192
+    && value.output_token_budgets.stage_c === 8192
+    && value.cost_estimate === "UNKNOWN";
 }
 
 function isLLMProviderConnectionTest(value: unknown): value is LLMProviderConnectionTestResponse {
@@ -1272,6 +1464,15 @@ export const apiClient = {
     );
   },
 
+  getCombatProviderBudgetStatus(): Promise<CombatProviderBudgetStatus> {
+    return request(
+      "/combat-designer/provider-budget",
+      {method: "GET"},
+      isCombatProviderBudgetStatus,
+      "COMBAT_PROVIDER_BUDGET_STATUS_INVALID",
+    );
+  },
+
   getPDFExportSources(characterId: string): Promise<PDFExportSourcesResponse> {
     return request(
       `/pdf-export/characters/${encodeURIComponent(characterId)}/sources`,
@@ -1463,6 +1664,82 @@ export const apiClient = {
         || (Array.isArray(value.authoring_drafts) && value.authoring_drafts.every(isCombatAuthoringDraftListItem))), "COMBAT_SKILLKIT_DRAFT_LIST_INVALID");
   },
 
+  createCombatAuthoringDraft(characterId: string, creativeBrief = "", displayName?: string): Promise<CombatAuthoringDraftCreateResponse> {
+    return request(
+      "/combat-designer/authoring-drafts",
+      {method: "POST", body: JSON.stringify({character_id: characterId, creative_brief: creativeBrief, ...(displayName ? {display_name: displayName} : {})})},
+      isCombatAuthoringDraftCreateResponse,
+      "COMBAT_AUTHORING_DRAFT_INVALID",
+    );
+  },
+
+  copyCombatAuthoringDraft(draftId: string, expectedRevision: number, displayName?: string): Promise<CombatAuthoringDraftRecord> {
+    return request(
+      `/combat-designer/authoring-drafts/${encodeURIComponent(draftId)}/copy`,
+      {method: "POST", body: JSON.stringify({expected_revision: expectedRevision, ...(displayName ? {display_name: displayName} : {})})},
+      isCombatAuthoringDraftRecord,
+      "COMBAT_AUTHORING_DRAFT_INVALID",
+    );
+  },
+
+  renameCombatAuthoringDraft(draftId: string, expectedRevision: number, displayName: string): Promise<CombatAuthoringDraftRecord> {
+    return request(
+      `/combat-designer/authoring-drafts/${encodeURIComponent(draftId)}/name`,
+      {method: "PATCH", body: JSON.stringify({expected_revision: expectedRevision, display_name: displayName})},
+      isCombatAuthoringDraftRecord,
+      "COMBAT_AUTHORING_DRAFT_INVALID",
+    );
+  },
+
+  updateCombatAuthoringDraftById(
+    draftId: string,
+    expectedRevision: number,
+    draft: CombatAuthoringDraftValue,
+  ): Promise<CombatAuthoringDraftRecord> {
+    return request(
+      `/combat-designer/authoring-drafts/${encodeURIComponent(draftId)}`,
+      {method: "PUT", body: JSON.stringify({expected_revision: expectedRevision, draft})},
+      isCombatAuthoringDraftRecord,
+      "COMBAT_AUTHORING_DRAFT_INVALID",
+    );
+  },
+
+  deleteCombatAuthoringDraft(draftId: string, expectedRevision: number): Promise<{deleted: boolean; draft_id: string; character_id: string}> {
+    return request(
+      `/combat-designer/authoring-drafts/${encodeURIComponent(draftId)}`,
+      {method: "DELETE", body: JSON.stringify({expected_revision: expectedRevision})},
+      (value): value is {deleted: boolean; draft_id: string; character_id: string} => isRecord(value)
+        && value.deleted === true
+        && typeof value.draft_id === "string"
+        && typeof value.character_id === "string",
+      "COMBAT_AUTHORING_DRAFT_DELETE_INVALID",
+    );
+  },
+
+  listCombatDesignFirstHistory(characterId: string): Promise<CombatDesignFirstHistoryResponse> {
+    return request(
+      `/combat-designer/ai/generation-runs/history?character_id=${encodeURIComponent(characterId)}`,
+      {method: "GET"},
+      (value): value is CombatDesignFirstHistoryResponse => isRecord(value)
+        && value.schema_version === "combat-design-first-history/1.0"
+        && value.runs instanceof Array
+        && value.runs.every((item) => isRecord(item)
+          && typeof item.run_id === "string"
+          && typeof item.created_at === "string"
+          && typeof item.status === "string"
+          && typeof item.brief === "string"
+          && typeof item.core_summary === "string"
+          && typeof item.stage_a_ready === "boolean"
+          && (item.design_status === undefined || item.design_status === null
+            || ["PENDING_REVIEW", "CONFIRMED", "REJECTED"].includes(String(item.design_status)))
+          && (item.source_draft_id === undefined || item.source_draft_id === null || typeof item.source_draft_id === "string")
+          && (item.saved_draft_id === undefined || item.saved_draft_id === null || typeof item.saved_draft_id === "string")
+          && (item.saved_draft_revision === undefined || item.saved_draft_revision === null || typeof item.saved_draft_revision === "number")
+          && (item.saved_draft_exists === undefined || typeof item.saved_draft_exists === "boolean")),
+      "COMBAT_DESIGN_FIRST_HISTORY_INVALID",
+    );
+  },
+
   getCombatSkillKitDraft(draftId: string): Promise<CombatSkillKitDraftRecord> {
     return request(`/combat-designer/drafts/${encodeURIComponent(draftId)}`, {method: "GET"}, isCombatSkillKitDraft, "COMBAT_SKILLKIT_DRAFT_INVALID");
   },
@@ -1475,8 +1752,8 @@ export const apiClient = {
     return request(`/combat-designer/drafts/${encodeURIComponent(draftId)}`, {method: "PUT", body: JSON.stringify({expected_revision: expectedRevision, kit})}, isCombatSkillKitDraft, "COMBAT_SKILLKIT_DRAFT_INVALID");
   },
 
-  evaluateCombatSkillKit(kit: CombatSkillKitV2, draftId?: string, expectedRevision?: number): Promise<CombatSkillKitEvaluation> {
-    return request("/combat-designer/evaluate", {method: "POST", body: JSON.stringify({kit, draft_id: draftId, expected_revision: expectedRevision})}, isCombatSkillKitEvaluation, "COMBAT_SKILLKIT_EVALUATION_INVALID");
+  evaluateCombatSkillKit(kit: CombatSkillKitV2): Promise<CombatSkillKitEvaluation> {
+    return request("/combat-designer/evaluate", {method: "POST", body: JSON.stringify({kit})}, isCombatSkillKitEvaluation, "COMBAT_SKILLKIT_EVALUATION_INVALID");
   },
 
   persistCombatSkillKitDraftReview(draftId: string, expectedRevision: number): Promise<CombatSkillKitEvaluation> {
@@ -1490,51 +1767,95 @@ export const apiClient = {
     return request("/combat-designer/simulate", {method: "POST", body: JSON.stringify(payload)}, isCombatSkillKitSimulation, "COMBAT_SKILLKIT_SIMULATION_INVALID");
   },
 
-  generateCombatSkillKitWithAI(payload: {character_id: string; brief: string; scope: string[]; current_kit?: CombatSkillKitV2; character_context?: Record<string, unknown>}): Promise<CombatSkillKitAiResult> {
+  generateCombatSkillKitWithAI(payload: {character_id: string; brief: string; scope: string[]; current_kit?: CombatSkillKitV2; character_context?: Record<string, unknown>; authoring_draft_id?: string; authoring_draft_revision?: number}): Promise<CombatSkillKitAiResult> {
     return request("/combat-designer/ai/generate", {method: "POST", body: JSON.stringify(payload)}, isCombatSkillKitAiResult, "COMBAT_SKILLKIT_AI_RESULT_INVALID");
   },
 
-  startCombatSkillKitGeneration(payload: {
-    character_id: string;
-    brief: string;
-    scope: string[];
-    workflow_mode?: "legacy_full" | "product_workbench_vnext";
-    generation_contract?: "combat_designer_v6_unified";
-    authoring_draft_id?: string;
-    authoring_draft_revision?: number;
-    current_kit?: CombatSkillKitV2;
-    character_context?: Record<string, unknown>;
-  }): Promise<CombatSkillKitGenerationRunV2> {
+  startCombatSkillKitGeneration(payload: {character_id: string; brief: string; scope: string[]; workflow_mode?: "legacy_full" | "product_workbench_vnext"; generation_contract?: "combat_designer_v6_unified"; generation_mode?: "design_first"; authoring_draft_id?: string; authoring_draft_revision?: number; authoring_bridge?: {allowed_skill_slots: string[]}; current_kit?: CombatSkillKitV2; character_context?: Record<string, unknown>; reuse_core_from_run_id?: string}): Promise<CombatDesignerGenerationRun> {
     return request("/combat-designer/ai/generation-runs", {method: "POST", body: JSON.stringify(payload)}, isCombatSkillKitGenerationRun, "COMBAT_SKILLKIT_GENERATION_RUN_INVALID");
   },
 
-  getCombatSkillKitGenerationRun(runId: string): Promise<CombatSkillKitGenerationRunV2> {
+  getCombatSkillKitGenerationRun(runId: string): Promise<CombatDesignerGenerationRun> {
     return request(`/combat-designer/ai/generation-runs/${encodeURIComponent(runId)}`, {method: "GET"}, isCombatSkillKitGenerationRun, "COMBAT_SKILLKIT_GENERATION_RUN_INVALID");
+  },
+
+  reviewCombatDesignFirstGenerationRun(
+    runId: string,
+    payload: {
+      action: "accept" | "reject";
+      draft_id?: string;
+      expected_revision?: number;
+      markdown?: string;
+      feedback?: string;
+      save_as_new?: boolean;
+      confirm_unbound_source?: boolean;
+    },
+  ): Promise<{
+    generation_run: CombatDesignerGenerationRun;
+    authoring_draft: CombatAuthoringDraftRecord | null;
+  }> {
+    return request(
+      `/combat-designer/ai/generation-runs/${encodeURIComponent(runId)}/design-first-review`,
+      {method: "POST", body: JSON.stringify(payload)},
+      (value): value is {
+        generation_run: CombatDesignerGenerationRun;
+        authoring_draft: CombatAuthoringDraftRecord | null;
+      } => isRecord(value)
+        && isCombatSkillKitGenerationRun(value.generation_run)
+        && (value.authoring_draft === null || isCombatAuthoringDraftRecord(value.authoring_draft)),
+      "COMBAT_SKILLKIT_DESIGN_FIRST_REVIEW_INVALID",
+    );
+  },
+
+  recoverCombatAuthoringNameAttempts(runId: string): Promise<CombatDesignerGenerationRun> {
+    return request(
+      `/combat-designer/ai/generation-runs/${encodeURIComponent(runId)}/recover-authoring-name-attempts`,
+      {method: "POST"},
+      isCombatSkillKitGenerationRun,
+      "COMBAT_SKILLKIT_GENERATION_RUN_INVALID",
+    );
   },
 
   reviewCombatV6Candidate(
     runId: string,
     payload: {expected_draft_revision: number | null; selection: CombatV6CandidateSelection},
   ): Promise<CombatV6CandidateImpact> {
-    const path = "/combat-designer/ai/generation-runs/"
-      + encodeURIComponent(runId) + "/authoring-draft/candidate-impact";
-    return request(path, {method: "POST", body: JSON.stringify(payload)},
-      isCombatV6CandidateImpact, "COMBAT_V6_CANDIDATE_IMPACT_INVALID");
+    return request(
+      `/combat-designer/ai/generation-runs/${encodeURIComponent(runId)}/authoring-draft/candidate-impact`,
+      {method: "POST", body: JSON.stringify(payload)},
+      (value): value is CombatV6CandidateImpact => isRecord(value)
+        && ["CURRENT", "STALE", "NEW"].includes(String(value.draft_state))
+        && isRecord(value.target_draft)
+        && Array.isArray(value.replaces)
+        && Array.isArray(value.preserves)
+        && Array.isArray(value.dependencies)
+        && Array.isArray(value.blockers)
+        && Array.isArray(value.warnings),
+      "COMBAT_V6_CANDIDATE_IMPACT_INVALID",
+    );
   },
 
   applyCombatV6Candidate(
     runId: string,
     payload: {expected_draft_revision: number | null; selection: CombatV6CandidateSelection},
-  ): Promise<{draft: CombatAuthoringDraftRecord; generation_run: CombatSkillKitGenerationRunV2}> {
-    const path = "/combat-designer/ai/generation-runs/"
-      + encodeURIComponent(runId) + "/authoring-draft/apply-candidate";
+  ): Promise<{draft: CombatAuthoringDraftRecord; generation_run: CombatDesignerGenerationRun}> {
     return request(
-      path,
+      `/combat-designer/ai/generation-runs/${encodeURIComponent(runId)}/authoring-draft/apply-candidate`,
       {method: "POST", body: JSON.stringify(payload)},
-      (value): value is {draft: CombatAuthoringDraftRecord; generation_run: CombatSkillKitGenerationRunV2} =>
-        isRecord(value) && isCombatAuthoringDraftRecord(value.draft)
+      (value): value is {draft: CombatAuthoringDraftRecord; generation_run: CombatDesignerGenerationRun} =>
+        isRecord(value)
+        && isCombatAuthoringDraftRecord(value.draft)
         && isCombatSkillKitGenerationRun(value.generation_run),
       "COMBAT_V6_CANDIDATE_APPLY_INVALID",
+    );
+  },
+
+  rejectCombatAuthoringProposal(runId: string, attemptId: string): Promise<CombatDesignerGenerationRun> {
+    return request(
+      `/combat-designer/ai/generation-runs/${encodeURIComponent(runId)}/authoring-draft/proposals/${encodeURIComponent(attemptId)}/reject`,
+      {method: "POST"},
+      isCombatSkillKitGenerationRun,
+      "COMBAT_SKILLKIT_GENERATION_RUN_INVALID",
     );
   },
 
@@ -1550,14 +1871,15 @@ export const apiClient = {
       rationale: string;
     },
   ): Promise<{attempt_id: string; typed_text_review: CombatV6TypedTextReview; idempotent?: boolean; run_revision?: number}> {
-    const path = "/combat-designer/ai/generation-runs/" + encodeURIComponent(runId)
-      + "/authoring-draft/proposals/" + encodeURIComponent(attemptId) + "/typed-review";
     return request(
-      path,
+      `/combat-designer/ai/generation-runs/${encodeURIComponent(runId)}/authoring-draft/proposals/${encodeURIComponent(attemptId)}/typed-review`,
       {method: "POST", body: JSON.stringify(payload)},
       (value): value is {attempt_id: string; typed_text_review: CombatV6TypedTextReview; idempotent?: boolean; run_revision?: number} =>
-        isRecord(value) && value.attempt_id === attemptId
-        && isCombatV6TypedTextReview(value.typed_text_review),
+        isRecord(value)
+        && value.attempt_id === attemptId
+        && isRecord(value.typed_text_review)
+        && value.typed_text_review.proposal_id === attemptId
+        && typeof value.typed_text_review.proposal_content_fingerprint === "string",
       "COMBAT_V6_TYPED_REVIEW_INVALID",
     );
   },
@@ -1575,23 +1897,14 @@ export const apiClient = {
     );
   },
 
-  rejectCombatAuthoringProposal(runId: string, attemptId: string): Promise<CombatSkillKitGenerationRunV2> {
-    return request(
-      `/combat-designer/ai/generation-runs/${encodeURIComponent(runId)}/authoring-draft/proposals/${encodeURIComponent(attemptId)}/reject`,
-      {method: "POST"},
-      isCombatSkillKitGenerationRun,
-      "COMBAT_SKILLKIT_GENERATION_RUN_INVALID",
-    );
-  },
-
   proposeCombatAuthoringName(
     runId: string,
     payload: {target_type: "skill" | "constellation" | "skill_group" | "constellation_group"; target_id: string | null; expected_revision: number; style_theme: string; preference: string; naming_intent?: "NEW" | "REDESIGN" | "POLISH"; replace_attempt_id?: string; source_constellation_proposal_attempt_id?: string},
-  ): Promise<NonNullable<CombatSkillKitGenerationRunV2["authoring_name_proposals"]>[number]> {
+  ): Promise<NonNullable<CombatDesignerGenerationRun["authoring_name_proposals"]>[number]> {
     return request(
       `/combat-designer/ai/generation-runs/${encodeURIComponent(runId)}/authoring-draft/propose-name`,
       {method: "POST", body: JSON.stringify(payload)},
-      (value): value is NonNullable<CombatSkillKitGenerationRunV2["authoring_name_proposals"]>[number] =>
+      (value): value is NonNullable<CombatDesignerGenerationRun["authoring_name_proposals"]>[number] =>
         isRecord(value) && typeof value.attempt_id === "string" && isRecord(value.proposal),
       "COMBAT_AUTHORING_NAME_PROPOSAL_INVALID",
     );
@@ -1602,11 +1915,11 @@ export const apiClient = {
     attemptId: string,
     targetId: string,
     payload: {expected_revision: number; candidate_index: number; name: string},
-  ): Promise<NonNullable<CombatSkillKitGenerationRunV2["authoring_name_proposals"]>[number]> {
+  ): Promise<NonNullable<CombatDesignerGenerationRun["authoring_name_proposals"]>[number]> {
     return request(
       `/combat-designer/ai/generation-runs/${encodeURIComponent(runId)}/authoring-draft/name-proposals/${encodeURIComponent(attemptId)}/items/${encodeURIComponent(targetId)}`,
       {method: "PUT", body: JSON.stringify(payload)},
-      (value): value is NonNullable<CombatSkillKitGenerationRunV2["authoring_name_proposals"]>[number] =>
+      (value): value is NonNullable<CombatDesignerGenerationRun["authoring_name_proposals"]>[number] =>
         isRecord(value) && typeof value.attempt_id === "string" && isRecord(value.proposal),
       "COMBAT_AUTHORING_NAME_EDIT_INVALID",
     );
@@ -1619,12 +1932,12 @@ export const apiClient = {
       expected_revision: number;
       selections: Array<{target_id: string; candidate_index?: number; decision?: "APPLY" | "KEEP_CURRENT"}>;
     },
-  ): Promise<{draft: Record<string, unknown>; generation_run: CombatSkillKitGenerationRunV2}> {
+  ): Promise<{draft: CombatAuthoringDraftRecord; generation_run: CombatDesignerGenerationRun}> {
     return request(
       `/combat-designer/ai/generation-runs/${encodeURIComponent(runId)}/authoring-draft/name-proposals/${encodeURIComponent(attemptId)}/apply`,
       {method: "POST", body: JSON.stringify(payload)},
-      (value): value is {draft: Record<string, unknown>; generation_run: CombatSkillKitGenerationRunV2} =>
-        isRecord(value) && isRecord(value.draft) && isCombatSkillKitGenerationRun(value.generation_run),
+      (value): value is {draft: CombatAuthoringDraftRecord; generation_run: CombatDesignerGenerationRun} =>
+        isRecord(value) && isCombatAuthoringDraftRecord(value.draft) && isCombatSkillKitGenerationRun(value.generation_run),
       "COMBAT_AUTHORING_NAME_BATCH_APPLY_INVALID",
     );
   },
@@ -1633,51 +1946,42 @@ export const apiClient = {
     runId: string,
     attemptId: string,
     payload: {target_id: string; candidate_index: number; expected_revision: number},
-  ): Promise<{draft: Record<string, unknown>; generation_run: CombatSkillKitGenerationRunV2}> {
+  ): Promise<{draft: CombatAuthoringDraftRecord; generation_run: CombatDesignerGenerationRun}> {
     return request(
       `/combat-designer/ai/generation-runs/${encodeURIComponent(runId)}/authoring-draft/name-proposals/${encodeURIComponent(attemptId)}/apply`,
       {method: "POST", body: JSON.stringify(payload)},
-      (value): value is {draft: Record<string, unknown>; generation_run: CombatSkillKitGenerationRunV2} =>
-        isRecord(value) && isRecord(value.draft) && isCombatSkillKitGenerationRun(value.generation_run),
+      (value): value is {draft: CombatAuthoringDraftRecord; generation_run: CombatDesignerGenerationRun} =>
+        isRecord(value) && isCombatAuthoringDraftRecord(value.draft) && isCombatSkillKitGenerationRun(value.generation_run),
       "COMBAT_AUTHORING_NAME_APPLY_INVALID",
     );
   },
 
-  getLatestCombatSkillKitGenerationRun(
-    characterId: string,
-    recovery?: {draftId: string | null; sourceFingerprint: string},
-  ): Promise<CombatSkillKitGenerationRunV2 | null> {
+  getLatestCombatSkillKitGenerationRun(characterId: string, recovery?: {draftId: string | null; sourceFingerprint: string}): Promise<CombatDesignerGenerationRun | null> {
     const params = new URLSearchParams({character_id: characterId});
     if (recovery) {
       params.set("generation_contract", "combat_designer_v6_unified");
       params.set("source_fingerprint", recovery.sourceFingerprint);
       if (recovery.draftId) params.set("authoring_draft_id", recovery.draftId);
     }
-    return request(
-      "/combat-designer/ai/generation-runs/latest?" + params.toString(),
-      {method: "GET"},
-      (value): value is CombatSkillKitGenerationRunV2 | null =>
-        value === null || isCombatSkillKitGenerationRun(value),
-      "COMBAT_SKILLKIT_GENERATION_RUN_INVALID",
-    );
+    return request(`/combat-designer/ai/generation-runs/latest?${params}`, {method: "GET"}, (value): value is CombatDesignerGenerationRun | null => value === null || isCombatSkillKitGenerationRun(value), "COMBAT_SKILLKIT_GENERATION_RUN_INVALID");
   },
 
-  cancelCombatSkillKitGenerationRun(runId: string): Promise<CombatSkillKitGenerationRunV2> {
+  cancelCombatSkillKitGenerationRun(runId: string): Promise<CombatDesignerGenerationRun> {
     return request(`/combat-designer/ai/generation-runs/${encodeURIComponent(runId)}/cancel`, {method: "POST"}, isCombatSkillKitGenerationRun, "COMBAT_SKILLKIT_GENERATION_RUN_INVALID");
   },
 
-  resumeCombatSkillKitGenerationRun(runId: string): Promise<CombatSkillKitGenerationRunV2> {
+  resumeCombatSkillKitGenerationRun(runId: string): Promise<CombatDesignerGenerationRun> {
     return request(`/combat-designer/ai/generation-runs/${encodeURIComponent(runId)}/resume`, {method: "POST"}, isCombatSkillKitGenerationRun, "COMBAT_SKILLKIT_GENERATION_RUN_INVALID");
   },
 
-  replayCombatSkillKitNumericStage(runId: string): Promise<CombatSkillKitGenerationRunV2> {
+  replayCombatSkillKitNumericStage(runId: string): Promise<CombatDesignerGenerationRun> {
     return request(`/combat-designer/ai/generation-runs/${encodeURIComponent(runId)}/replay-stage-c`, {method: "POST"}, isCombatSkillKitGenerationRun, "COMBAT_SKILLKIT_GENERATION_RUN_INVALID");
   },
 
   replayCombatSkillKitStage(
     runId: string,
     stage: "core_concept" | "skill_mechanics" | "numeric_constellations",
-  ): Promise<CombatSkillKitGenerationRunV2> {
+  ): Promise<CombatDesignerGenerationRun> {
     return request(
       `/combat-designer/ai/generation-runs/${encodeURIComponent(runId)}/replay-stage`,
       {method: "POST", body: JSON.stringify({stage})},
@@ -1733,7 +2037,7 @@ export const apiClient = {
       expected_repair_revision: number;
       working_digest: string;
     },
-  ): Promise<CombatSkillKitGenerationRunV2> {
+  ): Promise<CombatDesignerGenerationRun> {
     return request(
       `/combat-designer/ai/generation-runs/${encodeURIComponent(runId)}/stage-b-repair/apply`,
       {method: "POST", body: JSON.stringify(payload)},
@@ -1789,7 +2093,7 @@ export const apiClient = {
       expected_repair_revision: number;
       working_digest: string;
     },
-  ): Promise<CombatSkillKitGenerationRunV2> {
+  ): Promise<CombatDesignerGenerationRun> {
     return request(
       `/combat-designer/ai/generation-runs/${encodeURIComponent(runId)}/stage-c-repair/apply`,
       {method: "POST", body: JSON.stringify(payload)},
@@ -1798,7 +2102,7 @@ export const apiClient = {
     );
   },
 
-  deleteCombatSkillKitDiagnosticArtifact(runId: string): Promise<CombatSkillKitGenerationRunV2> {
+  deleteCombatSkillKitDiagnosticArtifact(runId: string): Promise<CombatDesignerGenerationRun> {
     return request(`/combat-designer/ai/generation-runs/${encodeURIComponent(runId)}/diagnostic-artifact`, {method: "DELETE"}, isCombatSkillKitGenerationRun, "COMBAT_SKILLKIT_GENERATION_RUN_INVALID");
   },
 

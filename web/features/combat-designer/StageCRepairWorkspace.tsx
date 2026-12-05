@@ -1,12 +1,12 @@
 "use client";
 
-import {useEffect, useRef, useState} from "react";
+import {useCallback, useEffect, useRef, useState} from "react";
 
 import {ApiClientError, apiClient} from "../../lib/api/client";
 import type {
-  CombatSkillKitGenerationRunV2,
   CombatSkillKitStageCRepairWorkspace,
 } from "../../lib/api/types";
+import type {CombatDesignerGenerationRun} from "../../lib/api/combat-designer-types";
 import {describeDiagnosticPath, type DiagnosticTarget, type RepairCenterStatus} from "./diagnostics";
 
 type JsonObject = Record<string, unknown>;
@@ -19,6 +19,84 @@ function asObject(value: unknown): JsonObject | null {
 
 function asArray(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
+}
+
+function growthAnchorTargetPath(path: string, proposal: JsonObject | null): string | null {
+  const match = /^growth_curve_overrides\[(\d+)\]\.anchors(?:\[(\d+)\](?:\.factor)?)?$/.exec(path);
+  if (!match) return null;
+
+  const curveIndex = Number(match[1]);
+  const curve = asArray(proposal?.growth_curve_overrides)
+    .map((item) => asObject(item) ?? {})[curveIndex];
+  if (!curve) return null;
+
+  const anchors = asArray(curve.anchors).map((item) => asObject(item) ?? {});
+  const requestedAnchorIndex = match[2] === undefined ? null : Number(match[2]);
+  if (requestedAnchorIndex !== null && anchors[requestedAnchorIndex]) {
+    const requestedAnchor = anchors[requestedAnchorIndex];
+    const requestedLevel = requestedAnchor.level;
+    if (![6, 12, 15].includes(Number(requestedLevel))) {
+      return `growth_curve_overrides[${curveIndex}].anchors[${requestedAnchorIndex}]`;
+    }
+    if (anchors.findIndex((anchor) => anchor.level === requestedLevel) !== requestedAnchorIndex) {
+      return `growth_curve_overrides[${curveIndex}].anchors[${requestedAnchorIndex}]`;
+    }
+    return `growth_curve_overrides[${curveIndex}].anchors[${requestedAnchorIndex}].factor`;
+  }
+
+  const expectedLevels = [6, 12, 15];
+  const targetLevel = expectedLevels.find((level) =>
+    anchors.filter((anchor) => anchor.level === level).length !== 1,
+  ) ?? 6;
+  const existingIndex = anchors.findIndex((anchor) => anchor.level === targetLevel);
+  const anchorIndex = existingIndex >= 0 ? existingIndex : expectedLevels.indexOf(targetLevel);
+  return `growth_curve_overrides[${curveIndex}].anchors[${anchorIndex}].factor`;
+}
+
+function growthAnchorRepairMessage(
+  path: string,
+  proposal: JsonObject | null,
+  targets: CombatSkillKitStageCRepairWorkspace["targets"],
+): string | null {
+  const match = /^growth_curve_overrides\[(\d+)\]\.anchors(?:\[(\d+)\](?:\.factor)?)?$/.exec(path);
+  if (!match) return null;
+
+  const curveIndex = Number(match[1]);
+  const curve = asArray(proposal?.growth_curve_overrides)
+    .map((item) => asObject(item) ?? {})[curveIndex];
+  if (!curve) return null;
+
+  const anchors = asArray(curve.anchors).map((item) => asObject(item) ?? {});
+  const counts = new Map([6, 12, 15].map((level) => [level, 0]));
+  for (const anchor of anchors) {
+    if (typeof anchor.level === "number" && counts.has(anchor.level)) {
+      counts.set(anchor.level, (counts.get(anchor.level) ?? 0) + 1);
+    }
+  }
+  const missingLevels = [6, 12, 15].filter((level) => counts.get(level) === 0);
+  const duplicateLevels = [6, 12, 15].filter((level) => (counts.get(level) ?? 0) > 1);
+  const curveTargets = asArray(curve.target_ids).filter((value): value is string => typeof value === "string");
+  const targetLabels = curveTargets.map((targetId) => {
+    const targetIndex = targets.findIndex((target) => target.key === targetId);
+    const target = targets[targetIndex];
+    return target
+      ? `${numericTargetLabel(targetId, targetIndex)}（${target.purpose}）`
+      : numericTargetLabel(targetId, curveIndex);
+  });
+  const appliesTo = targetLabels.length > 0 ? `，用于${targetLabels.join("、")}` : "";
+  if (missingLevels.length > 0) {
+    return `自定义曲线 ${curveIndex + 1}${appliesTo}缺少等级 ${missingLevels.join("、")} 成长锚点。请填写对应等级系数后保存并重新校验。`;
+  }
+  if (duplicateLevels.length > 0) {
+    return `自定义曲线 ${curveIndex + 1}${appliesTo}重复配置了等级 ${duplicateLevels.join("、")} 锚点。请删除多余锚点后保存并重新校验。`;
+  }
+
+  const anchorIndex = match[2] === undefined ? null : Number(match[2]);
+  const anchor = anchorIndex === null ? null : anchors[anchorIndex];
+  const level = typeof anchor?.level === "number" ? anchor.level : null;
+  return level !== null
+    ? `自定义曲线 ${curveIndex + 1}${appliesTo}的等级 ${level} 锚点系数无效。请填写有限正数后保存并重新校验。`
+    : `自定义曲线 ${curveIndex + 1}${appliesTo}的成长锚点需要检查。请分别配置等级 6、12、15 后保存并重新校验。`;
 }
 
 function formatValue(value: unknown, limit = 600): string {
@@ -45,8 +123,8 @@ export function StageCRepairWorkspace({
   focusTarget,
   onDiagnosticStatus,
 }: {
-  run: CombatSkillKitGenerationRunV2;
-  onApplied: (run: CombatSkillKitGenerationRunV2) => void;
+  run: CombatDesignerGenerationRun;
+  onApplied: (run: CombatDesignerGenerationRun) => void;
   focusTarget: DiagnosticTarget | null;
   onDiagnosticStatus?: (status: RepairCenterStatus, message: string) => void;
 }) {
@@ -58,41 +136,54 @@ export function StageCRepairWorkspace({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const setFromWorkspace = (next: CombatSkillKitStageCRepairWorkspace) => {
+  const setFromWorkspace = useCallback((next: CombatSkillKitStageCRepairWorkspace) => {
     setWorkspace(next);
     setWorkingProposal(structuredClone(next.working_proposal));
     setConfirmed(false);
-  };
+  }, []);
+
+  const loadWorkspace = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      setFromWorkspace(await apiClient.getCombatSkillKitStageCRepairWorkspace(run.run_id));
+    } catch (reason) {
+      setError(reason instanceof ApiClientError ? reason.message : "无法读取本机加密 Stage C 响应。");
+    } finally {
+      setLoading(false);
+    }
+  }, [run.run_id, setFromWorkspace]);
 
   useEffect(() => {
     let active = true;
-    void apiClient.getCombatSkillKitStageCRepairWorkspace(run.run_id).then((next) => {
-      if (active) setFromWorkspace(next);
-    }).catch((reason: unknown) => {
-      if (active) setError(reason instanceof ApiClientError ? reason.message : "无法读取本机加密 Stage C 响应。");
-    }).finally(() => {
-      if (active) setLoading(false);
+    queueMicrotask(() => {
+      if (active) void loadWorkspace();
     });
     return () => { active = false; };
-  }, [run.run_id]);
-
-  const refreshWorkspace = () => {
-    setLoading(true);
-    setError(null);
-    void apiClient.getCombatSkillKitStageCRepairWorkspace(run.run_id).then(setFromWorkspace).catch((reason: unknown) => {
-      setError(reason instanceof ApiClientError ? reason.message : "无法读取本机加密 Stage C 响应。");
-    }).finally(() => setLoading(false));
-  };
+  }, [loadWorkspace]);
 
   useEffect(() => {
-    if (!workspace || !focusTarget?.fieldPath) return;
-    const element = Array.from(document.querySelectorAll<HTMLElement>("[data-diagnostic-path]"))
-      .find((candidate) => candidate.dataset.diagnosticPath === focusTarget.fieldPath);
+    const targetPath = focusTarget?.fieldPath ?? workspace?.validation.field_errors[0]?.field_path;
+    if (!workspace || !targetPath) return;
+    const fields = Array.from(document.querySelectorAll<HTMLElement>("[data-diagnostic-path]"));
+    const exact = fields.find((candidate) => candidate.dataset.diagnosticPath === targetPath);
+    const growthPath = exact ? null : growthAnchorTargetPath(targetPath, workingProposal);
+    const element = exact ?? (growthPath
+      ? fields.find((candidate) => candidate.dataset.diagnosticPath === growthPath)
+      : undefined) ?? fields.find((candidate) => candidate.dataset.diagnosticPath === targetPath);
     if (!element) return;
-    element.scrollIntoView({behavior: "smooth", block: "center"});
-    element.classList.add("combat-diagnostic-highlight");
-    window.setTimeout(() => element.classList.remove("combat-diagnostic-highlight"), 2200);
-  }, [focusTarget?.fieldPath, workspace]);
+    const editable = element.matches("input, select, textarea, button")
+      ? element
+      : element.querySelector<HTMLElement>("input, select, textarea, button") ?? element;
+    const details = editable.closest("details");
+    if (details instanceof HTMLDetailsElement) details.open = true;
+    editable.scrollIntoView({behavior: "smooth", block: "center"});
+    editable.classList.add("combat-diagnostic-highlight");
+    window.setTimeout(() => editable.classList.remove("combat-diagnostic-highlight"), 2200);
+    if (editable instanceof HTMLInputElement || editable instanceof HTMLTextAreaElement || editable instanceof HTMLSelectElement || editable instanceof HTMLButtonElement) {
+      editable.focus({preventScroll: true});
+    }
+  }, [focusTarget?.fieldPath, workspace, workingProposal]);
 
   const values = asObject(workingProposal?.values) ?? {};
   const growthOverrides = Array.isArray(workingProposal?.growth_curve_overrides)
@@ -144,6 +235,21 @@ export function StageCRepairWorkspace({
     const anchorIndex = anchors.findIndex((item) => item.level === level);
     if (anchorIndex >= 0) anchors[anchorIndex] = {...anchors[anchorIndex], factor: value};
     else anchors.push({level, factor: value});
+    if (curve) curve.anchors = anchors;
+    next.growth_curve_overrides = curves;
+    setWorkingProposal(next);
+    setNotice(null);
+  };
+
+  const removeGrowthAnchor = (curveIndex: number, anchorIndex: number) => {
+    if (!workingProposal) return;
+    const next = structuredClone(workingProposal);
+    const curves = Array.isArray(next.growth_curve_overrides)
+      ? next.growth_curve_overrides.map((item) => asObject(item) ?? {})
+      : [];
+    const curve = curves[curveIndex];
+    const anchors = Array.isArray(curve?.anchors) ? [...curve.anchors] : [];
+    anchors.splice(anchorIndex, 1);
     if (curve) curve.anchors = anchors;
     next.growth_curve_overrides = curves;
     setWorkingProposal(next);
@@ -308,7 +414,7 @@ export function StageCRepairWorkspace({
 
   return (
     <section className="field-card full combat-stage-b-repair" aria-label="Stage C 数值人工修复工作区" data-testid="stage-c-repair-workspace">
-      <header className="combat-stage-b-repair-heading"><div><p className="section-label">Stage C 数值补充 · 离线操作</p><strong>只编辑数值提案，不修改 Stage A、Stage B、当前草稿或 Canon</strong></div><button className="button-secondary" disabled={busy || loading} onClick={refreshWorkspace}>重新读取</button></header>
+      <header className="combat-stage-b-repair-heading"><div><p className="section-label">Stage C 数值补充 · 离线操作</p><strong>只编辑数值提案，不修改 Stage A、Stage B、当前草稿或 Canon</strong></div><button className="button-secondary" disabled={busy || loading} onClick={() => void loadWorkspace()}>重新读取</button></header>
       {loading && <p>正在读取本机加密 Stage C 工件…</p>}
       {error && <p className="error-text" role="alert">{error}</p>}
       {notice && <p className="status-notice" role="status">{notice}</p>}
@@ -331,9 +437,26 @@ export function StageCRepairWorkspace({
           {growthOverrides.length === 0 && <p>当前没有自定义曲线；校验仍会使用已有标准曲线规则。</p>}
           {growthOverrides.map((curve, index) => {
             const curveTargets = asArray(curve.target_ids).filter((value): value is string => typeof value === "string");
+            const curveTargetLabels = curveTargets.map((targetId) => {
+              const targetIndex = workspace.targets.findIndex((target) => target.key === targetId);
+              const target = workspace.targets[targetIndex];
+              return target
+                ? `${numericTargetLabel(targetId, targetIndex)}（${target.purpose}）`
+                : numericTargetLabel(targetId, index);
+            });
             const anchors = asArray(curve.anchors).map((item) => asObject(item) ?? {});
+            const seenLevels = new Set<number>();
+            const extraAnchors = anchors.flatMap((anchor, anchorIndex) => {
+              const level = typeof anchor.level === "number" ? anchor.level : null;
+              if (level !== null && [6, 12, 15].includes(level) && !seenLevels.has(level)) {
+                seenLevels.add(level);
+                return [];
+              }
+              return [{anchorIndex, level}];
+            });
             return <article className="combat-growth-repair-card" key={`${String(curve.curve_id)}-${index}`} data-diagnostic-path={`growth_curve_overrides[${index}]`}>
               <h4>自定义曲线 {index + 1}</h4>
+              <p>当前关联数值：{curveTargetLabels.join("、") || "尚未选择"}</p>
               <label className="skill-field"><span>应用到数值参数</span><select
                 multiple
                 aria-label={`成长曲线 ${index + 1}关联的数值参数`}
@@ -350,6 +473,12 @@ export function StageCRepairWorkspace({
                   </label>;
                 })}
               </div>
+              {extraAnchors.length > 0 && <ul className="combat-repair-errors" aria-label={`成长曲线 ${index + 1} 多余锚点`}>
+                {extraAnchors.map(({anchorIndex, level}) => <li key={`${index}-${anchorIndex}`} data-diagnostic-path={`growth_curve_overrides[${index}].anchors[${anchorIndex}]`}>
+                  <strong>{level === null ? `第 ${anchorIndex + 1} 条锚点无法识别` : `等级 ${level} 锚点重复或不受支持`}</strong>
+                  <button className="button-secondary" type="button" disabled={busy} onClick={() => removeGrowthAnchor(index, anchorIndex)}>删除此条锚点</button>
+                </li>)}
+              </ul>}
               <details className="combat-repair-readonly-details"><summary>查看曲线技术引用</summary><code>{String(curve.curve_id ?? "未命名曲线")}</code><p>原始目标标识：{curveTargets.join("、") || "未选择"}</p></details>
             </article>;
           })}
@@ -403,7 +532,7 @@ export function StageCRepairWorkspace({
           {workspace.diff.length === 0 ? <p>尚无修改。</p> : <ul className="combat-repair-diff">{workspace.diff.map((item) => <li key={item.field_path}><strong>{describeDiagnosticPath(item.field_path, run)}</strong><div className="combat-ai-scope-diff"><article><span>修复前</span><pre>{formatValue(item.before)}</pre></article><article><span>建议内容</span><pre>{formatValue(item.after)}</pre></article></div><details><summary>查看技术字段路径</summary><code>{item.field_path}</code></details></li>)}</ul>}
           {workspace.normalization_operations.length > 0 && <small>已执行保义归一化：{workspace.normalization_operations.join("、")}</small>}
           {workspace.validation.field_errors.length > 0
-            ? <ul className="combat-repair-errors">{workspace.validation.field_errors.map((item, index) => <li key={`${item.field_path}-${index}`}><strong>{describeDiagnosticPath(item.field_path, run)}</strong><span>{item.message ?? "此项仍未通过结构校验，请继续修复。"}</span><details><summary>查看开发者诊断</summary><code>{item.field_path} · {item.rule_code} · {item.error_type}</code></details></li>)}</ul>
+            ? <ul className="combat-repair-errors">{workspace.validation.field_errors.map((item, index) => <li key={`${item.field_path}-${index}`}><strong>{describeDiagnosticPath(item.field_path, run)}</strong><span>{growthAnchorRepairMessage(item.field_path, workingProposal, workspace.targets) ?? item.message ?? "此项仍未通过结构校验，请继续修复。"}</span><details><summary>查看开发者诊断</summary><code>{item.field_path} · {item.rule_code} · {item.error_type}</code></details></li>)}</ul>
             : workspace.validation.status === "STRUCTURE_VALIDATED" && <p className="status-notice">数值目标与六命座校验通过；确定性编译尚未运行。</p>}
           <div className="combat-repair-actions"><button className="button-secondary" disabled={busy || !changed} onClick={() => void save()}>保存加密数值修订</button><button className="button-secondary" disabled={busy || changed || workspace.status === "NOT_SAVED"} onClick={() => void validate()}>离线重新校验</button></div>
           <label className="combat-repair-confirm"><input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} />我已检查数值与命座差异，确认应用后仅运行确定性编译。</label>

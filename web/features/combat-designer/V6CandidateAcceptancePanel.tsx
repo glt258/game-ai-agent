@@ -1,9 +1,11 @@
-import {useRef, useState} from "react";
+import {useState} from "react";
 import {ApiClientError, apiClient} from "../../lib/api/client";
-import type {CombatAuthoringDraftRecord, CombatAuthoringDraftValidation, CombatAuthoringDraftValue, CombatAuthoringNumericTarget, CombatSkillKitGenerationRunV2, CombatSkillSlotV2, CombatV6CandidateImpact, CombatV6CandidateSelection} from "../../lib/api/types";
-import {skillLabel} from "./diagnostics";
+import type {CombatV6CandidateImpact, CombatV6CandidateSelection} from "../../lib/api/types";
+import type {CombatDesignerGenerationRun} from "../../lib/api/combat-designer-types";
+import {presentCombatDiagnosticMessage, skillLabel, skillSlotFromDiagnosticPath, type CurrentDraftValidation} from "./diagnostics";
 import {numericGroupId, presentAuthoringAction} from "./presentation";
 import {COMBAT_SKILL_SLOTS as SLOTS, STRUCTURED_EVENT_LABELS, STRUCTURED_TARGET_OPTIONS} from "./combat-labels";
+import type {AuthoringDraftRecord, AuthoringNumericTarget} from "./draft-types";
 import {numericProposalLabel, numericTargetReadableLabel, numericUnitLabel, readableCandidateSlotText} from "./draft-presentation";
 import {summarizeV6CandidateAcceptance} from "./v6-candidate-ui-state";
 import {v6ConstellationRelation, v6NumericPresentation} from "./v6-review-presentation";
@@ -36,11 +38,6 @@ function isInteractiveTarget(target: EventTarget | null): boolean {
   return Boolean(label?.querySelector("input, select, textarea"));
 }
 
-function skillSlotFromFieldPath(fieldPath: string): CombatSkillSlotV2 | null {
-  const slotId = /^skills\.([a-z_]+)(?:\.|$)/.exec(fieldPath)?.[1];
-  return SLOTS.find((slot) => slot.id === slotId)?.id ?? null;
-}
-
 function namedReferenceMap(values: unknown, idFields: string[]): Record<string, string> {
   if (!Array.isArray(values)) return {};
   return Object.fromEntries(values.flatMap((value) => {
@@ -51,52 +48,7 @@ function namedReferenceMap(values: unknown, idFields: string[]): Record<string, 
   }));
 }
 
-function sameStringList(left: string[], right: string[]): boolean {
-  return [...left].sort().join("\\u0000") === [...right].sort().join("\\u0000");
-}
-
-function sameStringRecord(left: Record<string, string>, right: Record<string, string>): boolean {
-  const leftEntries = Object.entries(left).sort(([a], [b]) => a.localeCompare(b));
-  const rightEntries = Object.entries(right).sort(([a], [b]) => a.localeCompare(b));
-  return leftEntries.length === rightEntries.length
-    && leftEntries.every(([key, value], index) => key === rightEntries[index][0] && value === rightEntries[index][1]);
-}
-
-function sameCandidateSelection(left: CombatV6CandidateSelection, right: CombatV6CandidateSelection): boolean {
-  if (left.mode !== right.mode
-    || left.numeric_source_default !== right.numeric_source_default
-    || !sameStringRecord(left.numeric_source_overrides, right.numeric_source_overrides)
-    || !sameStringRecord(left.numeric_value_overrides, right.numeric_value_overrides)) {
-    return false;
-  }
-
-  // FULL is normalized by the server to every candidate slot/target. Its
-  // expanded scope differs from the empty local selector arrays by design.
-  if (left.mode === "FULL") return true;
-
-  return sameStringList(left.skill_slots, right.skill_slots)
-    && sameStringList(left.constellation_ids, right.constellation_ids)
-    && sameStringList(left.numeric_target_ids, right.numeric_target_ids)
-    && left.include_core_concept === right.include_core_concept
-    && left.include_states === right.include_states;
-}
-
-function candidateImpactMatchesDraft(
-  impact: CombatV6CandidateImpact,
-  draftId: string | null,
-  revision: number | null,
-): boolean {
-  if (draftId) {
-    return impact.draft_state === "CURRENT"
-      && impact.target_draft.draft_id === draftId
-      && impact.target_draft.revision === revision;
-  }
-  return impact.draft_state === "NEW"
-    && impact.target_draft.draft_id === null
-    && impact.target_draft.will_create;
-}
-
-function candidateReferenceNames(run: CombatSkillKitGenerationRunV2): {
+function candidateReferenceNames(run: CombatDesignerGenerationRun): {
   resources: Record<string, string>;
   states: Record<string, string>;
 } {
@@ -110,19 +62,17 @@ function candidateReferenceNames(run: CombatSkillKitGenerationRunV2): {
     states: namedReferenceMap(stateValues, ["state_id", "id"]),
   };
 }
-export type V6CandidateAcceptancePanelProps = {
-  run: CombatSkillKitGenerationRunV2;
+type V6CandidateAcceptancePanelProps = {
+  run: CombatDesignerGenerationRun;
   expectedDraftId: string | null;
   expectedDraftRevision: number | null;
   hasUnboundAuthoringDrafts: boolean;
-  numericTargets?: CombatAuthoringNumericTarget[];
-  currentDraft?: CombatAuthoringDraftValue | null;
-  currentDraftIssues?: CombatAuthoringDraftValidation["issues"];
-  disabled?: boolean;
-  onBusyChange?: (busy: boolean) => void;
+  numericTargets: AuthoringNumericTarget[];
+  currentDraft: AuthoringDraftRecord["draft"] | null;
+  currentDraftIssues: CurrentDraftValidation["issues"];
   onLocateNumericTarget: (location: {targetId?: string | null; authoringId?: string | null; fieldPath?: string | null}) => void;
-  onApplied: (draft: Pick<CombatAuthoringDraftRecord, "draft_id" | "revision" | "character_id">, run: CombatSkillKitGenerationRunV2) => void;
-  onActivateRun?: (runId: string) => void;
+  onApplied: (draft: AuthoringDraftRecord, run: CombatDesignerGenerationRun) => void;
+  onActivateRun: (runId: string) => void;
 };
 
 /**
@@ -130,7 +80,8 @@ export type V6CandidateAcceptancePanelProps = {
  * remounts the editor so stale unsaved selections cannot cross into new inputs.
  */
 export function V6CandidateAcceptancePanel(props: V6CandidateAcceptancePanelProps) {
-  return <V6CandidateAcceptancePanelState key={[props.run.run_id, props.expectedDraftId ?? "unbound", String(props.expectedDraftRevision ?? "unbound")].join(":")}
+  return <V6CandidateAcceptancePanelState
+    key={`${props.run.run_id}:${props.expectedDraftRevision ?? "unbound"}`}
     {...props}
   />;
 }
@@ -140,11 +91,9 @@ function V6CandidateAcceptancePanelState({
   expectedDraftId,
   expectedDraftRevision,
   hasUnboundAuthoringDrafts,
-  numericTargets = [],
-  currentDraft = null,
-  currentDraftIssues = [],
-  disabled = false,
-  onBusyChange,
+  numericTargets,
+  currentDraft,
+  currentDraftIssues,
   onLocateNumericTarget,
   onApplied,
   onActivateRun,
@@ -160,7 +109,7 @@ function V6CandidateAcceptancePanelState({
   const [mode, setMode] = useState<"FULL" | "PARTIAL">(
     bridge || acceptanceCoverage.status === "PARTIAL" || acceptedScopeUnknown ? "PARTIAL" : "FULL",
   );
-  const [skillSlots, setSkillSlots] = useState<CombatSkillSlotV2[]>([]);
+  const [skillSlots, setSkillSlots] = useState<string[]>([]);
   const [constellationIds, setConstellationIds] = useState<string[]>([]);
   const [numericTargetIds, setNumericTargetIds] = useState<string[]>([]);
   const [numericSourceDefault, setNumericSourceDefault] = useState<"INITIAL" | "CALIBRATED">("INITIAL");
@@ -170,19 +119,6 @@ function V6CandidateAcceptancePanelState({
   const [includeStates, setIncludeStates] = useState(false);
   const [impact, setImpact] = useState<CombatV6CandidateImpact | null>(null);
   const [busy, setBusy] = useState(false);
-  const requestInFlight = useRef(false);
-  const startRequest = () => {
-    if (disabled || requestInFlight.current) return false;
-    requestInFlight.current = true;
-    setBusy(true);
-    onBusyChange?.(true);
-    return true;
-  };
-  const finishRequest = () => {
-    requestInFlight.current = false;
-    setBusy(false);
-    onBusyChange?.(false);
-  };
   const [message, setMessage] = useState<string | null>(null);
   const [saved, setSaved] = useState<{draftId: string; revision: number} | null>(null);
   const design = run.integrated_numeric_design;
@@ -384,7 +320,7 @@ function V6CandidateAcceptancePanelState({
     const metadata = (targetId ? targetMetadataById.get(targetId) : null)
       ?? (authoringId ? targetMetadataById.get(authoringId) : null);
     if (metadata) return currentDraft ? numericTargetReadableLabel(metadata, currentDraft) : metadata.purpose;
-    const slot = fieldPath ? skillSlotFromFieldPath(fieldPath) : null;
+    const slot = fieldPath ? skillSlotFromDiagnosticPath(fieldPath) : null;
     if (slot) return `${skillLabel(slot)}的关联数值`;
     const constellation = /^numeric\.constellations\.(C[1-6])(?:\.|$)/.exec(fieldPath ?? "")?.[1];
     if (constellation) return `${constellation} 命座关联数值`;
@@ -436,9 +372,7 @@ function V6CandidateAcceptancePanelState({
       || (authoringId && issue.authoring_id === authoringId)
       || (fieldPath && (issue.field_path === fieldPath || issue.source_path === fieldPath)),
     ) ?? null;
-  const remainingSkillSlots: CombatSkillSlotV2[] = SLOTS
-    .map((slot) => slot.id)
-    .filter((slot) => skillSlots.includes(slot) && !acceptedSkillSlots.has(slot));
+  const remainingSkillSlots = skillSlots.filter((slot) => !acceptedSkillSlots.has(slot));
   const remainingConstellationIds = constellationIds.filter((id) => !acceptedConstellationIds.has(id));
   const remainingNumericTargetIds = numericTargetIds.filter((id) => !acceptedNumericTargetIds.has(id));
   const includeNewCoreConcept = includeCoreConcept && !acceptanceCoverage.includesCoreConcept;
@@ -465,7 +399,7 @@ function V6CandidateAcceptancePanelState({
   });
 
   const previewSelection = async () => {
-    if (!startRequest()) return;
+    setBusy(true);
     setMessage(null);
     setSaved(null);
     try {
@@ -474,39 +408,27 @@ function V6CandidateAcceptancePanelState({
         selection: selection(),
       });
       setImpact(result);
-      if (!candidateImpactMatchesDraft(result, expectedDraftId, expectedDraftRevision)) {
-        setMessage("服务端返回的目标 Draft 与当前选择不一致；请重新读取 Draft 后再审核。");
-      } else if (result.blockers.length > 0) {
-        setMessage("发现 " + result.blockers.length + " 项阻断；未修改草稿。");
-      } else {
-        setMessage("影响范围已核对；草稿仍未修改。请确认后保存。");
-      }
+      setMessage(result.blockers.length > 0
+        ? `发现 ${result.blockers.length} 项阻断；未修改草稿。`
+        : "影响范围已核对；草稿仍未修改。请确认后保存。 ");
     } catch (caught) {
       setImpact(null);
       setMessage(safeMessage(caught, "候选影响检查失败；草稿未修改。"));
     } finally {
-      finishRequest();
+      setBusy(false);
     }
   };
 
   const applySelection = async () => {
-    if (!impact || impact.blockers.length > 0 || !startRequest()) return;
-    if (
-      !sameCandidateSelection(impact.selection, selection())
-      || !candidateImpactMatchesDraft(impact, expectedDraftId, expectedDraftRevision)
-    ) {
-      finishRequest();
-      setImpact(null);
-      setMessage("候选选择或目标 Draft 已变化；请重新检查影响范围。");
-      return;
-    }
+    if (!impact || impact.blockers.length > 0) return;
+    setBusy(true);
     setMessage(null);
     try {
       const result = await apiClient.applyCombatV6Candidate(run.run_id, {
         expected_draft_revision: expectedDraftRevision,
         selection: selection(),
       });
-      const draft = result.draft;
+      const draft = result.draft as unknown as AuthoringDraftRecord;
       setSaved({draftId: draft.draft_id, revision: draft.revision});
       setImpact(null);
       setMessage(`已保存到 Draft ${draft.draft_id} revision ${draft.revision}。候选 Run 和未选内容仍保留。`);
@@ -515,16 +437,14 @@ function V6CandidateAcceptancePanelState({
       setImpact(null);
       setMessage(safeMessage(caught, "候选保存失败；请重新读取当前 Draft 和影响范围。"));
     } finally {
-      finishRequest();
+      setBusy(false);
     }
   };
 
-  function setChoice<Value extends string>(list: Value[], item: Value, checked: boolean): Value[] {
-    return checked ? [...list, item] : list.filter((value) => value !== item);
-  }
+  const setChoice = (list: string[], item: string, checked: boolean): string[] =>
+    checked ? [...list, item] : list.filter((value) => value !== item);
 
   const historyOnly = stageBOnly || readOnly || acceptedScopeUnknown;
-  const controlsDisabled = disabled || busy;
   const acceptanceAuditRecords = run.audits.filter(
     (audit) => audit.stage === "v6_candidate_acceptance" && audit.outcome === "SUCCEEDED",
   );
@@ -535,10 +455,10 @@ function V6CandidateAcceptancePanelState({
     data-run-id={run.run_id}
     data-acceptance-state={acceptanceCoverage.status}
     onPointerDownCapture={(event) => {
-      if (!isInteractiveTarget(event.target)) onActivateRun?.(run.run_id);
+      if (!isInteractiveTarget(event.target)) onActivateRun(run.run_id);
     }}
     onFocusCapture={(event) => {
-      if (!isInteractiveTarget(event.target)) onActivateRun?.(run.run_id);
+      if (!isInteractiveTarget(event.target)) onActivateRun(run.run_id);
     }}
   >
     <h3>{stageBOnly ? "Stage B 技能机制 · 待人工审核" : readOnly
@@ -591,10 +511,10 @@ function V6CandidateAcceptancePanelState({
     {!historyOnly && bridge ? <p role="note" data-testid="v6-authoring-bridge-scope">
       历史 Draft 桥接范围：{bridge.allowed_skill_slots.map((slot) => SLOTS.find((item) => item.id === slot)?.label ?? slot).join("、")}。
       Run 保留完整 V6 Schema；当前 Draft 数值按原 Target Catalog 绑定，只有通过来源、单位与依赖校验的目标可采纳；已有值保持原样。
-    </p> : !historyOnly && <fieldset disabled={controlsDisabled}>
+    </p> : !historyOnly && <fieldset>
       <legend>采纳范围</legend>
-      <label><input type="radio" name={`v6-accept-mode-${run.run_id}`} checked={mode === "FULL"} disabled={controlsDisabled || acceptanceCoverage.status === "PARTIAL"} onChange={() => {setMode("FULL"); setImpact(null);}} />接受完整方案{acceptanceCoverage.status === "PARTIAL" ? " · 已有部分内容保存" : ""}</label>
-      <label><input type="radio" name={`v6-accept-mode-${run.run_id}`} checked={mode === "PARTIAL"} disabled={controlsDisabled} onChange={() => {setMode("PARTIAL"); setImpact(null);}} />选择局部内容</label>
+      <label><input type="radio" name={`v6-accept-mode-${run.run_id}`} checked={mode === "FULL"} disabled={acceptanceCoverage.status === "PARTIAL"} onChange={() => {setMode("FULL"); setImpact(null);}} />接受完整方案{acceptanceCoverage.status === "PARTIAL" ? " · 已有部分内容保存" : ""}</label>
+      <label><input type="radio" name={`v6-accept-mode-${run.run_id}`} checked={mode === "PARTIAL"} onChange={() => {setMode("PARTIAL"); setImpact(null);}} />选择局部内容</label>
     </fieldset>}
     {acceptanceCoverage.status === "PARTIAL" && <p role="note">此 Run 已有局部采纳记录。完整替换已禁用；后续只审核并保存尚未采纳的技能、命座、数值或机制区段。</p>}
     <section aria-label="原技能与 V6 机制候选" data-testid="v6-bridge-mechanic-review">
@@ -761,7 +681,7 @@ function V6CandidateAcceptancePanelState({
       })}
     </section>
     {mode === "PARTIAL" && !historyOnly && <>
-      <fieldset disabled={controlsDisabled}>
+      <fieldset>
         <legend>选择技能</legend>
         {SLOTS.map((slot) => <label key={slot.id}>
           <input type="checkbox" aria-label={`采纳技能 ${slot.label}`} checked={skillSlots.includes(slot.id) || acceptedSkillSlots.has(slot.id)} disabled={acceptedSkillSlots.has(slot.id) || Boolean(bridge && !bridgeAllowedSkills.has(slot.id))} onChange={(event) => {
@@ -770,7 +690,7 @@ function V6CandidateAcceptancePanelState({
           }} />{slot.label}{acceptedSkillSlots.has(slot.id) ? " · 已采纳" : bridge && !bridgeAllowedSkills.has(slot.id) ? " · 超出本次授权范围" : ""}
         </label>)}
       </fieldset>
-      {!bridge && <fieldset disabled={controlsDisabled}>
+      {!bridge && <fieldset>
         <legend>选择命座</legend>
         {Array.from({length: 6}, (_, index) => `C${index + 1}`).map((id) => {
           const item = design?.initial.proposal.constellations.find((constellation) => constellation.id === id);
@@ -782,13 +702,13 @@ function V6CandidateAcceptancePanelState({
           </label>;
         })}
       </fieldset>}
-      <fieldset disabled={controlsDisabled}>
+      <fieldset>
         <legend>关联的基础内容</legend>
         {!bridge && <label><input type="checkbox" checked={includeCoreConcept || acceptanceCoverage.includesCoreConcept} disabled={acceptanceCoverage.includesCoreConcept} onChange={(event) => {setIncludeCoreConcept(event.target.checked); setImpact(null);}} />接受 Stage A 核心构思与资源定义{acceptanceCoverage.includesCoreConcept ? " · 已采纳" : ""}</label>}
         <label><input type="checkbox" checked={includeStates || acceptanceCoverage.includesStates} disabled={acceptanceCoverage.includesStates} onChange={(event) => {setIncludeStates(event.target.checked); setImpact(null);}} />接受 Stage B Typed State 定义{acceptanceCoverage.includesStates ? " · 已采纳" : ""}</label>
       </fieldset>
     </>}
-    <fieldset disabled={controlsDisabled}>
+    <fieldset>
       <legend>初始数值与 Stage C 校准</legend>
       <label>默认采用
         <select aria-label="默认数值来源" value={numericSourceDefault} onChange={(event) => {
@@ -918,9 +838,8 @@ function V6CandidateAcceptancePanelState({
         {impact.blockers.map((item, index) => {
           const targetLabel = targetLabelFor(item.target_id, item.authoring_id, item.field_path);
           const issue = currentIssueFor(item.target_id, item.authoring_id, item.source_path ?? item.field_path);
-          const messageText = typeof item.message === "string" && item.message.trim().length > 0
-            ? item.message
-            : "当前组合不能安全保存。请查看关联技能或目标后再调整范围。";
+          const messageText = presentCombatDiagnosticMessage(item.message, item.code)
+            || "当前组合不能安全保存。请查看关联技能或目标后再调整范围。";
           return <li key={`${item.code}:${item.target_id ?? item.reference_id ?? index}`}>
             {messageText}
             {(item.target_id || item.authoring_id || item.field_path) && <small>关联内容：{targetLabel}</small>}
@@ -946,7 +865,7 @@ function V6CandidateAcceptancePanelState({
             ?? "数值目标";
           const label = typeof rawLabel === "string" ? rawLabel : "数值目标";
           return <li key={item.issue_id}>
-            {label}：{typeof item.message === "string" && item.message.trim().length > 0 ? item.message : "此项既有问题仍保留，定稿前需要处理。"}
+            {label}：{presentCombatDiagnosticMessage(item.message, item.rule_code ?? undefined) || "此项既有问题仍保留，定稿前需要处理。"}
             {(item.target_id || item.authoring_id || item.field_path) && <button className="button-secondary" type="button" onClick={() => onLocateNumericTarget({
               targetId: item.target_id,
               authoringId: item.authoring_id,
@@ -977,13 +896,13 @@ function V6CandidateAcceptancePanelState({
           <small>{expectedDraftId ? `保存到当前 Authoring Draft r${expectedDraftRevision ?? "?"}` : "保存后创建独立 Authoring Draft"} · 只写入草稿，不代表定稿、Runtime 验证或 Canon 发布。</small>
         </div>
         <div className="combat-proposal-actions">
-          <button data-testid="v6-check-impact" className="button-secondary" type="button" disabled={controlsDisabled || candidateRejected || historyOnly || (mode === "PARTIAL" && !hasNewPartialSelection)} onClick={() => void previewSelection()}>
+          <button data-testid="v6-check-impact" className="button-secondary" type="button" disabled={busy || candidateRejected || (mode === "PARTIAL" && !hasNewPartialSelection)} onClick={() => void previewSelection()}>
             {mode === "FULL" ? "检查完整方案影响" : "检查所选内容影响"}
           </button>
-          {impact && <button data-testid="v6-save-draft" className="button-primary" type="button" disabled={controlsDisabled || candidateRejected || historyOnly || impact.blockers.length > 0 || impact.draft_state === "STALE" || !candidateImpactMatchesDraft(impact, expectedDraftId, expectedDraftRevision) || !sameCandidateSelection(impact.selection, selection())} onClick={() => void applySelection()}>
+          {impact && <button data-testid="v6-save-draft" className="button-primary" type="button" disabled={busy || candidateRejected || impact.blockers.length > 0 || impact.draft_state === "STALE"} onClick={() => void applySelection()}>
             确认并保存到 Draft
           </button>}
-          {impact && <button data-testid="v6-cancel-review" className="button-secondary" type="button" disabled={controlsDisabled} onClick={() => {setImpact(null); setMessage("已取消本次采纳审核；没有写入 Draft。");}}>
+          {impact && <button data-testid="v6-cancel-review" className="button-secondary" type="button" disabled={busy} onClick={() => {setImpact(null); setMessage("已取消本次采纳审核；没有写入 Draft。");}}>
             取消本次审核
           </button>}
         </div>

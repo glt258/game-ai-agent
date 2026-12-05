@@ -1,58 +1,142 @@
 "use client";
 
-import {useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore} from "react";
+import {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent as ReactMouseEvent} from "react";
+import Link from "next/link";
 
 import {ApiClientError, apiClient} from "../../lib/api/client";
 import {AIReviewFeedback, useAIReviewNavigation, type ReviewFeedback} from "../../lib/use-ai-review-navigation";
-import type {CharacterCreativeContextStatus, CombatAuthoringDraftListItem, CombatAuthoringDraftRecord as AuthoringDraftRecord, CombatAuthoringDraftSkill as AuthoringDraftSkill, CombatAuthoringNumericTarget as AuthoringNumericTarget, CombatDesignerRosterResponse, CombatMechanicDecision, CombatSkillKitAiResult, CombatSkillKitDraftRecord, CombatSkillKitEvaluation, CombatSkillKitGenerationRunV2, CombatSkillKitV2, CombatSkillSlotV2, LLMProviderSettingsResponse} from "../../lib/api/types";
+import type {CharacterCreativeContextStatus, CombatAuthoringDraftListItem, CombatDesignerRosterResponse, CombatMechanicDecision, CombatNumericDesignBasis, CombatNumericMechanismExplanation, CombatNumericOverallAssessment, CombatNumericParameterRationale, CombatSkillKitAiResult, CombatSkillKitDraftRecord, CombatSkillKitEvaluation, CombatSkillKitV2, CombatSkillRevisionScopeConflict, CombatSkillSlotV2, CombatV6CandidateImpact, CombatV6CandidateSelection, CombatV6TypedReviewStatus, CombatV6TypedTextReview, LLMProviderSettingsResponse} from "../../lib/api/types";
+import type {CombatDesignerGenerationRun, CombatMechanicRecoveryProposal, CombatMechanicRecoveryReviewItem, CombatProviderBudgetStatus} from "../../lib/api/combat-designer-types";
 import {DiagnosisRepairCenter} from "./DiagnosisRepairCenter";
+import styles from "./CombatDesigner.module.css";
+import {DesignFirstGenerationWorkspace, DesignFirstReviewWorkspace, SavedDesignFirstPlanWorkspace} from "./DesignFirstWorkspace";
 import {PDFExportDialog} from "../pdf-export/PDFExportDialog";
 import {StageBRepairWorkspace} from "./StageBRepairWorkspace";
 import {StageCRepairWorkspace} from "./StageCRepairWorkspace";
-import {V6CandidateAcceptancePanel} from "./V6CandidateAcceptancePanel";
 import {V6SkillRevisionWorkspace} from "./V6SkillRevisionWorkspace";
-import {combatDesignerModuleSearch, parseCombatDesignerModuleRoute, type CombatDesignerModuleRoute, type CombatDesignerModuleView} from "./module-navigation";
+import {typedReviewStatusLabel} from "./v6-review-presentation";
 import {
   AUTHORING_SKILL_LEVEL_COUNT,
-  COMBAT_SKILL_SLOTS as SLOTS,
   authoringNumericGroupLabel,
   formatNumericPoint,
   hasReviewableNumericProposalContent,
+  isCurrentPendingNumericProposal,
   isTerminalNumericProposalStatus,
   numericGenerationErrorMessage,
   numericGrowthDiff,
   numericIssuePresentation,
   numericIssueRoute,
-  isResourceDeclaration,
   numericProposalLabel,
   numericUnitLabel,
   NumericProposalReview,
   NumericTaskStatus,
   NumericUnitDetail,
-  stableMechanicId,
-  stateDeclarationName,
   type AuthoringNumeric,
   type AuthoringNumericProposal,
   type NumericIssueRoute,
   type NumericRepairOption,
   type NumericValidationIssue,
 } from "./NumericReviewWorkspace";
-import {skillLabel, type CurrentDraftValidation, type DiagnosticTarget, type RepairDiagnostic, type RepairCenterStatus} from "./diagnostics";
-import {diffAuthoringActions, diffNumericLevels, diffReadableText, groupAuthoringNumbers, numericGroupId, presentActionRef, presentAuthoringAction, presentMechanicFeature, presentNumericUnit, presentStructuredEffect, readConceptSummary, type ActionPresentation, type NumericGroupId} from "./presentation";
-import {authoringProviderCallsUsed, deriveGuidedAction, generationProgress, generationProviderCallsUsed} from "./workflow";
+import {V6CandidateAcceptancePanel} from "./V6CandidateAcceptancePanel";
+import {
+  COMBAT_IDENTITY_LABELS,
+  COMBAT_SKILL_SLOTS as SLOTS,
+  STRUCTURED_EVENT_LABELS,
+  STRUCTURED_TARGET_OPTIONS,
+} from "./combat-labels";
+import {buildRepairCenterModel, groupCurrentDraftIssues, normalizeGenerationFailureSummaryForDisplay, presentCombatDiagnosticMessage, skillLabel, skillSlotFromDiagnosticPath, type CurrentDraftValidation, type DiagnosticTarget, type RepairDiagnostic, type RepairCenterStatus} from "./diagnostics";
+import {numericTargetReadableLabel, numericTargetReadablePurpose, readableCandidateSlotText} from "./draft-presentation";
+import type {AuthoringDraftRecord, AuthoringDraftSkill, AuthoringNumericTarget, RuntimeCapabilityGap, StructuredMechanicContract} from "./draft-types";
+import {evaluationEditTarget, mechanismStatusLabel, presentEvaluationFinding, type EvaluationFinding} from "./evaluation-presentation";
+import {compareSkillKits, diffAuthoringActions, diffNumericLevels, diffReadableText, groupAuthoringNumbers, numericGroupId, presentActionRef, presentAuthoringAction, presentMechanicFeature, presentNumericUnit, presentSkillNamingReview, presentStructuredEffect, readConceptSummary, type ActionPresentation, type NumericGroupId, type SkillKitComparison, type SkillSlotComparison} from "./presentation";
+import {authoringProviderCallsUsed, deriveGuidedAction, generationProgress, generationProviderCallsUsed, generationRunNeedsStatusCheck, hasUnsavedCreativeBrief} from "./workflow";
+import {combatDesignerModuleSearch, parseCombatDesignerModuleRoute, type CombatDesignerModuleIntent, type CombatDesignerModuleRoute, type CombatDesignerModuleView} from "./module-navigation";
+import {v6NumericPresentation, v6ConstellationRelation} from "./v6-review-presentation";
+import {
+  designFirstRunCanBeViewedForCharacter,
+  deriveV6CandidateUiState,
+  selectV6ReviewRun,
+  summarizeV6CandidateAcceptance,
+  v6ReviewRunMatchesScope,
+  type CandidateLookupStatus,
+  type V6CandidateUiState,
+} from "./v6-candidate-ui-state";
 
+const STRUCTURED_ACTION_OPTIONS = [
+  {id: "damage", label: "造成伤害"},
+  {id: "heal", label: "治疗"},
+  {id: "shield", label: "提供护盾"},
+  {id: "resource_gain", label: "获取资源"},
+  {id: "resource_spend", label: "消耗资源"},
+  {id: "state_apply", label: "施加状态"},
+  {id: "state_consume", label: "消耗状态"},
+  {id: "state_clear", label: "清除状态"},
+  {id: "team_followup", label: "触发队伍追击"},
+  {id: "interrupt", label: "打断意图"},
+  {id: "trigger", label: "其他触发效果"},
+] as const;
+const STRUCTURED_INPUT_OPTIONS = [
+  ["direct_action", "直接动作"], ["passive_trigger", "被动触发"],
+  ["support_switch", "合法支援切入"], ["reaction", "反应触发"],
+] as const;
+const STRUCTURED_ROLE_OPTIONS = [
+  ["setup", "铺垫"], ["build", "积累"], ["payoff", "兑现"], ["bridge", "衔接"],
+  ["follow_up", "追击"], ["support", "支援"], ["utility", "功能"],
+  ["defense", "防护"], ["control", "控制"], ["resource", "资源管理"],
+] as const;
+const STRUCTURED_OPERATION_LABELS: Record<string, string> = {
+  create: "创建状态",
+  create_if_marked_target_exists: "标记目标存在时创建",
+  create_after_direct_hit: "直接命中后创建",
+  create_after_legal_hit: "合法命中后创建",
+  consume_on_direct_hit: "直接命中时消耗",
+  consume_then_refresh: "消耗后刷新",
+  clear: "清除状态",
+};
+type StructuredStateRow = {
+  sourceIndex: number | null;
+  kind: "UNRESOLVED" | "RESOURCE" | "STATE";
+  resourceId: string;
+  state: Record<string, unknown>;
+};
 
+type MechanicRecoveryReviewItem = CombatMechanicRecoveryReviewItem;
+type MechanicRecoveryProposal = CombatMechanicRecoveryProposal;
+
+type MechanicRecoveryDecision = "UNDECIDED" | "EDITING" | "ACCEPTED" | "REJECTED" | "KEEP_TEXT";
 
 const PANELS = [
   {id: "kit", label: "技能总览"},
   {id: "skills", label: "技能编辑"},
   {id: "growth", label: "成长与命座"},
-  {id: "logic", label: "机制逻辑图"},
+  {id: "logic", label: "机制工程化"},
   {id: "simulation", label: "配队推演"},
   {id: "evaluation", label: "设计评估"},
 ] as const;
 
 type Panel = typeof PANELS[number]["id"];
+function moduleViewForPanel(panel: Panel): CombatDesignerModuleView {
+  switch (panel) {
+    case "kit": return "overview";
+    case "skills": return "skill_editor";
+    case "growth": return "growth";
+    case "logic": return "logic";
+    case "simulation": return "simulation";
+    case "evaluation": return "evaluation";
+  }
+}
+
+const COMBAT_DESIGNER_MODULE_TABS: Array<{id: CombatDesignerModuleView; label: string}> = [
+  {id: "overview", label: "技能总览"},
+  {id: "generation", label: "AI 创作"},
+  {id: "skill_editor", label: "技能编辑"},
+  {id: "growth", label: "成长与命座"},
+  {id: "review", label: "方案审核"},
+  {id: "repair", label: "问题处理"},
+  {id: "logic", label: "机制逻辑图"},
+  {id: "simulation", label: "配队推演"},
+  {id: "evaluation", label: "设计评估"},
+];
 type AiCreationMode = "full" | "continue" | "scoped";
 type EditorValidityChange = (editorId: string, invalid: boolean) => void;
 
@@ -64,66 +148,355 @@ type EditorValidityChange = (editorId: string, invalid: boolean) => void;
 
 
 
-
-
-type ConstellationModification = NonNullable<CombatSkillKitGenerationRunV2["authoring_constellation_modifications"]>[number];
-
-type StateCreationSource = {stateId: string; skillSlot: CombatSkillSlotV2; target: string; action: string};
+type ConstellationModification = NonNullable<CombatDesignerGenerationRun["authoring_constellation_modifications"]>[number];
 
 
 
 
 
-function stateDeclarationDescription(declaration: string): string {
-  const parts = declaration.split(" · ");
-  const start = stableMechanicId(parts[0]) ? 2 : 1;
-  return parts.slice(start)
-    .filter((part) => !["timed", "non_timed", "persistent", "event_bound"].includes(part)
-      && !part.startsWith("过期条件：") && !part.startsWith("确认："))
-    .join(" · ");
+
+
+function missingNumericCatalogTargetsForIssue(
+  record: AuthoringDraftRecord,
+  issue: CurrentDraftValidation["issues"][number],
+): AuthoringNumericTarget[] {
+  const catalog = record.numeric_target_catalog;
+  if (!catalog) return [];
+  const savedValues = record.draft.numeric?.values ?? [];
+  const eligibleMissing = catalog.targets.filter((target) => {
+    if (target.eligible === false || target.required === false || target.fixed_value != null) return false;
+    return !savedValues.some((value) =>
+      value.target_id === target.key
+      || value.authoring_id === target.key
+      || (target.saved_authoring_id && value.authoring_id === target.saved_authoring_id),
+    );
+  });
+
+  if (issue.rule_code === "NUMERIC_STATE_DURATION_REQUIRED") {
+    return eligibleMissing.filter((target) =>
+      target.kind === "state_duration"
+      && (target.key === issue.target_id || target.field_path === issue.field_path || target.field_path === issue.source_path),
+    );
+  }
+  if (!["NUMERIC_RESOURCE_CAP_REQUIRED", "NUMERIC_MECHANIC_COVERAGE_REQUIRED"].includes(issue.rule_code)) return [];
+
+  return eligibleMissing.filter((target) => {
+    if (target.kind === "resource_cap") {
+      return issue.rule_code === "NUMERIC_RESOURCE_CAP_REQUIRED"
+        && issue.field_path === `numeric.values.${target.key}`;
+    }
+    const match = /^numeric\.values\.([a-z_]+)\.([a-z_]+)$/.exec(issue.field_path);
+    if (!match || issue.rule_code !== "NUMERIC_MECHANIC_COVERAGE_REQUIRED") return false;
+    const slot = match[1] === "normal_attack" ? "basic_attack" : match[1];
+    return target.skill_slot === slot && target.kind === match[2];
+  });
 }
 
-function stateExpiryCondition(declaration: string): string {
-  return declaration.split(" · ").find((part) => part.startsWith("过期条件："))?.slice("过期条件：".length).trim() ?? "";
+function missingNumericCatalogTargets(record: AuthoringDraftRecord): AuthoringNumericTarget[] {
+  const savedValues = record.draft.numeric?.values ?? [];
+  return (record.numeric_target_catalog?.targets ?? []).filter((target) => {
+    if (target.eligible === false || target.required === false || target.fixed_value != null) return false;
+    return !savedValues.some((value) =>
+      value.target_id === target.key
+      || value.authoring_id === target.key
+      || (target.saved_authoring_id && value.authoring_id === target.saved_authoring_id),
+    );
+  });
 }
 
+type NumericGapGroup = {
+  id: string;
+  label: string;
+  targets: AuthoringNumericTarget[];
+  issues: CurrentDraftValidation["issues"];
+};
 
+function groupMissingNumericTargets(
+  record: AuthoringDraftRecord,
+  issues: CurrentDraftValidation["issues"],
+): NumericGapGroup[] {
+  const groups = new Map<string, NumericGapGroup>();
+  const targetsForIssue = new Map<string, AuthoringNumericTarget[]>();
 
-function stateCreationSources(draft: AuthoringDraftRecord["draft"]): StateCreationSource[] {
-  const targets = new Set(["self", "enemy", "selected_enemy", "all_enemies", "ally", "next_ally", "partner", "team"]);
-  const resourceIds = new Set((Array.isArray(draft.core_concept?.resources) ? draft.core_concept.resources : [])
-    .map((raw) => asRecord(raw)?.resource_id)
-    .filter((id): id is string => typeof id === "string"));
-  const sources: StateCreationSource[] = [];
-  for (const {id} of SLOTS) {
-    if (id === "r" && draft.r_status !== "DEFINED") continue;
-    for (const action of draft.skills[id]?.actions ?? []) {
-      const parts = action.split(" · ").map((part) => part.trim());
-      if (parts[0] !== "state_apply") continue;
-      const targetIndex = parts.findIndex((part) => targets.has(part));
-      const stateId = targetIndex >= 0 ? stableMechanicId(parts[targetIndex + 1]) : null;
-      const target = targetIndex >= 0 ? parts[targetIndex] : "";
-      if (!stateId || resourceIds.has(stateId)) continue;
-      sources.push({stateId, skillSlot: id, target, action});
+  for (const issue of issues) {
+    const issueTargets = missingNumericCatalogTargetsForIssue(record, issue);
+    targetsForIssue.set(`${issue.field_path}:${issue.rule_code}`, issueTargets);
+    for (const target of issueTargets) {
+      const slot = SLOTS.find((item) => item.id === target.skill_slot);
+      const groupId = target.constellation_id
+        ? `constellation:${target.constellation_id}`
+        : slot
+          ? `skill:${slot.id}`
+          : target.state_id
+            ? `state:${target.state_id}`
+          : target.kind === "resource_cap"
+            ? "shared-resource"
+            : "mechanism-source";
+      const label = target.constellation_id
+        ? `${target.constellation_id} 命座`
+        : slot
+          ? `${slot.label} · ${record.draft.skills[slot.id]?.name || "技能数值"}`
+          : target.state_id
+            ? `状态 · ${/「([^」]+)」/.exec(target.purpose)?.[1] ?? "持续时间待确认"}`
+          : target.kind === "resource_cap"
+            ? "共享资源容量"
+            : "待确认的机制数值";
+      const group = groups.get(groupId) ?? {id: groupId, label, targets: [], issues: []};
+      if (!group.targets.some((item) => item.key === target.key)) group.targets.push(target);
+      groups.set(groupId, group);
     }
   }
-  return sources;
+
+  const groupedTargetIds = new Set([...groups.values()].flatMap((group) => group.targets.map((target) => target.key)));
+  for (const target of missingNumericCatalogTargets(record)) {
+    if (groupedTargetIds.has(target.key)) continue;
+    const slot = SLOTS.find((item) => item.id === target.skill_slot);
+    const groupId = target.constellation_id
+      ? `constellation:${target.constellation_id}`
+      : slot
+        ? `skill:${slot.id}`
+        : target.state_id
+          ? `state:${target.state_id}`
+          : target.kind === "resource_cap"
+            ? "shared-resource"
+            : "mechanism-source";
+    const label = target.constellation_id
+      ? `${target.constellation_id} 命座`
+      : slot
+        ? `${slot.label} · ${record.draft.skills[slot.id]?.name || "技能数值"}`
+        : target.state_id
+          ? `状态 · ${/「([^」]+)」/.exec(target.purpose)?.[1] ?? "持续时间待确认"}`
+          : target.kind === "resource_cap"
+            ? "共享资源容量"
+            : "待确认的机制数值";
+    const group = groups.get(groupId) ?? {id: groupId, label, targets: [], issues: []};
+    group.targets.push(target);
+    groups.set(groupId, group);
+  }
+
+  for (const issue of issues) {
+    const key = `${issue.field_path}:${issue.rule_code}`;
+    if ((targetsForIssue.get(key) ?? []).length > 0) continue;
+    const slot = skillSlotFromDiagnosticPath(issue.field_path);
+    const groupId = slot ? `skill:${slot}` : `unmapped:${issue.rule_code}`;
+    const label = slot ? `${skillLabel(slot)} · 待补数值` : "需要先确认机制来源";
+    const group = groups.get(groupId) ?? {id: groupId, label, targets: [], issues: []};
+    group.issues.push(issue);
+    groups.set(groupId, group);
+  }
+
+  // Keep the order aligned with the existing skill rail, then show shared and
+  // unresolved targets. Stable catalog order is retained inside each group.
+  const groupOrder = new Map(SLOTS.map((slot, index) => [`skill:${slot.id}`, index]));
+  return [...groups.values()].sort((left, right) =>
+    (groupOrder.get(left.id) ?? SLOTS.length + (left.id === "shared-resource" ? 0 : 1))
+      - (groupOrder.get(right.id) ?? SLOTS.length + (right.id === "shared-resource" ? 0 : 1)),
+  );
 }
 
+type V6NumericSuggestion = {
+  targetId: string;
+  authoringId: string;
+  label: string;
+  value: string | number;
+  unit: string;
+  calibratedValue?: string | number;
+  rationale?: string;
+};
 
+function candidateLookupKey(characterId: string, draftId: string | null, sourceFingerprint: string | null, requestedDraftId: string | null): string {
+  return JSON.stringify([characterId, draftId, sourceFingerprint, requestedDraftId]);
+}
 
-function numericTargetReadablePurpose(target: AuthoringNumericTarget, draft: AuthoringDraftRecord["draft"]): string {
-  const actionMatch = /^skills\.([a-z_]+)\.actions\.(\d+)$/.exec(target.field_path);
-  if (actionMatch) {
-    const slot = actionMatch[1];
-    const action = draft.skills[slot]?.actions[Number(actionMatch[2])];
-    if (action) {
-      const skillName = draft.skills[slot]?.name || slot;
-      return `${skillName} · ${presentAuthoringAction(action).title}`;
+function currentV6NumericSuggestions(
+  run: CombatDesignerGenerationRun,
+  record: AuthoringDraftRecord,
+): V6NumericSuggestion[] {
+  const design = run.integrated_numeric_design;
+  const bridge = run.authoring_bridge;
+  const bridgeMatches = bridge?.source_draft_id === record.draft_id
+    && bridge.source_revision === record.revision;
+  const inputMatches = run.input_authoring_draft?.draft_id === record.draft_id
+    && run.input_authoring_draft.revision === record.revision;
+  if (
+    run.generation_contract !== V6_UNIFIED_GENERATION_CONTRACT
+    || run.status !== "SUCCEEDED"
+    || !design
+    || (!bridgeMatches && !inputMatches)
+  ) return [];
+
+  const calibrated = new Map((design.calibrated?.proposal.values ?? []).map((item) => [
+    item.target_id ?? item.authoring_id,
+    item,
+  ]));
+  const basis = asRecord(design.initial.proposal.design_basis);
+  const rationales = Array.isArray(basis?.parameter_rationales) ? basis.parameter_rationales : [];
+  const rationaleByAuthoringId = new Map(rationales.flatMap((item) => {
+    const rationale = asRecord(item);
+    return typeof rationale?.authoring_id === "string"
+      ? [[rationale.authoring_id, asSafeText(rationale.role_fit) ?? asSafeText(rationale.purpose) ?? "AI 初始设计建议"] as const]
+      : [];
+  }));
+
+  return design.initial.proposal.values.flatMap((item) => {
+    const targetId = item.target_id ?? item.authoring_id;
+    return [{
+      targetId,
+      authoringId: item.authoring_id,
+      label: item.label,
+      value: item.value,
+      unit: item.unit,
+      calibratedValue: calibrated.get(targetId)?.value,
+      rationale: rationaleByAuthoringId.get(item.authoring_id),
+    }];
+  });
+}
+
+function numericSuggestionForTarget(
+  suggestions: readonly V6NumericSuggestion[],
+  target: AuthoringNumericTarget,
+): V6NumericSuggestion | null {
+  const identifiers = new Set([target.key, target.saved_authoring_id].filter((value): value is string => Boolean(value)));
+  return suggestions.find((suggestion) =>
+    identifiers.has(suggestion.targetId) || identifiers.has(suggestion.authoringId),
+  ) ?? null;
+}
+
+function recommendedAuthoringBridgeSlots(record: AuthoringDraftRecord | null): CombatSkillSlotV2[] {
+  if (!record) return [];
+  const recommended = new Set<CombatSkillSlotV2>();
+  const knownSlot = (value: unknown): value is CombatSkillSlotV2 =>
+    typeof value === "string" && SLOTS.some((slot) => slot.id === value);
+
+  for (const value of record.completion_plan?.missing_skill_slots ?? record.missing_slots) {
+    if (knownSlot(value) && !(value === "r" && record.draft.r_status === "NO_SKILL")) recommended.add(value);
+  }
+  for (const source of record.mechanic_recovery_sources ?? []) {
+    if (source.source_type === "skill" && knownSlot(source.slot)) recommended.add(source.slot);
+  }
+  for (const [slot, status] of Object.entries(record.typed_mechanic_sync?.skills ?? {})) {
+    if (knownSlot(slot) && status !== "CURRENT" && !(slot === "r" && record.draft.r_status === "NO_SKILL")) {
+      recommended.add(slot);
     }
   }
-  return target.purpose;
+  for (const target of missingNumericCatalogTargets(record)) {
+    if (knownSlot(target.skill_slot) && !(target.skill_slot === "r" && record.draft.r_status === "NO_SKILL")) {
+      recommended.add(target.skill_slot);
+    }
+  }
+
+  const resourceBindings = record.mechanic_contract?.resource_bindings ?? [];
+  const stateOwners = new Map<string, Set<CombatSkillSlotV2>>();
+  for (const slot of SLOTS) {
+    if (slot.id === "r" && record.draft.r_status === "NO_SKILL") continue;
+    const visit = (value: unknown) => {
+      if (Array.isArray(value)) {
+        value.forEach(visit);
+        return;
+      }
+      const row = asRecord(value);
+      if (!row) return;
+      if (typeof row.reference_id === "string" && typeof row.kind === "string" && row.kind.startsWith("state_")) {
+        const owners = stateOwners.get(row.reference_id) ?? new Set<CombatSkillSlotV2>();
+        owners.add(slot.id);
+        stateOwners.set(row.reference_id, owners);
+      }
+      Object.values(row).forEach(visit);
+    };
+    visit(record.draft.skills[slot.id]?.typed_mechanic);
+  }
+
+  // Close the recommendation over dependencies already established by the
+  // saved Draft. This only recommends a review scope; it does not accept it.
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const binding of resourceBindings) {
+      const owners = new Set([...binding.gained_by_slots, ...binding.spent_by_slots].filter(knownSlot));
+      if ([...owners].some((slot) => recommended.has(slot))) {
+        for (const slot of owners) {
+          if (!recommended.has(slot)) {
+            recommended.add(slot);
+            changed = true;
+          }
+        }
+      }
+    }
+    for (const owners of stateOwners.values()) {
+      if ([...owners].some((slot) => recommended.has(slot))) {
+        for (const slot of owners) {
+          if (!recommended.has(slot)) {
+            recommended.add(slot);
+            changed = true;
+          }
+        }
+      }
+    }
+  }
+
+  return SLOTS.filter((slot) => recommended.has(slot.id)).map((slot) => slot.id);
 }
+
+function authoringBridgeDependencyNotes(
+  record: AuthoringDraftRecord | null,
+  selectedSlots: readonly string[],
+): string[] {
+  if (!record || selectedSlots.length === 0) return [];
+  const selected = new Set(selectedSlots);
+  const notes: string[] = [];
+  const core = asRecord(record.draft.core_concept);
+  const resources = Array.isArray(core?.resources) ? core.resources : [];
+  const resourceNames = new Map(resources.flatMap((item) => {
+    const resource = asRecord(item);
+    const id = asSafeText(resource?.resource_id) ?? asSafeText(resource?.id);
+    const name = asSafeText(resource?.name);
+    return id && name ? [[id, name] as const] : [];
+  }));
+
+  for (const binding of record.mechanic_contract?.resource_bindings ?? []) {
+    const owners = [...new Set([...binding.gained_by_slots, ...binding.spent_by_slots])];
+    if (!owners.some((slot) => selected.has(slot))) continue;
+    const missing = owners.filter((slot) => !selected.has(slot));
+    const resourceName = resourceNames.get(binding.resource_id) ?? "共享资源";
+    const ownerLabels = owners.map((slot) => SLOTS.find((item) => item.id === slot)?.label ?? "相关技能");
+    const missingLabels = missing.map((slot) => SLOTS.find((item) => item.id === slot)?.label ?? "相关技能");
+    notes.push(missing.length > 0
+      ? `共享资源「${resourceName}」涉及${ownerLabels.join("、")}；当前范围缺少${missingLabels.join("、")}，建议一并纳入审核。`
+      : `共享资源「${resourceName}」涉及${ownerLabels.join("、")}；相关技能已纳入本次审核。`);
+  }
+
+  for (const [decisionId, decisionValue] of Object.entries(record.draft.approved_mechanic_decisions ?? {})) {
+    const decision = asRecord(decisionValue);
+    const rules = Array.isArray(decision?.rules) ? decision.rules : [];
+    for (const value of rules) {
+      const rule = asRecord(value);
+      const sources = Array.isArray(rule?.sources) ? rule.sources : [];
+      const sourceSlots = new Set<string>();
+      if (typeof rule?.skill_slot === "string") sourceSlots.add(rule.skill_slot);
+      for (const sourceValue of sources) {
+        const source = asRecord(sourceValue);
+        const path = Array.isArray(source?.path) ? source.path : [];
+        if (path[0] === "skills" && typeof path[1] === "string") sourceSlots.add(path[1]);
+      }
+      const affected = [...sourceSlots].filter((slot) => selected.has(slot));
+      if (affected.length === 0) continue;
+      const constellation = asSafeText(rule?.constellation_id);
+      const affectedLabels = affected.map((slot) => SLOTS.find((item) => item.id === slot)?.label ?? "相关技能");
+      notes.push(
+        `${constellation ? `${constellation} ` : "已批准的"}机制决定引用${affectedLabels.join("、")}的来源文本；如内容变化，来源指纹会重新校验，旧决定不会被静默沿用。`,
+      );
+      // One representative rule is enough to explain the dependency group.
+      break;
+    }
+    void decisionId;
+  }
+
+  return [...new Set(notes)];
+}
+
+
+
+
 
 
 
@@ -204,7 +577,11 @@ function numericLabel(id: string, index: number): string {
 type AuthoringProductStep = "role" | "skills" | "constellations" | "numbers" | "review";
 type SavedDraftKind = "authoring" | "skillkit";
 type SavedDraftSelection = {kind: SavedDraftKind; draftId: string};
-type DraftLoadFailure = SavedDraftSelection & {characterId: string | null};
+type DraftLoadFailure = SavedDraftSelection & {
+  characterId: string | null;
+  status: "loading" | "failed";
+  message?: string;
+};
 
 class DraftReadHttpError extends Error {
   constructor(readonly statusCode: number) {
@@ -217,9 +594,31 @@ const AUTHORING_PRODUCT_STEPS: Array<{id: AuthoringProductStep; label: string}> 
   {id: "role", label: "角色定位与需求"},
   {id: "skills", label: "技能设计"},
   {id: "constellations", label: "六命座"},
-  {id: "numbers", label: "数值设计"},
+  {id: "numbers", label: "数值校准与待设计目标"},
   {id: "review", label: "审核定稿"},
 ];
+
+type AuthoringProductStepStatus =
+  | "NOT_DESIGNED"
+  | "AI_PENDING_REVIEW"
+  | "FILLED_WITH_ISSUES"
+  | "PASSED_CURRENT_VALIDATION"
+  | "RUNTIME_VALIDATION_REQUIRED"
+  | "WAITING_CALIBRATION"
+  | "WAITING_HUMAN_REVIEW"
+  | "FINALIZED";
+
+const AUTHORING_PRODUCT_STEP_STATUS_LABELS: Record<AuthoringProductStepStatus, string> = {
+  NOT_DESIGNED: "待设计",
+  AI_PENDING_REVIEW: "AI 已生成 · 待审核",
+  FILLED_WITH_ISSUES: "已填写 · 有问题",
+  PASSED_CURRENT_VALIDATION: "通过当前校验",
+  RUNTIME_VALIDATION_REQUIRED: "仍需 Runtime 验证",
+  WAITING_CALIBRATION: "初始值已生成 · 待校准",
+  WAITING_HUMAN_REVIEW: "待人工审核",
+  FINALIZED: "已定稿",
+};
+const COMBAT_ROSTER_TIMEOUT_MS = 12_000;
 const SELECTED_CHARACTER_STORAGE_KEY = "combat-designer:selected-character-id";
 const LAST_SAVED_DRAFT_STORAGE_PREFIX = "combat-designer:last-saved-draft:";
 
@@ -312,17 +711,12 @@ type RecentAuthoringChange = {
   applied_at?: string | null;
   before: Record<string, unknown> | null;
   after: Record<string, unknown>;
+  typed_text_review?: CombatV6TypedTextReview;
 };
 
-const IDENTITY_LABELS: Record<string, Record<string, string>> = {
-  element: {kinetic: "动能", heat: "热能", frost: "寒霜", electromagnetic: "电磁", sonic: "声波", interference: "干涉", unresolved: "待确定"},
-  combat_profession: {assault: "强袭", breaker: "破势", catalyst: "触媒", coordinator: "协击", amplifier: "增幅", guard: "防护", unresolved: "待确定"},
-  team_role: {main_dps: "主输出", sub_dps: "副输出", support: "支援", healer: "治疗", control: "控制", defense: "防护", unresolved: "待确定"},
-};
-
-function identityDisplay(field: keyof typeof IDENTITY_LABELS, value: unknown): string {
+function identityDisplay(field: keyof typeof COMBAT_IDENTITY_LABELS, value: unknown): string {
   const text = typeof value === "string" ? value : "";
-  return IDENTITY_LABELS[field][text] ?? (text.includes("_") ? "待确认的既有定位" : text || "待确定");
+  return COMBAT_IDENTITY_LABELS[field][text] ?? (text.includes("_") ? "待确认的既有定位" : text || "待确定");
 }
 
 function AuthoringActionSummary({action, index}: {action: string; index: number}) {
@@ -335,10 +729,74 @@ function AuthoringActionSummary({action, index}: {action: string; index: number}
   </article>;
 }
 
-function StructuredEffectSummary({effect, index}: {effect: unknown; index: number}) {
+const COMPARISON_KIND_LABELS: Record<SkillSlotComparison["kind"], string> = {
+  unchanged: "未变化",
+  changed: "已变化",
+  only_before: "仅当前设计有",
+  only_after: "仅 AI 方案有",
+};
+
+function SkillComparisonColumn({title, side}: {title: string; side: SkillSlotComparison["before"]}) {
+  const stateLabel = side.state === "DEFINED" ? side.name || "未命名"
+    : side.state === "NO_SKILL" ? "未配置"
+      : side.state === "UNRESOLVED" ? "待设计" : "未提供";
+  return <article>
+    <span>{title}</span>
+    <h3>{stateLabel}</h3>
+    {side.description && <p>{side.description}</p>}
+    {side.effectLines.length > 0 && <ul>{side.effectLines.map((line) => <li key={line}>{line}</li>)}</ul>}
+    {side.parameterLines.length > 0 && <small>{side.parameterLines.join(" · ")}</small>}
+  </article>;
+}
+
+function SkillKitComparisonView({
+  comparison,
+  beforeTitle = "当前设计",
+}: {
+  comparison: SkillKitComparison;
+  beforeTitle?: string;
+}) {
+  return <div aria-label="技能组对比" data-testid="skillkit-comparison">
+    <p className="combat-stage-guidance">左右两侧是同一角色的{beforeTitle}与 AI 提案。这里只列出字段差异，不判断强度、手感或契合度。</p>
+    {comparison.slots.map((slot) => {
+      const label = SLOTS.find((item) => item.id === slot.slot)?.label ?? slot.slot;
+      return <section key={slot.slot} className="combat-kit-comparison-slot" data-change={slot.kind}>
+        <header>
+          <h4>{label}</h4>
+          <span>{COMPARISON_KIND_LABELS[slot.kind]}</span>
+          {slot.changedFields.length > 0 && <small>变化字段：{slot.changedFields.join("、")}</small>}
+        </header>
+        <div className="combat-ai-scope-diff">
+          <SkillComparisonColumn title={beforeTitle} side={slot.before} />
+          <SkillComparisonColumn title="AI 方案" side={slot.after} />
+        </div>
+        {slot.parameterChanges.length > 0 && <ul className="combat-kit-comparison-params">
+          {slot.parameterChanges.map((change) => <li key={change.label}>{change.label}：{change.before} → {change.after}</li>)}
+        </ul>}
+        {slot.kind !== "unchanged" && <details><summary>技术详情</summary>
+          <p>{beforeTitle}</p><code>{slot.technicalText.before}</code>
+          <p>AI 方案</p><code>{slot.technicalText.after}</code>
+        </details>}
+      </section>;
+    })}
+  </div>;
+}
+
+function SkillNamingReviewList({skills}: {skills: ReadonlyArray<{label: string; name: string | null}>}) {
+  const notices = presentSkillNamingReview(skills);
+  if (notices.length === 0) return null;
+  return <aside className="combat-stage-guidance" role="status" aria-label="技能命名质量提示">
+    <strong>命名质量提示（仅供参考，不影响校验与定稿）</strong>
+    <ul>{notices.map((notice) => <li key={notice.code}>
+      <strong>{notice.title}</strong>：{notice.message} {notice.suggestion}
+    </li>)}</ul>
+  </aside>;
+}
+
+function StructuredEffectSummary({effect, index, label}: {effect: unknown; index: number; label?: string}) {
   const presentation: ActionPresentation = presentStructuredEffect(effect);
   return <article className="combat-readable-action" data-testid="readable-mechanic">
-    <strong>{index + 1}. {presentation.title}</strong>
+    <strong>{index + 1}. {label ? `${label} · ` : ""}{presentation.title}</strong>
     {presentation.facts.length > 0 && <ul>{presentation.facts.map((fact) => <li key={fact}>{fact}</li>)}</ul>}
     {presentation.hasUntranslatedMechanics && <p className="combat-mechanic-gap">效果说明不完整；未识别的字段保存在技术详情中。</p>}
     <details><summary>技术详情</summary><code>{presentation.technicalText || "无"}</code></details>
@@ -431,10 +889,6 @@ function AuthoringConceptSummary({concept, missingRuleText = "核心玩法构思
 
 
 
-
-
-
-
 function ReadableActionDiff({before, after}: {before: string[]; after: string[]}) {
   const changes = diffAuthoringActions(before, after);
   return <div className="combat-readable-action-diff">
@@ -468,6 +922,16 @@ function RecentAuthoringChangeNotice({change, slot}: {change: RecentAuthoringCha
       })}
     </div>
     <ReadableActionDiff before={Array.isArray(before?.actions) ? before.actions : []} after={Array.isArray(after.actions) ? after.actions : []} />
+    {change.typed_text_review && <section className="combat-review-section" aria-label="采纳时的人工审核记录" data-testid="applied-typed-review">
+      <strong>采纳时的人工审核记录：{typedReviewStatusLabel(change.typed_text_review.status)}</strong>
+      {change.typed_text_review.typed_mappings.map((mapping, index) => <article key={index}>
+        <p>核对的玩法效果：{mapping.claim}</p>
+        <p>对应 Typed 字段：{mapping.typed_paths.map((path) => <code key={path}>{path}</code>)}</p>
+        <p>审核依据：{mapping.evidence}</p>
+      </article>)}
+      {change.typed_text_review.rationale && <p>{change.typed_text_review.rationale}</p>}
+      <small>提案审核绑定 Draft r{change.typed_text_review.draft_revision}；这是只读历史记录。</small>
+    </section>}
   </section>;
 }
 
@@ -535,11 +999,25 @@ const REQUIRED_AUTHORING_CONSTELLATION_IDS = ["C1", "C2", "C3", "C4", "C5", "C6"
 function derivedAuthoringProductStep(record: AuthoringDraftRecord | null): AuthoringProductStep {
   if (!record) return "skills";
   if (record.creative_finalized) return "review";
+  const hasMechanicSourceIssues = record.validation.issues.some((issue) =>
+    issue.field_path.startsWith("skills.")
+    || issue.field_path.startsWith("states.")
+    || ["states", "typed_states", "typed_states_binding_fingerprint"].includes(issue.field_path),
+  );
+  if (
+    currentStageBMechanicPreview(record)
+    || unresolvedMechanicRecoverySources(record).length > 0
+    || hasMechanicSourceIssues
+  ) return "skills";
   if (record.validation.issues.some((issue) => issue.rule_code.startsWith("C3_FIXED_"))) return "constellations";
   const plan = record.completion_plan;
   if ((plan?.missing_skill_slots.length ?? record.missing_slots.length) > 0) return "skills";
   if (authoringNeedsConstellations(record)) return "constellations";
-  if (authoringNeedsNumericValues(record)) return "numbers";
+  if (
+    authoringNeedsNumericValues(record)
+    || (record.numeric_target_catalog?.unresolved_targets.length ?? 0) > 0
+    || record.validation.issues.some((issue) => issue.field_path.startsWith("numeric."))
+  ) return "numbers";
   return "review";
 }
 
@@ -576,6 +1054,204 @@ function authoringNeedsNumericValues(record: AuthoringDraftRecord): boolean {
   return savedValues === 0 && legacyValues === 0;
 }
 
+function runtimeGapDetailText(value: unknown): string | null {
+  if (typeof value === "string") return value.trim() || null;
+  if (typeof value === "boolean") return value ? "是" : "否";
+  if (Array.isArray(value)) {
+    const items = value.filter((item) => typeof item === "string" && item.trim());
+    return items.length ? items.join("、") : null;
+  }
+  return null;
+}
+
+function RuntimeGapList({gaps}: {gaps: unknown[]}) {
+  return <ul>{gaps.map((rawGap, index) => {
+    const gap = isObject(rawGap) ? rawGap : {};
+    const fieldPath = typeof gap.field_path === "string" ? gap.field_path : "";
+    const ruleCode = String(gap.rule_code ?? gap.gap_id ?? "RUNTIME_GAP");
+    const message = typeof gap.message === "string" ? gap.message : "当前 Runtime 无法执行或验证该机制。";
+    const detailFields: Array<[string, unknown]> = [
+      ["缺失能力", gap.missing_capability],
+      ["关联机制", gap.affected_mechanisms ?? gap.feature_ids],
+      ["技能位置", gap.affected_skill_paths ?? gap.skill_slot],
+      ["触发事件", gap.event_type],
+      ["缺失动作或事件", gap.missing_event_or_action ?? gap.unrepresented_part],
+      ["静态审核", gap.static_review_allowed === true ? "可以继续；这不代表 Runtime 已通过" : gap.static_review_allowed],
+      ["Runtime 状态", gap.runtime_status],
+      ["需要 Runtime 扩展", gap.requires_runtime_extension],
+      ["需要设计决策", gap.design_decision_required],
+      ["提案标记需要人工输入", gap.declared_human_input_required],
+      ["建议", gap.recommended_extension],
+      ["代码与测试证据", gap.evidence],
+    ];
+    const details = detailFields.flatMap(([label, rawValue]) => {
+      const value = runtimeGapDetailText(rawValue);
+      return value ? [{label, value}] : [];
+    });
+    return <li key={`${ruleCode}:${fieldPath}:${index}`}>
+      <p>{message}</p>
+      {details.length > 0 && <details>
+        <summary>能力缺口、审核边界与证据</summary>
+        <dl>{details.map((item) => <div key={item.label}><dt>{item.label}</dt><dd>{item.value}</dd></div>)}</dl>
+      </details>}
+    </li>;
+  })}</ul>;
+}
+
+type SavedAuthoringDraftCommands = {
+  save: () => Promise<boolean>;
+  discard: () => void;
+};
+
+function currentStageBMechanicPreview(record: AuthoringDraftRecord): NonNullable<AuthoringDraftRecord["typed_mechanic_preview"]> | null {
+  const preview = record.typed_mechanic_preview;
+  return preview
+    && preview.run_id === record.draft.run_id
+    && preview.source_revision === record.revision
+    ? preview
+    : null;
+}
+
+function historicalSourceExcerpt(sourceText: string, maxCharacters = 48): string {
+  const normalized = sourceText.replace(/\s+/g, " ").trim();
+  const characters = Array.from(normalized);
+  return characters.length > maxCharacters
+    ? `${characters.slice(0, maxCharacters).join("")}…`
+    : normalized;
+}
+
+function unresolvedMechanicRecoverySources(record: AuthoringDraftRecord): NonNullable<AuthoringDraftRecord["mechanic_recovery_sources"]> {
+  const preview = currentStageBMechanicPreview(record);
+  const previewedSourceIds = new Set([
+    ...Object.keys(preview?.skills ?? {}).map((slot) => `skills.${slot}`),
+    ...(preview?.states ?? []).map((item) => `states.${item.source_index}`),
+  ]);
+  return (record.mechanic_recovery_sources ?? [])
+    .filter((source) => !previewedSourceIds.has(source.source_id));
+}
+
+function createStructuredStateRows(draft: AuthoringDraftRecord["draft"]): StructuredStateRow[] {
+  const typedStates = Array.isArray(draft.typed_states)
+    ? draft.typed_states.map((item) => asRecord(item)).filter((item): item is Record<string, unknown> => item !== null)
+    : [];
+  const decisions = draft.approved_mechanic_decisions ?? {};
+  const usedIndexes = new Set<number>();
+  const stateRows: StructuredStateRow[] = [];
+  const newStateRows: StructuredStateRow[] = [];
+  for (const state of typedStates) {
+    const stateId = typeof state.state_id === "string" ? state.state_id : "";
+    const priorStateSource = Object.entries(decisions).find(([, decision]) =>
+      decision.decision_type === "HISTORICAL_STATE_SOURCE"
+      && decision.status === "APPLIED"
+      && decision.kind === "state"
+      && decision.state_id === stateId,
+    );
+    const decisionIndex = priorStateSource
+      ? Number(priorStateSource[0].slice("historical_state_source:".length))
+      : Number.NaN;
+    const projection = structuredStateReadableProjection(state);
+    const matchingIndex = Number.isInteger(decisionIndex) && draft.states[decisionIndex] === projection
+      ? decisionIndex
+      : draft.states.findIndex((text, index) => !usedIndexes.has(index) && text === projection);
+    if (matchingIndex >= 0 && matchingIndex < draft.states.length && !usedIndexes.has(matchingIndex)) {
+      usedIndexes.add(matchingIndex);
+      stateRows.push({sourceIndex: matchingIndex, kind: "STATE", resourceId: "", state: structuredClone(state)});
+    } else {
+      newStateRows.push({sourceIndex: null, kind: "STATE", resourceId: "", state: structuredClone(state)});
+    }
+  }
+  const historicalRows = draft.states.map((_, sourceIndex): StructuredStateRow => {
+    const mappedState = stateRows.find((row) => row.sourceIndex === sourceIndex);
+    if (mappedState) return mappedState;
+    const decision = decisions[`historical_state_source:${sourceIndex}`];
+    if (decision?.decision_type === "HISTORICAL_STATE_SOURCE" && decision.status === "APPLIED" && decision.kind === "resource") {
+      return {sourceIndex, kind: "RESOURCE", resourceId: typeof decision.resource_id === "string" ? decision.resource_id : "", state: {state_id: "", name: "", purpose: "", lifecycle: ""}};
+    }
+    return {sourceIndex, kind: "UNRESOLVED", resourceId: "", state: {state_id: "", name: "", purpose: "", lifecycle: ""}};
+  });
+  return [...historicalRows, ...newStateRows];
+}
+
+function structuredStateReadableProjection(state: Record<string, unknown>): string {
+  const eventToIntent: Record<string, string> = {
+    on_use: "activation", direct_hit: "direct_hit", legal_support_switch: "support_entry",
+    state_consumed: "state_consumed", next_actor_legal_direct_hit: "next_actor_direct_hit",
+    target_invalidated: "target_invalidated", axis_first_beat_bonus: "first_axis_beat",
+    axis_second_beat_bonus: "second_axis_beat",
+  };
+  const expiresOn = typeof state.expires_on === "string" ? state.expires_on : "";
+  return [
+    state.state_id,
+    state.name,
+    state.purpose,
+    state.lifecycle,
+    typeof state.expires_on_intent === "string" ? state.expires_on_intent : eventToIntent[expiresOn],
+  ].filter((part): part is string => typeof part === "string" && part.trim().length > 0).join(" · ");
+}
+
+function nextStructuredStateId(draft: AuthoringDraftRecord["draft"], rows: StructuredStateRow[]): string {
+  const resources = Array.isArray(draft.core_concept?.resources) ? draft.core_concept.resources : [];
+  const resourceIds = resources.map((item) => asRecord(item)?.resource_id).filter((id): id is string => typeof id === "string");
+  const usedIds = new Set([
+    ...resourceIds,
+    ...rows.map((row) => row.state.state_id).filter((id): id is string => typeof id === "string"),
+  ]);
+  let ordinal = 1;
+  while (usedIds.has(`manual_state_${ordinal}`)) ordinal += 1;
+  return `manual_state_${ordinal}`;
+}
+
+function initialStructuredMechanic(skill: AuthoringDraftSkill | undefined): Record<string, unknown> {
+  const saved = skill?.typed_mechanic ? asRecord(skill.typed_mechanic) : null;
+  if (saved) return structuredClone(saved);
+  const readableTrigger = skill?.trigger ?? "";
+  const readableDescription = skill?.description ?? "";
+  return {
+    status: "DEFINED",
+    name: skill?.name ?? "",
+    description: readableDescription.length <= 120 ? readableDescription : "",
+    input_type: null,
+    trigger: readableTrigger.length <= 64 ? readableTrigger : "",
+    role_in_loop: null,
+    activation_cost_mode: null,
+    actions: [],
+    modes: [],
+    numeric_fields: [],
+  };
+}
+
+function requiredMechanicNumericField(activationCostMode: unknown): string | null {
+  if (activationCostMode === "COOLDOWN") return "cooldown_seconds";
+  if (activationCostMode === "CHARGES") return "charges";
+  return null;
+}
+
+function mechanicNumericFields(mechanic: Record<string, unknown>): string[] {
+  const declared = Array.isArray(mechanic.numeric_fields)
+    ? mechanic.numeric_fields.filter((field): field is string => typeof field === "string")
+    : [];
+  const required = requiredMechanicNumericField(mechanic.activation_cost_mode);
+  return [...new Set(required ? [...declared, required] : declared)];
+}
+
+function structuredEventsForAction(
+  record: AuthoringDraftRecord,
+  slot: CombatSkillSlotV2,
+  action: Record<string, unknown>,
+): string[] {
+  const kind = typeof action.kind === "string" ? action.kind : "";
+  if (!kind) return [];
+  const operation = typeof action.state_operation === "string" ? action.state_operation : "";
+  const contract = record.mechanic_contract;
+  if (!contract) return [];
+  const eventIds = contract.combinations.flatMap((combination) => {
+    if (!combination.kind.includes(kind) || !combination.slots.includes(slot) || combination.mode === "required") return [];
+    if (combination.state_operations.length && !combination.state_operations.includes(operation)) return [];
+    return combination.machine_event;
+  });
+  return [...new Set(eventIds)];
+}
+
 function runtimeStatusLabel(status: AuthoringDraftRecord["runtime_status"]): string {
   switch (status) {
     case "NOT_FINALIZED": return "尚未创作定稿";
@@ -588,6 +1264,29 @@ function runtimeStatusLabel(status: AuthoringDraftRecord["runtime_status"]): str
   }
 }
 
+function skillKitReviewStateLabel(status: CombatSkillKitDraftRecord["review_state"]): string {
+  if (status === "VALIDATED") return "审核记录已保存";
+  if (status === "REJECTED") return "审核未通过";
+  return "等待审核";
+}
+
+function rSkillStatusLabel(status: string): string {
+  if (status === "DEFINED") return "已配置";
+  if (status === "NO_SKILL") return "可选，未配置";
+  return "待确认";
+}
+
+function savedDateLabel(value: string): string {
+  return new Date(value).toLocaleString("zh-CN");
+}
+
+function characterSourceLabel(sourceWorld: string | undefined): string {
+  if (sourceWorld === "local_canon") return "世界观正式角色";
+  if (sourceWorld === "new_character") return "本机创作角色";
+  if (sourceWorld) return "本地或测试角色";
+  return "角色来源暂不可用";
+}
+
 function canonPublicationLabel(status: AuthoringDraftRecord["canon_publication_status"]): string {
   if (status === "RUNTIME_KIT_WRITTEN") return "可执行 SkillKit 已写回正式 Canon";
   if (status === "HISTORICAL_AUTHORING_RECORD") return "Canon 保留历史创作记录";
@@ -597,37 +1296,60 @@ function canonPublicationLabel(status: AuthoringDraftRecord["canon_publication_s
 function SavedAuthoringDraftEditor({
   record,
   onSaved,
-  onOpenRuntimeDraft,
   onDirtyChange,
-  onBusyChange,
+  onOpenRuntimeDraft,
+  activeSkill,
+  onSelectSkill,
+  panel,
+  onRegisterCommands,
+  skillRevisionRun,
+  skillRevisionSlot,
+  skillRevisionProviderReady,
+  skillRevisionProviderLabel,
+  skillRevisionBlocked,
+  onRunRefresh,
 }: {
   record: AuthoringDraftRecord;
   onSaved: (saved: AuthoringDraftRecord) => void;
+  onDirtyChange: (dirty: boolean) => void;
   onOpenRuntimeDraft?: (draftId: string) => void;
-  onDirtyChange?: (dirty: boolean) => void;
-  onBusyChange?: (busy: boolean) => void;
+  activeSkill: CombatSkillSlotV2;
+  onSelectSkill: (slot: CombatSkillSlotV2) => void;
+  panel: "skills" | "growth";
+  onRegisterCommands: (commands: SavedAuthoringDraftCommands | null) => void;
+  skillRevisionRun: CombatDesignerGenerationRun | null;
+  skillRevisionSlot: CombatSkillSlotV2;
+  skillRevisionProviderReady: boolean;
+  skillRevisionProviderLabel: string;
+  skillRevisionBlocked: boolean;
+  onRunRefresh: (run: CombatDesignerGenerationRun) => void;
 }) {
-  const [draft, setDraft] = useState(() => record.draft);
-  const [revision, setRevision] = useState(record.revision);
+  const [draftState, setDraftState] = useState(() => record.draft);
+  const [revisionState, setRevisionState] = useState(record.revision);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [finalizing, setFinalizing] = useState(false);
   const [compiling, setCompiling] = useState(false);
-  const runtimeGapAcceptanceKey = record
-    ? `${record.draft_id}:${record.revision}:${record.runtime_gap_digest ?? ""}`
-    : null;
+  const [revisingSkill, setRevisingSkill] = useState(false);
   const [acceptedRuntimeGapKey, setAcceptedRuntimeGapKey] = useState<string | null>(null);
-  const acceptRuntimeGaps = runtimeGapAcceptanceKey !== null
-    && acceptedRuntimeGapKey === runtimeGapAcceptanceKey;
-  const setAcceptRuntimeGaps = (accepted: boolean) => {
-    setAcceptedRuntimeGapKey(accepted ? runtimeGapAcceptanceKey : null);
-  };
+  const runtimeGapKey = `${record?.revision ?? ""}:${record?.runtime_gap_digest ?? ""}`;
+  const acceptRuntimeGaps = acceptedRuntimeGapKey === runtimeGapKey;
+  const setAcceptRuntimeGaps = (accepted: boolean) => setAcceptedRuntimeGapKey(accepted ? runtimeGapKey : null);
   const [message, setMessage] = useState("");
   const [confirmedMechanicTextSlots, setConfirmedMechanicTextSlots] = useState<string[]>([]);
   const [confirmStatesAsWording, setConfirmStatesAsWording] = useState(false);
 
-  useEffect(() => {onDirtyChange?.(dirty);}, [dirty, onDirtyChange]);
-  useEffect(() => {onBusyChange?.(saving || finalizing || compiling);}, [saving, finalizing, compiling, onBusyChange]);
+  const draft = dirty ? draftState : record.draft;
+  const revision = dirty ? revisionState : record.revision;
+
+  function syncSavedRevision(saved: AuthoringDraftRecord) {
+    setDraftState(saved.draft);
+    setRevisionState(saved.revision);
+    setDirty(false);
+    onDirtyChange(false);
+    setConfirmedMechanicTextSlots([]);
+    onSaved({...record, ...saved});
+  }
 
   const updateSkill = (
     slot: CombatSkillSlotV2,
@@ -637,14 +1359,15 @@ function SavedAuthoringDraftEditor({
     if (field === "trigger" || field === "actions") {
       setConfirmedMechanicTextSlots((current) => current.filter((item) => item !== slot));
     }
-    setDraft((current) => {
-      const existing = current.skills[slot] ?? {name: "", description: "", trigger: "", actions: []};
+    setDraftState((current) => {
+      const base = dirty ? current : record.draft;
+      const existing = base.skills[slot] ?? {name: "", description: "", trigger: "", actions: []};
       const updatedSkill: AuthoringDraftSkill = field === "actions"
         ? {...existing, actions: value.split("\n")}
         : {...existing, [field]: value};
       const next = {
-        ...current,
-        skills: {...current.skills, [slot]: updatedSkill},
+        ...base,
+        skills: {...base.skills, [slot]: updatedSkill},
       };
       if (slot === "r") {
         const complete = Boolean(
@@ -655,15 +1378,24 @@ function SavedAuthoringDraftEditor({
         );
         next.r_status = complete
           ? "DEFINED"
-          : current.r_status === "NO_SKILL" ? "NO_SKILL" : "UNKNOWN";
+          : base.r_status === "NO_SKILL" ? "NO_SKILL" : "UNKNOWN";
       }
       return next;
     });
     setDirty(true);
+    onDirtyChange(true);
+    setMessage("");
+  };
+
+  const updateGrowthDraft = (update: (current: AuthoringDraftRecord["draft"]) => AuthoringDraftRecord["draft"]) => {
+    setDraftState((current) => update(dirty ? current : record.draft));
+    setDirty(true);
+    onDirtyChange(true);
     setMessage("");
   };
 
   const save = async () => {
+    if (!dirty) return true;
     setSaving(true);
     setMessage("");
     try {
@@ -690,21 +1422,33 @@ function SavedAuthoringDraftEditor({
         setMessage(response.status === 409
           ? "草稿修订已变化；当前输入仍保留，请重新载入后再保存。"
           : `保存失败（HTTP ${response.status}）；当前输入仍保留。`);
-        return;
+        return false;
       }
       const saved = await response.json() as AuthoringDraftRecord;
-      setDraft(saved.draft);
-      setRevision(saved.revision);
-      setDirty(false);
-      setConfirmedMechanicTextSlots([]);
+      syncSavedRevision(saved);
       setMessage(`已保存原草稿 · 修订 ${saved.revision}`);
-      onSaved(saved);
+      return true;
     } catch {
       setMessage("保存创作草稿时连接失败；当前输入仍保留。请检查服务后重试。");
+      return false;
     } finally {
       setSaving(false);
     }
   };
+
+  const discard = () => {
+    setDraftState(record.draft);
+    setRevisionState(record.revision);
+    setDirty(false);
+    onDirtyChange(false);
+    setConfirmedMechanicTextSlots([]);
+    setMessage("");
+  };
+
+  useEffect(() => {
+    onRegisterCommands({save, discard});
+    return () => onRegisterCommands(null);
+  }, [onRegisterCommands, record, revision, draft, dirty, confirmedMechanicTextSlots]);
 
   const finalizeCreativeDesign = async () => {
     setFinalizing(true);
@@ -724,8 +1468,9 @@ function SavedAuthoringDraftEditor({
         return;
       }
       const finalized = body as AuthoringDraftRecord;
-      setRevision(finalized.revision);
+      setRevisionState(finalized.revision);
       setDirty(false);
+      onDirtyChange(false);
       setAcceptRuntimeGaps(false);
       setMessage("创作已定稿并保存在 Authoring Draft；Canon 和 Runtime 状态未被改写。");
       onSaved(finalized);
@@ -756,12 +1501,12 @@ function SavedAuthoringDraftEditor({
       const refreshed = await fetch(`/api/combat-designer/authoring-drafts/${encodeURIComponent(record.draft_id)}`);
       if (refreshed.ok) {
         const updated = await refreshed.json() as AuthoringDraftRecord;
-        setRevision(updated.revision);
+        setRevisionState(updated.revision);
         onSaved(updated);
       }
       const runtimeDraftId = (body as {runtime_draft?: {draft_id?: string}}).runtime_draft?.draft_id;
       setMessage(runtimeDraftId
-        ? `已编译 Runtime 候选 ${runtimeDraftId}；尚未执行验证，也未写入 Canon。`
+        ? "Runtime 候选已编译；尚未执行验证，也未写入 Canon。"
         : "Runtime 候选已编译；尚未执行验证，也未写入 Canon。");
     } catch {
       setMessage("Runtime 编译请求失败；创作定稿和原 Canon 保持不变。请检查服务后重试。");
@@ -772,14 +1517,21 @@ function SavedAuthoringDraftEditor({
 
   const coreConcept = draft.core_concept;
 
-  return <section className="combat-authoring-draft" aria-label="已保存创作草稿" data-draft-id={record.draft_id}>
+  return <section className="combat-authoring-draft" aria-label="已保存创作草稿" data-draft-id={record.draft_id} data-workspace-panel={panel}>
     <header className="combat-authoring-header">
       <div>
         <p className="section-label">已保存创作草稿</p>
-        <h2>{draft.character_name || "未命名角色"} · 修订 {revision}</h2>
-        <small>Draft ID：{record.draft_id}</small>
+        <h2>{draft.character_name || "未命名角色"} · Combat 创作草稿</h2>
+        <details>
+          <summary>高级信息</summary>
+          <dl>
+            <dt>草稿 ID</dt><dd>{record.draft_id}</dd>
+            <dt>修订</dt><dd>{revision}</dd>
+            <dt>数据格式</dt><dd>{draft.schema_version}</dd>
+          </dl>
+        </details>
       </div>
-      <span>R 状态：{draft.r_status}</span>
+      <span>R 技能：{rSkillStatusLabel(draft.r_status)}</span>
     </header>
     <section className="combat-creative-runtime-status" aria-label="创作定稿与 Runtime 状态">
       <strong>{record.creative_finalized ? "创作已定稿" : dirty ? "草稿有未保存修改" : "草稿已保存"}</strong>
@@ -787,21 +1539,27 @@ function SavedAuthoringDraftEditor({
       <p aria-label="Canon 发布状态">{canonPublicationLabel(record.canon_publication_status)}</p>
       {record.runtime_gaps && record.runtime_gaps.length > 0 && <details>
         <summary>Runtime 缺口（{record.runtime_gaps.length}）</summary>
-        <ul>{record.runtime_gaps.map((gap) => <li key={`${gap.rule_code}:${gap.field_path}`}>{gap.message}</li>)}</ul>
+        <RuntimeGapList gaps={record.runtime_gaps} />
       </details>}
       {!record.creative_finalized && record.runtime_gaps && record.runtime_gaps.length > 0 && <label>
         <input type="checkbox" checked={acceptRuntimeGaps} disabled={saving || finalizing} onChange={(event) => setAcceptRuntimeGaps(event.target.checked)} />
         我接受以上 Runtime 缺口作为实现阶段待办；这不代表机制已执行或验证通过
       </label>}
-      {!record.creative_finalized && <button className="button-primary" type="button" disabled={saving || finalizing || compiling || dirty || record.validation.status !== "PASSED" || Boolean(record.runtime_gaps?.length && !acceptRuntimeGaps)} onClick={() => void finalizeCreativeDesign()}>
+      {!record.creative_finalized && <button className="button-primary" type="button" disabled={saving || finalizing || compiling || revisingSkill || dirty || record.validation.status !== "PASSED" || Boolean(record.runtime_gaps?.length && !acceptRuntimeGaps)} onClick={() => void finalizeCreativeDesign()}>
         {finalizing ? "正在保存创作定稿…" : "确认创作定稿"}
       </button>}
-      {record.creative_finalized && <button className="button-secondary" type="button" disabled={compiling || dirty} onClick={() => void compileRuntimeCandidate()}>
-        {compiling ? "正在编译 Runtime 候选…" : record.runtime_candidate ? "重新编译 Runtime 候选" : "编译为 Runtime 候选"}
-      </button>}
-      {record.runtime_candidate && <button className="button-secondary" type="button" disabled={!onOpenRuntimeDraft || dirty} onClick={() => onOpenRuntimeDraft?.(record.runtime_candidate!.draft_id)}>
-        打开 Runtime 验证 · {record.runtime_candidate.draft_id}
-      </button>}
+      {record.creative_finalized && <details className="combat-runtime-advanced-actions">
+        <summary>高级操作 · Runtime 候选</summary>
+        <p>编译会创建独立的 Runtime 候选；实际验证与正式 Canon 写回仍需分别完成。</p>
+        <div className="combat-review-actions">
+          <button className="button-secondary" type="button" disabled={compiling || dirty || revisingSkill} onClick={() => void compileRuntimeCandidate()}>
+            {compiling ? "正在编译 Runtime 候选…" : record.runtime_candidate ? "重新编译 Runtime 候选" : "编译为 Runtime 候选"}
+          </button>
+          {record.runtime_candidate && <button className="button-secondary" type="button" disabled={!onOpenRuntimeDraft || dirty} onClick={() => onOpenRuntimeDraft?.(record.runtime_candidate!.draft_id)}>
+            打开 Runtime 验证
+          </button>}
+        </div>
+      </details>}
     </section>
     <section className="combat-review-concept" aria-label="保存的核心玩法">
       <h3>核心玩法</h3>
@@ -811,43 +1569,66 @@ function SavedAuthoringDraftEditor({
         <p>{identityDisplay("element", draft.combat_identity.element)} · {identityDisplay("combat_profession", draft.combat_identity.combat_profession)} · {identityDisplay("team_role", draft.combat_identity.team_role)}</p>
       </details>
     </section>
-    <section aria-label="保存的状态定义">
+    <section className="combat-authoring-saved-states" aria-label="保存的状态定义">
       <h3>状态 · {draft.states.length} 项</h3>
       {draft.states.length > 0
         ? <ul>{draft.states.map((state, index) => <li key={`${state}-${index}`}>{state}</li>)}</ul>
         : <p>没有已保存的状态定义。</p>}
     </section>
-    <section aria-label="编辑保存的技能">
-      <h3>技能编辑</h3>
-      <div className="combat-authoring-skills">
-        {SLOTS.map(({id, label}) => {
-          const skill = draft.skills[id] ?? {name: "", description: "", trigger: "", actions: []};
-          const prior = record.draft.skills[id];
+    {skillRevisionRun && <V6SkillRevisionWorkspace
+      key={skillRevisionRun.run_id}
+      draft={record}
+      run={skillRevisionRun}
+      preferredSlot={skillRevisionSlot}
+      providerReady={skillRevisionProviderReady}
+      providerLabel={skillRevisionProviderLabel}
+      disabled={dirty || saving || finalizing || compiling || skillRevisionBlocked}
+      onBusyChange={setRevisingSkill}
+      onSaved={syncSavedRevision}
+      onRunRefresh={onRunRefresh}
+    />}
+    {panel === "skills" ? <section aria-label="编辑保存的技能" data-testid="authoring-skill-editor">
+      <div className="combat-skill-editor-layout">
+        <nav className="combat-slot-list" aria-label="技能槽">
+          {SLOTS.map(({id, label}) => {
+            const skill = draft.skills[id];
+            const complete = Boolean(skill?.name.trim() && skill.description.trim() && skill.trigger.trim() && skill.actions.some((action) => action.trim()));
+            const status = id === "r" && draft.r_status === "NO_SKILL" ? "不配置"
+              : complete ? skill?.name || "已填写" : "待设计";
+            return <button type="button" key={id} className={activeSkill === id ? "selected" : ""} aria-current={activeSkill === id ? "page" : undefined} onClick={() => onSelectSkill(id)}>
+              <span className="combat-slot-label">{label}</span><span className="combat-slot-name">{status}</span>
+            </button>;
+          })}
+        </nav>
+        {(() => {
+          const {label} = SLOTS.find((slot) => slot.id === activeSkill) ?? SLOTS[0];
+          const skill = draft.skills[activeSkill] ?? {name: "", description: "", trigger: "", actions: []};
+          const prior = record.draft.skills[activeSkill];
           const mechanicTextChanged = Boolean(prior && (
             prior.trigger !== skill.trigger
             || JSON.stringify(prior.actions) !== JSON.stringify(skill.actions)
           ));
-          return <fieldset key={id} className="combat-authoring-skill-editor">
-            <legend>{label}{id === "r" ? ` · ${draft.r_status}` : ""}</legend>
-            <label>技能名称<input aria-label={`${label}创作名称`} value={skill.name} onChange={(event) => updateSkill(id, "name", event.target.value)} /></label>
-            <label>技能说明<textarea aria-label={`${label}创作描述`} value={skill.description} onChange={(event) => updateSkill(id, "description", event.target.value)} /></label>
-            <label>触发条件<textarea aria-label={`${label}创作触发`} value={skill.trigger} onChange={(event) => updateSkill(id, "trigger", event.target.value)} /></label>
-            <label>机制与效果（每行一项）<textarea aria-label={`${label}创作动作`} value={skill.actions.join("\n")} onChange={(event) => updateSkill(id, "actions", event.target.value)} /></label>
+          return <fieldset className="combat-authoring-skill-editor combat-skill-editor-card" disabled={saving || revisingSkill}>
+            <legend>{label}{activeSkill === "r" ? ` · ${draft.r_status}` : ""}</legend>
+            <label>技能名称<input aria-label={`${label}创作名称`} data-diagnostic-path={`skills.${activeSkill}.name`} value={skill.name} onChange={(event) => updateSkill(activeSkill, "name", event.target.value)} /></label>
+            <label>技能说明<textarea aria-label={`${label}创作描述`} data-diagnostic-path={`skills.${activeSkill}.description`} value={skill.description} onChange={(event) => updateSkill(activeSkill, "description", event.target.value)} /></label>
+            <label>触发条件<textarea aria-label={`${label}创作触发`} data-diagnostic-path={`skills.${activeSkill}.trigger`} value={skill.trigger} onChange={(event) => updateSkill(activeSkill, "trigger", event.target.value)} /></label>
+            <label>机制与效果（每行一项）<textarea aria-label={`${label}创作动作`} data-diagnostic-path={`skills.${activeSkill}.actions`} value={skill.actions.join("\n")} onChange={(event) => updateSkill(activeSkill, "actions", event.target.value)} /></label>
             {skill.typed_mechanic && <label><input
               type="checkbox"
-              checked={confirmedMechanicTextSlots.includes(id)}
+              checked={confirmedMechanicTextSlots.includes(activeSkill)}
               disabled={saving || !mechanicTextChanged}
               onChange={(event) => setConfirmedMechanicTextSlots((current) => event.target.checked
-                ? [...new Set([...current, id])]
-                : current.filter((slot) => slot !== id))}
+                ? [...new Set([...current, activeSkill])]
+                : current.filter((slot) => slot !== activeSkill))}
             />确认触发条件／动作仅为措辞调整，保留现有结构化机制</label>}
           </fieldset>;
-        })}
+        })()}
       </div>
-    </section>
+    </section> : <AuthoringGrowthWorkspace draft={draft} updateDraft={updateGrowthDraft} disabled={saving || revisingSkill} />}
     <footer className="combat-authoring-footer">
       <span>{dirty ? `修订 ${revision} · 有未保存修改` : `修订 ${revision} · 已保存`}</span>
-      <button className="button-primary" type="button" disabled={saving || !dirty} onClick={() => void save()}>
+      <button className="button-primary" type="button" disabled={saving || revisingSkill || !dirty} onClick={() => void save()}>
         {saving ? "正在保存…" : "保存原创作草稿"}
       </button>
     </footer>
@@ -855,7 +1636,65 @@ function SavedAuthoringDraftEditor({
   </section>;
 }
 
-type AuthoringNameProposal = NonNullable<CombatSkillKitGenerationRunV2["authoring_name_proposals"]>[number];
+function AuthoringGrowthWorkspace({
+  draft,
+  updateDraft,
+  disabled,
+}: {
+  draft: AuthoringDraftRecord["draft"];
+  updateDraft: (update: (current: AuthoringDraftRecord["draft"]) => AuthoringDraftRecord["draft"]) => void;
+  disabled: boolean;
+}) {
+  const constellations = draft.numeric?.constellations ?? [];
+  return <section className="combat-growth-workspace" aria-label="Authoring Draft 成长与命座" data-testid="authoring-growth-workspace">
+    <header className="combat-module-section-heading">
+      <div><p className="section-label">成长与命座</p><h2>当前策划草稿的成长设计</h2></div>
+      <span className="combat-status-pill">{constellations.length}/6 命座</span>
+    </header>
+    {draft.standard_growth_curve && <details className="combat-growth-curves" open>
+      <summary>等级成长规则</summary>
+      <pre className="combat-json-readonly">{JSON.stringify(draft.standard_growth_curve, null, 2)}</pre>
+    </details>}
+    {Object.keys(draft.skill_growth_curves).length > 0 && <details className="combat-growth-curves">
+      <summary>技能成长曲线 · {Object.keys(draft.skill_growth_curves).length} 项</summary>
+      <pre className="combat-json-readonly">{JSON.stringify(draft.skill_growth_curves, null, 2)}</pre>
+    </details>}
+    {constellations.length > 0 ? <div className="combat-constellation-workspace">
+      {constellations.map((item, index) => <article className="combat-constellation-card" key={`${item.id}:${index}`}>
+        <header><strong>{item.id || `C${index + 1}`}</strong><span>已保存策划效果</span></header>
+        <label>命座名称<input
+          aria-label={`${item.id || `C${index + 1}`}命座名称`}
+          value={item.name}
+          disabled={disabled}
+          onChange={(event) => updateDraft((current) => ({
+            ...current,
+            numeric: current.numeric ? {
+              ...current.numeric,
+              constellations: current.numeric.constellations.map((value, valueIndex) => valueIndex === index ? {...value, name: event.target.value} : value),
+            } : null,
+          }))}
+        /></label>
+        <label>设计效果<textarea
+          aria-label={`${item.id || `C${index + 1}`}命座效果`}
+          rows={4}
+          value={item.effect}
+          disabled={disabled}
+          onChange={(event) => updateDraft((current) => ({
+            ...current,
+            numeric: current.numeric ? {
+              ...current.numeric,
+              constellations: current.numeric.constellations.map((value, valueIndex) => valueIndex === index ? {...value, effect: event.target.value} : value),
+            } : null,
+          }))}
+        /></label>
+      </article>)}
+    </div> : <p className="combat-empty-inline" role="status">
+      当前策划草稿还没有结构化命座资料。完整策划文本仍保存在方案审核中；这里不会从自然语言自动补造命座或成长数值。
+    </p>}
+  </section>;
+}
+
+type AuthoringNameProposal = NonNullable<CombatDesignerGenerationRun["authoring_name_proposals"]>[number];
 type AuthoringNameCandidate = AuthoringNameProposal["proposal"]["items"][number]["candidates"][number];
 
 function nameCandidateAvailable(proposal: AuthoringNameProposal, candidate: AuthoringNameCandidate): boolean {
@@ -864,7 +1703,7 @@ function nameCandidateAvailable(proposal: AuthoringNameProposal, candidate: Auth
 }
 
 function constellationNameProposalForTarget(
-  run: CombatSkillKitGenerationRunV2,
+  run: CombatDesignerGenerationRun,
   targetId: string,
 ): AuthoringNameProposal | null {
   const proposals = run.authoring_name_proposals ?? [];
@@ -875,7 +1714,7 @@ function constellationNameProposalForTarget(
 }
 
 function hasAppliedConstellationName(
-  run: CombatSkillKitGenerationRunV2,
+  run: CombatDesignerGenerationRun,
   targetId: string,
   name: string,
   sourceAttemptId: string | null,
@@ -893,8 +1732,10 @@ function hasAppliedConstellationName(
 
 type RepairRequest = {id: string; issueId: string; slot: CombatSkillSlotV2; fieldPath: string | null; instruction: string};
 type RepairEvent = {issueId: string; status: RepairCenterStatus; message: string};
+type ProblemValidationLoadState = "READY" | "LOADING" | "FAILED" | "NOT_REQUIRED";
 type AuthoringWorkflowSnapshot = {
   runId: string;
+  draftId: string | null;
   loading: boolean;
   hasDraft: boolean;
   creativeBrief: string;
@@ -910,6 +1751,9 @@ type AuthoringWorkflowSnapshot = {
   hasUnappliedProposal: boolean;
   hasUnrecoverableNumericProposal: boolean;
   mechanismGap: boolean;
+  unresolvedMechanicSourceCount: number;
+  hasPendingStageBMechanicCandidate: boolean;
+  hasPendingMechanicRecoveryProposal: boolean;
   draftRevision: number | null;
   validation: CurrentDraftValidation | null;
 };
@@ -921,6 +1765,12 @@ type GuidedCompletionRequest = {
   includeNumeric: boolean;
   redesignNumeric: boolean;
   maxCalls: number;
+};
+type MechanicRecoveryRequest = {
+  id: number;
+  runId: string;
+  draftId: string;
+  revision: number;
 };
 type GuidedCompletionProgress = {
   status: "RUNNING" | "WAITING_REVIEW" | "COMPLETED" | "PARTIAL" | "CANCELLED";
@@ -936,33 +1786,41 @@ type GuidedCompletionProgress = {
 function AuthoringDraftPanel({
   run,
   initialDraftRecord,
+  generationBlocked,
   repairRequest,
   focusTarget,
   onRepairEvent,
   onDraftStatus,
   providerReady,
   guidedCompletionRequest,
+  mechanicRecoveryRequest,
+  onMechanicRecoveryRequestHandled,
   guidedCancelSignal,
   onStartNumericGeneration,
   onWorkflowSnapshot,
   onCompletionProgress,
   onRunRefresh,
   onOpenRuntimeDraft,
+  professionalDetailsInitiallyOpen = true,
 }: {
-  run: CombatSkillKitGenerationRunV2;
+  run: CombatDesignerGenerationRun;
   initialDraftRecord?: AuthoringDraftRecord | null;
+  generationBlocked: boolean;
   repairRequest: RepairRequest | null;
   focusTarget: DiagnosticTarget | null;
   onRepairEvent: (event: RepairEvent) => void;
   onDraftStatus: (status: RepairCenterStatus, message: string) => void;
   providerReady: boolean;
   guidedCompletionRequest: GuidedCompletionRequest | null;
+  mechanicRecoveryRequest: MechanicRecoveryRequest | null;
+  onMechanicRecoveryRequestHandled: (requestId: number) => void;
   guidedCancelSignal: number;
   onStartNumericGeneration: (redesignExisting: boolean) => void;
   onWorkflowSnapshot: (snapshot: AuthoringWorkflowSnapshot | null) => void;
   onCompletionProgress: (progress: GuidedCompletionProgress | null) => void;
-  onRunRefresh: (run: CombatSkillKitGenerationRunV2) => void;
+  onRunRefresh: (run: CombatDesignerGenerationRun) => void;
   onOpenRuntimeDraft?: (draftId: string) => void;
+  professionalDetailsInitiallyOpen?: boolean;
 }) {
   const [record, setRecord] = useState<AuthoringDraftRecord | null>(initialDraftRecord ?? null);
   const [loadingDraft, setLoadingDraft] = useState(!initialDraftRecord);
@@ -970,15 +1828,52 @@ function AuthoringDraftPanel({
   const [busy, setBusy] = useState(false);
   const reviewNavigation = useAIReviewNavigation(run.run_id);
   const [formalDesignOpen, setFormalDesignOpen] = useState(false);
+  const [acceptedRuntimeGapKey, setAcceptedRuntimeGapKey] = useState<string | null>(null);
+  const runtimeGapKey = `${record?.revision ?? ""}:${record?.runtime_gap_digest ?? ""}`;
+  const acceptRuntimeGaps = acceptedRuntimeGapKey === runtimeGapKey;
+  const setAcceptRuntimeGaps = (accepted: boolean) => setAcceptedRuntimeGapKey(accepted ? runtimeGapKey : null);
   const [proposal, setProposal] = useState<{attempt_id?: string; slot: string; expected_revision: number; skill: AuthoringDraftSkill; compatibility_status?: "CURRENT" | "STALE"; repairIssueId?: string; repairInstruction?: string; repairFieldPath?: string | null} | null>(null);
-  const [syncedSkillProposalInput, setSyncedSkillProposalInput] = useState<{
-    runId: string;
-    proposals: CombatSkillKitGenerationRunV2["authoring_skill_proposals"];
-  } | null>(null);
   const [numericProposal, setNumericProposal] = useState<AuthoringNumericProposal | null>(null);
   const [numericProposalSelections, setNumericProposalSelections] = useState<Record<string, boolean>>({});
   const [confirmedMechanicTextSlots, setConfirmedMechanicTextSlots] = useState<string[]>([]);
   const [confirmStatesAsWording, setConfirmStatesAsWording] = useState(false);
+  const [structuredMechanics, setStructuredMechanics] = useState<Record<string, Record<string, unknown>>>({});
+  const [structuredMechanicSlots, setStructuredMechanicSlots] = useState<string[]>([]);
+  const [confirmedStructuredMechanicSlots, setConfirmedStructuredMechanicSlots] = useState<string[]>([]);
+  const [structuredStateRows, setStructuredStateRows] = useState<StructuredStateRow[]>([]);
+  const [structuredStatesEdited, setStructuredStatesEdited] = useState(false);
+  const [mechanicRecoveryProposalState, setMechanicRecoveryProposalState] = useState<MechanicRecoveryProposal | null>(null);
+  const [dismissedMechanicRecoveryAttemptId, setDismissedMechanicRecoveryAttemptId] = useState<string | null>(null);
+  const [mechanicRecoveryDecisions, setMechanicRecoveryDecisions] = useState<Record<string, MechanicRecoveryDecision>>({});
+  const mechanicRecoveryProposal = record
+    && mechanicRecoveryProposalState?.expected_revision === record.revision
+    ? mechanicRecoveryProposalState
+    : record
+      && run.authoring_mechanic_recovery_proposal?.expected_revision === record.revision
+      && run.authoring_mechanic_recovery_proposal.attempt_id !== dismissedMechanicRecoveryAttemptId
+      ? run.authoring_mechanic_recovery_proposal
+      : null;
+  const setMechanicRecoveryProposal = (proposal: MechanicRecoveryProposal | null) => {
+    if (!proposal) {
+      setMechanicRecoveryProposalState(null);
+      setDismissedMechanicRecoveryAttemptId(mechanicRecoveryProposal?.attempt_id ?? null);
+      setMechanicRecoveryDecisions({});
+      return;
+    }
+    setMechanicRecoveryProposalState(proposal);
+    setDismissedMechanicRecoveryAttemptId(null);
+    setMechanicRecoveryDecisions(Object.fromEntries(
+      [...proposal.skill_suggestions, ...proposal.state_suggestions].map((item) => [item.source_id, "UNDECIDED"]),
+    ));
+  };
+  const [selectedMechanicAiField, setSelectedMechanicAiField] = useState<"role_in_loop" | "description" | "actions">("role_in_loop");
+  const [stageBPreviewSlots, setStageBPreviewSlots] = useState<string[]>([]);
+  const [stageBPreviewStateSourceIndexes, setStageBPreviewStateSourceIndexes] = useState<number[]>([]);
+  const [stageBPreviewStatesConfirmed, setStageBPreviewStatesConfirmed] = useState(false);
+  const structuredEditorRevision = useRef<string | null>(null);
+  const stageBPreviewRunId = useRef<string | null>(null);
+  const recordRef = useRef(record);
+  recordRef.current = record;
 
   const [proposalConstellationEdits, setProposalConstellationEdits] = useState<Record<string, Partial<{name: string; effect: string}>>>({});
   const [nameProposalOverride, setNameProposalOverride] = useState<AuthoringNameProposal | null>(null);
@@ -988,7 +1883,7 @@ function AuthoringDraftPanel({
   const [nameStyleTheme, setNameStyleTheme] = useState("自由发挥");
   const [namePreference, setNamePreference] = useState("");
   const [namingIntent, setNamingIntent] = useState<"REDESIGN" | "POLISH">("REDESIGN");
-  const initialRequestedProductStep = (() => {
+  const [requestedProductStep, setRequestedProductStep] = useState<AuthoringProductStep | null>(() => {
     const pendingName = run.authoring_name_proposals?.[0];
     if (pendingName?.target_type === "constellation" || pendingName?.target_type === "constellation_group") return "constellations";
     if (pendingName || run.authoring_skill_proposals?.length) return "skills";
@@ -998,13 +1893,13 @@ function AuthoringDraftPanel({
       return "numbers";
     }
     return null;
-  })();
-  const [requestedProductStepOverride, setRequestedProductStep] = useState<AuthoringProductStep | null>(null);
-  const savedProductStep = useSessionStorageItem(record ? `combat-authoring-step:${record.draft_id}` : null);
+  });
   const [selectedSkillSlot, setSelectedSkillSlot] = useState<CombatSkillSlotV2>(() => {
     const target = run.authoring_name_proposals?.[0]?.target_id ?? run.authoring_skill_proposals?.[0]?.slot;
     return target && SLOTS.some((slot) => slot.id === target) ? target as CombatSkillSlotV2 : "basic_attack";
   });
+  const selectedSkillSlotRef = useRef(selectedSkillSlot);
+  selectedSkillSlotRef.current = selectedSkillSlot;
   const [activeConstellationId, setActiveConstellationId] = useState(() => {
     const proposal = run.authoring_name_proposals?.[0];
     const target = proposal?.target_type === "constellation_group"
@@ -1024,22 +1919,14 @@ function AuthoringDraftPanel({
   const [numericRepairFeedback, setNumericRepairFeedback] = useState<{issueKey: string; message: string} | null>(null);
   const [pendingNumericIssueFocus, setPendingNumericIssueFocus] = useState<NumericIssueRoute | null>(null);
   const [focusNumericTaskAfterReturn, setFocusNumericTaskAfterReturn] = useState(false);
-  const [resourceExpiryDecision, setResourceExpiryDecision] = useState<"UNCONFIRMED" | "EXPIRES" | "NO_EXPIRY">("UNCONFIRMED");
-  const [initializedRecentChangeRunId, setInitializedRecentChangeRunId] = useState<string | null>(null);
-  const [previousCreativeFinalized, setPreviousCreativeFinalized] = useState<boolean | null>(null);
-  const [previousFocusSyncKey, setPreviousFocusSyncKey] = useState<string | null>(null);
+  const initializedLegacyStageRun = useRef<string | null>(null);
+  const initializedRecentChangeRun = useRef<string | null>(null);
   const [manualNumericTarget, setManualNumericTarget] = useState<string>("basic_attack");
   const [manualNumericLabel, setManualNumericLabel] = useState("");
   const [manualNumericValue, setManualNumericValue] = useState("");
   const [manualNumericUnit, setManualNumericUnit] = useState("%");
   const manualNumericDetailsRef = useRef<HTMLDetailsElement | null>(null);
-  const mechanismDetailsRef = useRef<HTMLDetailsElement | null>(null);
-  const stateDescriptionsRef = useRef<HTMLTextAreaElement | null>(null);
-  const stateIssueSourceRef = useRef<HTMLSelectElement | null>(null);
-  const stateIssueDescriptionRef = useRef<HTMLTextAreaElement | null>(null);
-  const stateExpiryDecisionRef = useRef<HTMLSelectElement | null>(null);
-  const stateExpiryConditionRef = useRef<HTMLTextAreaElement | null>(null);
-  const stateDurationRef = useRef<HTMLInputElement | null>(null);
+  const diagnosticHighlightTimer = useRef<number | null>(null);
   const [instruction, setInstruction] = useState("");
   const [pendingSkillRequest, setPendingSkillRequest] = useState<{slot: string; instruction: string; issueId?: string; repairFieldPath?: string | null} | null>(null);
   const [skillProposalErrors, setSkillProposalErrors] = useState<{field_path?: string; rule_code?: string; message?: string}[]>([]);
@@ -1052,54 +1939,133 @@ function AuthoringDraftPanel({
   const handledRepairRequest = useRef<string | null>(null);
   const skillProposalInFlight = useRef(false);
   const [redesigningConstellations, setRedesigningConstellations] = useState(false);
-  const [mechanicReviewOverride, setMechanicReviewOverride] = useState<ConstellationModification | null>(null);
+  const [mechanicReviewOverrideState, setMechanicReviewOverride] = useState<ConstellationModification | null>(null);
+  const mechanicReviewOverride = mechanicReviewOverrideState
+    && !run.authoring_constellation_modifications?.some((item) => item.attempt_id === mechanicReviewOverrideState.attempt_id)
+    ? mechanicReviewOverrideState
+    : null;
   const [adjustingMechanicReview, setAdjustingMechanicReview] = useState<string | null>(null);
   const handledGuidedCompletion = useRef<number | null>(null);
   const stopGuidedCompletion = useRef(false);
   const url = `/api/combat-designer/ai/generation-runs/${encodeURIComponent(run.run_id)}/authoring-draft`;
+  useEffect(() => {
+    if (!record) return;
+    const revisionKey = `${record.draft_id}:${record.revision}`;
+    if (structuredEditorRevision.current === revisionKey) return;
+    structuredEditorRevision.current = revisionKey;
+    setStructuredMechanics({});
+    setStructuredMechanicSlots([]);
+    setConfirmedStructuredMechanicSlots([]);
+    setStructuredStateRows(createStructuredStateRows(record.draft));
+    setStructuredStatesEdited(false);
+    setStageBPreviewSlots([]);
+    setStageBPreviewStateSourceIndexes([]);
+    setStageBPreviewStatesConfirmed(false);
+  }, [record?.draft_id, record?.revision]);
+  useEffect(() => {
+    const preview = record?.typed_mechanic_preview;
+    if (
+      !record
+      || !preview
+      || preview.run_id !== record.draft.run_id
+      || preview.source_revision !== record.revision
+      || stageBPreviewRunId.current === preview.run_id
+    ) return;
+    const frame = window.requestAnimationFrame(() => {
+      if (dirty.current) {
+        setMessage("Stage B 结构化候选已生成，但当前还有未保存编辑；保存或重新载入后再查看候选。");
+        return;
+      }
+      const suggestions = Object.entries(preview.skills).filter(([slot]) => {
+      const savedSkill = record.draft.skills[slot];
+      return Boolean(savedSkill && savedSkill.typed_mechanic === null);
+    });
+    const candidateSlots = suggestions.map(([slot]) => slot);
+    stageBPreviewRunId.current = preview.run_id;
+    setStructuredMechanics((current) => ({
+      ...current,
+      ...Object.fromEntries(suggestions),
+    }));
+    setStructuredMechanicSlots((current) => [...new Set([...current, ...candidateSlots])]);
+    setConfirmedStructuredMechanicSlots((current) => current.filter((slot) => !candidateSlots.includes(slot)));
+    setStageBPreviewSlots(candidateSlots);
+
+    if (preview.states.length > 0) {
+      setStructuredStateRows((current) => {
+        const suggestionsByIndex = new Map(preview.states.map((item) => [item.source_index, item]));
+        const seenIndexes = new Set<number>();
+        const rows = current.map((row) => {
+          if (row.sourceIndex === null) return row;
+          const suggestion = suggestionsByIndex.get(row.sourceIndex);
+          if (!suggestion) return row;
+          seenIndexes.add(row.sourceIndex);
+          return {
+            sourceIndex: row.sourceIndex,
+            kind: "STATE" as const,
+            resourceId: "",
+            state: structuredClone(suggestion.typed_state),
+          };
+        });
+        for (const suggestion of preview.states) {
+          if (seenIndexes.has(suggestion.source_index)) continue;
+          rows.push({
+            sourceIndex: suggestion.source_index,
+            kind: "STATE",
+            resourceId: "",
+            state: structuredClone(suggestion.typed_state),
+          });
+        }
+        return rows;
+      });
+      setStageBPreviewStateSourceIndexes(preview.states.map((item) => item.source_index));
+      setStageBPreviewStatesConfirmed(false);
+      setStructuredStatesEdited(false);
+    }
+    dirty.current = candidateSlots.length > 0 || preview.states.length > 0;
+    setMessage("Stage B 已生成结构化候选。候选只填入当前编辑器；请核对后显式确认并保存。");
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [record?.draft_id, record?.revision, record?.typed_mechanic_preview]);
   const nameProposal = nameProposalOverride
     && (nameProposalOverride.target_type !== "constellation" || nameProposalOverride.target_id === activeConstellationId)
     ? nameProposalOverride
     : run.authoring_name_proposals?.find((item) => item.target_type === "constellation" && item.target_id === activeConstellationId)
       ?? run.authoring_name_proposals?.find((item) => item.target_type === "constellation_group")
       ?? run.authoring_name_proposals?.[0] ?? null;
-  const activeMechanicReviewOverride = mechanicReviewOverride
-    && !run.authoring_constellation_modifications?.some((item) => item.attempt_id === mechanicReviewOverride.attempt_id)
-    ? mechanicReviewOverride
-    : null;
-  const mechanicReviews = activeMechanicReviewOverride
-    ? [activeMechanicReviewOverride, ...(run.authoring_constellation_modifications ?? []).filter((item) => item.attempt_id !== activeMechanicReviewOverride.attempt_id && item.target_id !== activeMechanicReviewOverride.target_id)]
+  const mechanicReviews = mechanicReviewOverride
+    ? [mechanicReviewOverride, ...(run.authoring_constellation_modifications ?? []).filter((item) => item.attempt_id !== mechanicReviewOverride.attempt_id && item.target_id !== mechanicReviewOverride.target_id)]
     : run.authoring_constellation_modifications ?? [];
-  const legacyDefaultProductStep = record
-    && run.workflow_mode !== "product_workbench_vnext"
-    && !run.recent_authoring_change
-    && !run.authoring_skill_proposals?.length
-    && !run.authoring_numeric_proposal
-    && !run.authoring_name_proposals?.length
-    ? derivedAuthoringProductStep(record)
-    : null;
-  const restoredProductStep = numericProposal?.numeric_draft_saved && savedProductStep === "review"
-    ? "review"
-    : null;
-  const requestedProductStep = requestedProductStepOverride
-    ?? restoredProductStep
-    ?? initialRequestedProductStep
-    ?? legacyDefaultProductStep;
   const activeProductStep = requestedProductStep ?? derivedAuthoringProductStep(record);
+  useEffect(() => {
+    if (!record || !numericProposal?.numeric_draft_saved) return;
+    const frame = window.requestAnimationFrame(() => {
+      const savedStep = window.sessionStorage.getItem(`combat-authoring-step:${record.draft_id}`);
+      if (savedStep === "review") setRequestedProductStep("review");
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [record?.draft_id, numericProposal?.numeric_draft_saved]);
   useEffect(() => {
     const focus = pendingNumericIssueFocus;
     if (!focus || activeProductStep !== focus.step) return;
     const frame = window.requestAnimationFrame(() => {
       let target: HTMLElement | null = null;
       if (focus.stateIndex !== undefined) {
-        if (mechanismDetailsRef.current) mechanismDetailsRef.current.open = true;
-        target = focus.stateEditorField === "resource-expiry"
-          ? stateExpiryDecisionRef.current
-          : focus.stateEditorField === "state-duration"
-            ? stateDurationRef.current
-            : focus.stateEditorField === "state-source"
-              ? stateIssueSourceRef.current
-              : stateIssueDescriptionRef.current;
+        const row = document.querySelector<HTMLElement>(`[data-state-source-index="${focus.stateIndex}"]`);
+        target = row?.querySelector<HTMLElement>(
+          focus.stateEditorField === "state-duration"
+            ? '[data-diagnostic-path$="duration_seconds"]'
+            : "[data-diagnostic-path]",
+        ) ?? row;
+      } else if (focus.path === "typed_states") {
+        const editor = document.querySelector<HTMLElement>('[data-testid="structured-state-editor"]');
+        target = editor?.querySelector<HTMLElement>('select[data-diagnostic-path]') ?? editor;
+      } else if (focus.path.includes(".typed_mechanic")) {
+        const slot = /^skills\.([a-z_]+)/.exec(focus.path)?.[1];
+        if (slot) {
+          const card = Array.from(document.querySelectorAll<HTMLElement>(".combat-authoring-skill-card"))
+            .find((item) => item.dataset.diagnosticSlot === slot);
+          target = card?.querySelector<HTMLElement>('[data-diagnostic-path*=".typed_mechanic"]') ?? null;
+        }
       } else if (focus.manualNumericTarget) {
         if (manualNumericDetailsRef.current) manualNumericDetailsRef.current.open = true;
         target = manualNumericDetailsRef.current?.querySelector<HTMLElement>('select[aria-label="数值关联技能或命座"]') ?? manualNumericDetailsRef.current;
@@ -1111,6 +2077,8 @@ function AuthoringDraftPanel({
             ? card.querySelector<HTMLElement>('input[aria-label$="AI建议单位"]') ?? card
             : card.querySelector<HTMLElement>('input:not([type="checkbox"])') ?? card
           : null;
+        target ??= Array.from(document.querySelectorAll<HTMLElement>("[data-diagnostic-path]"))
+          .find((element) => element.dataset.diagnosticPath === focus.path) ?? null;
       } else {
         target = Array.from(document.querySelectorAll<HTMLElement>("[data-diagnostic-path]"))
           .find((element) => element.dataset.diagnosticPath === focus.path) ?? null;
@@ -1123,16 +2091,20 @@ function AuthoringDraftPanel({
       const details = target.closest("details");
       if (details instanceof HTMLDetailsElement) details.open = true;
       target.scrollIntoView({behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "center"});
+      if (diagnosticHighlightTimer.current !== null) window.clearTimeout(diagnosticHighlightTimer.current);
+      target.classList.add("combat-diagnostic-highlight");
+      diagnosticHighlightTimer.current = window.setTimeout(() => {
+        target.classList.remove("combat-diagnostic-highlight");
+        diagnosticHighlightTimer.current = null;
+      }, 3200);
       if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) target.focus({preventScroll: true});
-      if (target instanceof HTMLTextAreaElement && focus.stateIndex !== undefined && target === stateDescriptionsRef.current) {
-        const lines = target.value.split(/\r?\n/);
-        const start = lines.slice(0, focus.stateIndex).reduce((offset, line) => offset + line.length + 1, 0);
-        target.setSelectionRange(start, start + (lines[focus.stateIndex] ?? "").length);
-      }
       setPendingNumericIssueFocus(null);
     });
     return () => window.cancelAnimationFrame(frame);
   }, [pendingNumericIssueFocus, activeProductStep, record]);
+  useEffect(() => () => {
+    if (diagnosticHighlightTimer.current !== null) window.clearTimeout(diagnosticHighlightTimer.current);
+  }, []);
   useEffect(() => {
     if (!focusNumericTaskAfterReturn || activeProductStep !== "numbers") return;
     const frame = window.requestAnimationFrame(() => {
@@ -1224,57 +2196,80 @@ function AuthoringDraftPanel({
       savedValueIds ? savedValueIds.has(item.authoring_id) : true,
     ])));
   }, [run.run_id, run.authoring_numeric_proposal]);
-  const proposalInputChanged = syncedSkillProposalInput === null
-    || syncedSkillProposalInput.runId !== run.run_id
-    || syncedSkillProposalInput.proposals !== run.authoring_skill_proposals;
-  if (proposalInputChanged) {
-    setSyncedSkillProposalInput({runId: run.run_id, proposals: run.authoring_skill_proposals});
-    const recovered = run.authoring_skill_proposals?.[0];
-    setProposal(recovered ? {
-      attempt_id: recovered.attempt_id,
-      slot: recovered.slot,
-      expected_revision: recovered.expected_revision,
-      skill: recovered.skill as AuthoringDraftSkill,
-      compatibility_status: recovered.compatibility_status,
-      ...(proposal?.attempt_id === recovered.attempt_id && proposal.repairIssueId
-        ? {repairIssueId: proposal.repairIssueId, repairInstruction: proposal.repairInstruction, repairFieldPath: proposal.repairFieldPath}
-        : {}),
-    } : null);
-  }
-  if (initializedRecentChangeRunId !== run.run_id && Object.hasOwn(run, "recent_authoring_change")) {
-    setInitializedRecentChangeRunId(run.run_id);
-    const recent = run.recent_authoring_change;
-    if (recent && !run.authoring_skill_proposals?.length && !run.authoring_numeric_proposal) {
-      if (recent.stage === "authoring_skill" && SLOTS.some((slot) => slot.id === recent.target_slot)) {
+  useEffect(() => {
+    const frame = window.requestAnimationFrame(() => {
+      const recovered = run.authoring_skill_proposals?.[0];
+      if (!recovered) {
+        setProposal(null);
+        return;
+      }
+      setProposal((current) => ({
+        attempt_id: recovered.attempt_id,
+        slot: recovered.slot,
+        expected_revision: recovered.expected_revision,
+        skill: recovered.skill,
+        compatibility_status: recovered.compatibility_status,
+        ...(current?.attempt_id === recovered.attempt_id && current.repairIssueId
+          ? {repairIssueId: current.repairIssueId, repairInstruction: current.repairInstruction, repairFieldPath: current.repairFieldPath}
+          : {}),
+      }));
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [run.run_id, run.authoring_skill_proposals]);
+  useEffect(() => {
+    const frame = window.requestAnimationFrame(() => {
+      if (initializedRecentChangeRun.current === run.run_id || !Object.hasOwn(run, "recent_authoring_change")) return;
+      initializedRecentChangeRun.current = run.run_id;
+      const recent = run.recent_authoring_change;
+      if (!recent || run.authoring_skill_proposals?.length || run.authoring_numeric_proposal) return;
+      const recentSlot = SLOTS.find((slot) => slot.id === recent.target_slot)?.id;
+      if (recent.stage === "authoring_skill" && recentSlot) {
         setRequestedProductStep("skills");
-        setSelectedSkillSlot(recent.target_slot as CombatSkillSlotV2);
+        setSelectedSkillSlot(recentSlot);
       } else if (recent.stage === "authoring_numeric") {
         setRequestedProductStep(recent.target_constellation_id ? "constellations" : "numbers");
         if (recent.target_constellation_id) {
           setActiveConstellationId(recent.target_constellation_id);
-          setActiveNumericGroupId(recent.target_constellation_id as NumericGroupId);
+          setActiveNumericGroupId(numericGroupId(recent.target_constellation_id));
         } else if (recent.target_authoring_id) {
           setActiveNumericId(recent.target_authoring_id);
           setActiveNumericGroupId(numericGroupId(recent.target_authoring_id));
         } else {
-          const after = recent.after as {values?: Array<{authoring_id?: string}>; constellations?: Array<{id?: string}>};
-          const firstValueId = after.values?.find((value) => typeof value.authoring_id === "string")?.authoring_id;
-          const firstConstellationId = after.constellations?.find((value) => typeof value.id === "string")?.id;
-          if (firstValueId) {
+          const after = asRecord(recent.after);
+          const values = Array.isArray(after?.values) ? after.values : [];
+          const constellations = Array.isArray(after?.constellations) ? after.constellations : [];
+          const firstValueId = values.map(asRecord).find((value) => typeof value?.authoring_id === "string")?.authoring_id;
+          const firstConstellationId = constellations.map(asRecord).find((value) => typeof value?.id === "string")?.id;
+          if (typeof firstValueId === "string") {
             setActiveNumericId(firstValueId);
             setActiveNumericGroupId(numericGroupId(firstValueId));
           }
-          if (firstConstellationId) setActiveConstellationId(firstConstellationId);
+          if (typeof firstConstellationId === "string") setActiveConstellationId(firstConstellationId);
         }
       }
-    }
-  }
-  const creativeDesignIsFinalized = record?.creative_finalized === true;
-  if (previousCreativeFinalized !== creativeDesignIsFinalized) {
-    setPreviousCreativeFinalized(creativeDesignIsFinalized);
-    if (creativeDesignIsFinalized) setRequestedProductStep("review");
-    setFormalDesignOpen(false);
-  }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [run.run_id, run.recent_authoring_change, run.authoring_skill_proposals, run.authoring_numeric_proposal]);
+  useEffect(() => {
+    if (!record || initializedLegacyStageRun.current === run.run_id) return;
+    const frame = window.requestAnimationFrame(() => {
+      initializedLegacyStageRun.current = run.run_id;
+      if (run.workflow_mode === "product_workbench_vnext"
+        || run.recent_authoring_change
+        || run.authoring_skill_proposals?.length
+        || run.authoring_numeric_proposal
+        || run.authoring_name_proposals?.length) return;
+      setRequestedProductStep(derivedAuthoringProductStep(record));
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [record, run.run_id, run.workflow_mode, run.recent_authoring_change, run.authoring_skill_proposals, run.authoring_numeric_proposal, run.authoring_name_proposals]);
+  useEffect(() => {
+    const frame = window.requestAnimationFrame(() => {
+      if (record?.creative_finalized) setRequestedProductStep("review");
+      setFormalDesignOpen(false);
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [record?.creative_finalized]);
   useEffect(() => {
     if (guidedCancelSignal > 0) stopGuidedCompletion.current = true;
   }, [guidedCancelSignal]);
@@ -1324,8 +2319,10 @@ function AuthoringDraftPanel({
       || numericProposal?.target_authoring_id
       || numericProposal?.numeric.values.length,
     );
+    const stageBMechanicPreview = record ? currentStageBMechanicPreview(record) : null;
     onWorkflowSnapshot({
       runId: run.run_id,
+      draftId: record?.draft_id ?? null,
       loading: loadingDraft,
       hasDraft: record !== null,
       creativeBrief: record?.draft.creative_brief ?? "",
@@ -1337,7 +2334,8 @@ function AuthoringDraftPanel({
       proposalPending: Boolean(
         proposal
         || numericProposalPending
-        || nameProposal,
+        || nameProposal
+        || mechanicRecoveryProposal,
       ),
       hasPendingNumericProposal: hasPendingNumericValues,
       dirty: dirty.current,
@@ -1345,35 +2343,34 @@ function AuthoringDraftPanel({
       hasUnappliedProposal,
       hasUnrecoverableNumericProposal,
       mechanismGap: record?.mechanism_status === "WITH_GAPS",
+      unresolvedMechanicSourceCount: record
+        ? unresolvedMechanicRecoverySources(record).length
+        : 0,
+      hasPendingStageBMechanicCandidate: Boolean(
+        stageBMechanicPreview
+        && (Object.keys(stageBMechanicPreview.skills).length > 0
+          || stageBMechanicPreview.states.length > 0),
+      ),
+      hasPendingMechanicRecoveryProposal: mechanicRecoveryProposal !== null,
       draftRevision: record?.revision ?? null,
       validation: record?.validation ?? null,
     });
-  }, [record, proposal, numericProposal, nameProposal, busy, loadingDraft, run.run_id, run.audits, onWorkflowSnapshot]);
-  const focusSyncKey = focusTarget?.source === "authoring" && record
-    ? `${record.draft_id}:${focusTarget.kind}:${focusTarget.slot ?? ""}:${focusTarget.index ?? ""}:${focusTarget.fieldPath ?? ""}`
-    : null;
-  if (focusSyncKey !== previousFocusSyncKey) {
-    setPreviousFocusSyncKey(focusSyncKey);
-    if (focusSyncKey !== null && focusTarget?.source === "authoring") {
-      if (focusTarget.slot) {
+  }, [record, proposal, numericProposal, mechanicRecoveryProposal, nameProposal, busy, loadingDraft, run.run_id, run.audits, onWorkflowSnapshot]);
+  useEffect(() => {
+    if (!record || focusTarget?.source !== "authoring") return;
+    let focusFrame: number | null = null;
+    const frame = window.requestAnimationFrame(() => {
+      const focusSlot = focusTarget.slot ? SLOTS.find((slot) => slot.id === focusTarget.slot)?.id : null;
+      if (focusSlot) {
         setRequestedProductStep("skills");
-        if (SLOTS.some((slot) => slot.id === focusTarget.slot)) setSelectedSkillSlot(focusTarget.slot as CombatSkillSlotV2);
+        setSelectedSkillSlot(focusSlot);
       } else if (focusTarget.kind === "constellation") {
         setRequestedProductStep("constellations");
         if (focusTarget.index !== undefined) setActiveConstellationId(`C${focusTarget.index + 1}`);
       } else if (focusTarget.kind === "number") {
         setRequestedProductStep("numbers");
-        const match = focusTarget.fieldPath?.match(/numeric\.values\.([a-z][a-z0-9_]{1,79})/);
-        if (match) {
-          setActiveNumericId(match[1]);
-          setActiveNumericGroupId(numericGroupId(match[1]));
-        }
       }
-    }
-  }
-  useEffect(() => {
-    if (!record || focusTarget?.source !== "authoring") return;
-    const frame = window.requestAnimationFrame(() => {
+      focusFrame = window.requestAnimationFrame(() => {
       let target: HTMLElement | null = null;
       if (focusTarget.slot) {
         const card = Array.from(document.querySelectorAll<HTMLElement>(".combat-authoring-skill-card"))
@@ -1387,9 +2384,15 @@ function AuthoringDraftPanel({
               : focusTarget.fieldPath?.endsWith(".trigger")
                 ? "trigger"
                 : "name";
-          const path = `skills.${focusTarget.slot}.${field}`;
-          target = Array.from(card.querySelectorAll<HTMLElement>("[data-diagnostic-path]"))
-            .find((element) => element.dataset.diagnosticPath === path) ?? null;
+          const path = "skills." + focusTarget.slot + "." + field;
+          const diagnosticFields = Array.from(card.querySelectorAll<HTMLElement>("[data-diagnostic-path]"));
+          target = diagnosticFields.find((element) => element.dataset.diagnosticPath === focusTarget.fieldPath)
+            ?? diagnosticFields.find((element) => element.dataset.diagnosticPath === path)
+            ?? (actionTarget
+              ? diagnosticFields.find((element) => element.dataset.diagnosticPath?.startsWith("skills." + focusTarget.slot + ".typed_mechanic.actions"))
+              : null)
+            ?? diagnosticFields.find((element) => element.dataset.diagnosticPath?.startsWith("skills." + focusTarget.slot + ".typed_mechanic"))
+            ?? null;
         }
       } else if (focusTarget.fieldPath) {
         target = Array.from(document.querySelectorAll<HTMLElement>("[data-diagnostic-path]"))
@@ -1405,6 +2408,8 @@ function AuthoringDraftPanel({
       if (!target && focusTarget.kind === "number") {
         const match = focusTarget.fieldPath?.match(/numeric\.values\.([a-z][a-z0-9_]{1,79})/);
         if (match) {
+          setActiveNumericId(match[1]);
+          setActiveNumericGroupId(numericGroupId(match[1]));
           target = document.querySelector<HTMLElement>(`[data-diagnostic-path="${focusTarget.fieldPath}"]`)
             ?? document.querySelector<HTMLElement>(`[data-diagnostic-number="${match[1]}"]`);
         } else {
@@ -1415,18 +2420,28 @@ function AuthoringDraftPanel({
       const details = target.closest("details");
       if (details instanceof HTMLDetailsElement) details.open = true;
       target.scrollIntoView({behavior: "smooth", block: "center"});
+      if (diagnosticHighlightTimer.current !== null) window.clearTimeout(diagnosticHighlightTimer.current);
       target.classList.add("combat-diagnostic-highlight");
-      window.setTimeout(() => target.classList.remove("combat-diagnostic-highlight"), 2200);
-      if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) target.focus();
-      if (target instanceof HTMLTextAreaElement && (focusTarget.kind === "action" || focusTarget.fieldPath?.includes(".actions") === true) && focusTarget.index !== undefined) {
-        const lines = target.value.split(/\r?\n/);
-        const start = lines.slice(0, focusTarget.index).reduce((offset, line) => offset + line.length + 1, 0);
-        const end = start + (lines[focusTarget.index] ?? "").length;
-        target.setSelectionRange(start, end);
-      }
+      diagnosticHighlightTimer.current = window.setTimeout(() => {
+        target.classList.remove("combat-diagnostic-highlight");
+        diagnosticHighlightTimer.current = null;
+      }, 3200);
+      if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) target.focus();
+      });
     });
-    return () => window.cancelAnimationFrame(frame);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      if (focusFrame !== null) window.cancelAnimationFrame(focusFrame);
+    };
   }, [focusTarget, record]);
+  useEffect(() => {
+    if (dirty.current && !reportedDirty.current) {
+      reportedDirty.current = true;
+      onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
+    } else if (!dirty.current) {
+      reportedDirty.current = false;
+    }
+  }, [record, onDraftStatus]);
   async function recover() {
     setBusy(true);
     try {
@@ -1435,63 +2450,6 @@ function AuthoringDraftPanel({
       setRecord(await response.json() as AuthoringDraftRecord);
       setMessage("已从加密响应恢复创作内容；原始响应保持不变。");
     } catch { setMessage("恢复失败：没有可读取的完整响应工件。"); } finally { setBusy(false); }
-  }
-  function updateStateDeclaration(index: number, build: (current: string) => string) {
-    if (!record) return;
-    const states = [...record.draft.states];
-    states[index] = build(states[index] ?? "");
-    dirty.current = true;
-    if (!reportedDirty.current) {
-      reportedDirty.current = true;
-      onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
-    }
-    setRecord({...record, draft: {...record.draft, states}});
-  }
-  function updateStateRuleDescription(index: number, description: string) {
-    updateStateDeclaration(index, (current) => {
-      const pieces = current.split(" · ");
-      const id = stableMechanicId(pieces[0]);
-      const name = stateDeclarationName(current);
-      const markers = pieces.filter((piece) => ["timed", "non_timed", "persistent", "event_bound"].includes(piece));
-      const expiry = pieces.find((piece) => piece.startsWith("过期条件："));
-      const confirmation = pieces.find((piece) => piece.startsWith("确认："));
-      return [id, name, description.trim(), ...markers, expiry, confirmation].filter((piece): piece is string => Boolean(piece)).join(" · ");
-    });
-  }
-  function updateStateDeclarationName(index: number, name: string) {
-    updateStateDeclaration(index, (current) => {
-      const pieces = current.split(" · ");
-      const id = stableMechanicId(pieces[0]);
-      const start = id ? 2 : 1;
-      return [id, name.trim(), ...pieces.slice(start)].filter((piece): piece is string => Boolean(piece)).join(" · ");
-    });
-  }
-  function bindStateDeclarationToCreator(index: number, stateId: string) {
-    updateStateDeclaration(index, (current) => {
-      const name = stateDeclarationName(current);
-      const description = stateDeclarationDescription(current);
-      const parts = current.split(" · ");
-      const lifecycle = parts.find((part) => ["timed", "persistent", "event_bound"].includes(part)) ?? "timed";
-      const expiry = parts.find((part) => part.startsWith("过期条件："));
-      return [stateId, name, description, lifecycle, expiry].filter((part): part is string => Boolean(part)).join(" · ");
-    });
-  }
-  function setResourceExpiry(index: number, decision: "EXPIRES" | "NO_EXPIRY") {
-    setResourceExpiryDecision(decision);
-    updateStateDeclaration(index, (current) => {
-      const name = stateDeclarationName(current);
-      const description = stateDeclarationDescription(current);
-      if (decision === "NO_EXPIRY") return [name, description, "non_timed", "确认：不随时间过期"].filter(Boolean).join(" · ");
-      const condition = stateExpiryCondition(current);
-      return [name, description, "timed", condition ? `过期条件：${condition}` : ""].filter(Boolean).join(" · ");
-    });
-  }
-  function updateResourceExpiryCondition(index: number, condition: string) {
-    updateStateDeclaration(index, (current) => {
-      const name = stateDeclarationName(current);
-      const description = stateDeclarationDescription(current);
-      return [name, description, "timed", condition.trim() ? `过期条件：${condition.trim()}` : ""].filter(Boolean).join(" · ");
-    });
   }
   function updateStateDuration(stateId: string, label: string, value: string) {
     if (!record) return;
@@ -1514,51 +2472,516 @@ function AuthoringDraftPanel({
       });
     }
     dirty.current = true;
-    if (!reportedDirty.current) {
-      reportedDirty.current = true;
-      onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
-    }
     setRecord({...record, draft: {...record.draft, numeric: {...numeric, values}}});
   }
-  async function save() {
+  function updateStructuredMechanic(slot: CombatSkillSlotV2, patch: Record<string, unknown>) {
+    if (!record) return;
+    setStructuredMechanics((previous) => {
+      const current = previous[slot] ?? initialStructuredMechanic(record.draft.skills[slot]);
+      return {...previous, [slot]: {...current, ...patch}};
+    });
+    setStructuredMechanicSlots((previous) => previous.includes(slot) ? previous : [...previous, slot]);
+    setConfirmedStructuredMechanicSlots((previous) => previous.filter((item) => item !== slot));
+    setConfirmedMechanicTextSlots((previous) => previous.filter((item) => item !== slot));
+    dirty.current = true;
+  }
+  function updateStructuredActivationCost(slot: CombatSkillSlotV2, activationCostMode: string) {
+    if (!record) return;
+    const mechanic = structuredMechanics[slot] ?? initialStructuredMechanic(record.draft.skills[slot]);
+    const previousRequired = requiredMechanicNumericField(mechanic.activation_cost_mode);
+    const nextRequired = requiredMechanicNumericField(activationCostMode);
+    const existingFields = Array.isArray(mechanic.numeric_fields)
+      ? mechanic.numeric_fields.filter((field): field is string => typeof field === "string")
+      : [];
+    const retainedFields = previousRequired
+      ? existingFields.filter((field) => field !== previousRequired)
+      : existingFields;
+    const numericFields = nextRequired
+      ? [...new Set([...retainedFields, nextRequired])]
+      : retainedFields;
+    updateStructuredMechanic(slot, {
+      activation_cost_mode: activationCostMode || null,
+      numeric_fields: numericFields,
+    });
+  }
+  function updateStructuredAction(slot: CombatSkillSlotV2, index: number, patch: Record<string, unknown>) {
+    const mechanic = structuredMechanics[slot];
+    const actions = Array.isArray(mechanic?.actions)
+      ? mechanic.actions.map((item) => asRecord(item) ?? {})
+      : [];
+    if (!actions[index]) return;
+    actions[index] = {...actions[index], ...patch};
+    updateStructuredMechanic(slot, {actions});
+  }
+  function changeStructuredActionKind(slot: CombatSkillSlotV2, index: number, kind: string) {
+    const mechanic = structuredMechanics[slot];
+    const actions = Array.isArray(mechanic?.actions)
+      ? mechanic.actions.map((item) => asRecord(item) ?? {})
+      : [];
+    const current = actions[index];
+    if (!current) return;
+    const next: Record<string, unknown> = {
+      kind,
+      machine_event: "",
+      trigger_text: typeof current.trigger_text === "string" ? current.trigger_text : "",
+      target: typeof current.target === "string" ? current.target : "self",
+      detail: typeof current.detail === "string" ? current.detail : "",
+    };
+    if (["damage", "heal", "shield"].includes(kind)) next.unit = "percent_atk";
+    if (["resource_gain", "resource_spend", "state_apply", "state_consume", "state_clear"].includes(kind)) next.reference_id = "";
+    if (kind === "state_apply") next.state_operation = "create";
+    if (kind === "state_consume") next.state_operation = "consume_on_direct_hit";
+    if (kind === "state_clear") next.state_operation = "clear";
+    actions[index] = next;
+    updateStructuredMechanic(slot, {actions});
+  }
+  function addStructuredAction(slot: CombatSkillSlotV2) {
+    const mechanic = structuredMechanics[slot]
+      ?? (record ? initialStructuredMechanic(record.draft.skills[slot]) : null);
+    if (!mechanic) return;
+    const actions = Array.isArray(mechanic.actions)
+      ? mechanic.actions.map((item) => asRecord(item) ?? {})
+      : [];
+    updateStructuredMechanic(slot, {
+      actions: [...actions, {kind: "", machine_event: "", trigger_text: "", target: "", detail: ""}],
+    });
+  }
+  function removeStructuredAction(slot: CombatSkillSlotV2, index: number) {
+    const mechanic = structuredMechanics[slot];
+    const actions = Array.isArray(mechanic?.actions)
+      ? mechanic.actions.filter((_, actionIndex) => actionIndex !== index)
+      : [];
+    updateStructuredMechanic(slot, {actions});
+  }
+  function updateStructuredStateRow(index: number, patch: Partial<StructuredStateRow>) {
+    setStructuredStateRows((previous) => previous.map((row, rowIndex) => rowIndex === index
+      ? {...row, ...patch, state: patch.state ? {...row.state, ...patch.state} : row.state}
+      : row));
+    setStructuredStatesEdited(true);
+    setStageBPreviewStatesConfirmed(false);
+    setConfirmStatesAsWording(false);
+    dirty.current = true;
+  }
+  function loadMechanicRecoveryItem(item: MechanicRecoveryReviewItem, acceptImmediately: boolean) {
+    if (!record) return;
+    if (item.source_type === "skill" && item.slot && item.projected_skill && item.typed_mechanic) {
+      const slot = item.slot as CombatSkillSlotV2;
+      const projected = structuredClone(item.projected_skill);
+      const typedMechanic = structuredClone(item.typed_mechanic);
+      setRequestedProductStep("skills");
+      setSelectedSkillSlot(slot);
+      setStructuredMechanics((previous) => ({...previous, [slot]: typedMechanic}));
+      setStructuredMechanicSlots((previous) => previous.includes(slot) ? previous : [...previous, slot]);
+      setConfirmedStructuredMechanicSlots((previous) => acceptImmediately
+        ? [...new Set([...previous, slot])]
+        : previous.filter((candidate) => candidate !== slot));
+      setRecord((current) => current ? {
+        ...current,
+        draft: {
+          ...current.draft,
+          skills: {...current.draft.skills, [slot]: projected},
+        },
+      } : current);
+      dirty.current = true;
+      setMechanicRecoveryDecisions((previous) => ({...previous, [item.source_id]: acceptImmediately ? "ACCEPTED" : "EDITING"}));
+      setMessage(acceptImmediately
+        ? `${skillLabel(slot)} 建议已载入并标记为待保存确认；草稿尚未写入。`
+        : `${skillLabel(slot)} 建议已载入现有编辑器。修改字段后，请回到此卡片确认采用，再保存草稿。`);
+      window.setTimeout(() => {
+        const target = document.querySelector<HTMLElement>(`[data-diagnostic-path="skills.${slot}.typed_mechanic.actions"]`);
+        target?.scrollIntoView({behavior: "smooth", block: "center"});
+      }, 0);
+      return;
+    }
+    if (item.source_type === "state" && typeof item.source_index === "number" && item.typed_state) {
+      const sourceIndex = item.source_index;
+      const typedState = structuredClone(item.typed_state);
+      setRequestedProductStep("skills");
+      setStructuredStateRows((previous) => {
+        const rowIndex = previous.findIndex((row) => row.sourceIndex === sourceIndex);
+        const nextRow: StructuredStateRow = {
+          sourceIndex,
+          kind: "STATE",
+          resourceId: "",
+          state: typedState,
+        };
+        if (rowIndex < 0) return [...previous, nextRow];
+        return previous.map((row, index) => index === rowIndex ? nextRow : row);
+      });
+      setStructuredStatesEdited(true);
+      dirty.current = true;
+      setMechanicRecoveryDecisions((previous) => ({...previous, [item.source_id]: acceptImmediately ? "ACCEPTED" : "EDITING"}));
+      const sourceText = record.draft.states[sourceIndex];
+      const sourceLabel = sourceText
+        ? `历史机制原文「${historicalSourceExcerpt(sourceText)}」`
+        : `历史机制来源 ${sourceIndex + 1}`;
+      setMessage(acceptImmediately
+        ? `${sourceLabel} 的 Typed State 候选已载入并标记为待保存确认；草稿尚未写入。`
+        : `状态建议已载入现有编辑器。修改字段后，请回到此卡片确认采用，再保存草稿。`);
+      window.setTimeout(() => {
+        const issue = record.validation.issues.find((candidate) => candidate.field_path === `states.${sourceIndex}`)
+          ?? {field_path: `states.${sourceIndex}`, rule_code: "NUMERIC_TARGET_DEFINITION_REQUIRED", message: "状态来源待确认"};
+        locateCurrentIssue(issue);
+      }, 0);
+    }
+  }
+  function clearMechanicRecoveryItem(item: MechanicRecoveryReviewItem, decision: "UNDECIDED" | "REJECTED" | "KEEP_TEXT") {
+    if (!record) return;
+    const previousDecision = mechanicRecoveryDecisions[item.source_id] ?? "UNDECIDED";
+    const wasLoaded = previousDecision === "EDITING" || previousDecision === "ACCEPTED";
+    if (!wasLoaded) {
+      setMechanicRecoveryDecisions((previous) => ({...previous, [item.source_id]: decision}));
+      setMessage(decision === "KEEP_TEXT"
+        ? "已保留原有历史文字；这条建议不会写入 Typed IR。"
+        : decision === "REJECTED"
+          ? "已拒绝这条建议；原始草稿没有变化。"
+          : "已标记暂不确定；原始草稿没有变化。历史文字仍保留。");
+      return;
+    }
+    if (item.source_type === "skill" && item.slot) {
+      const slot = item.slot as CombatSkillSlotV2;
+      const original = baseDraft.current?.skills[slot] ?? record.draft.skills[slot];
+      setRecord((current) => current ? {
+        ...current,
+        draft: {
+          ...current.draft,
+          skills: original
+            ? {...current.draft.skills, [slot]: structuredClone(original)}
+            : Object.fromEntries(Object.entries(current.draft.skills).filter(([key]) => key !== slot)),
+        },
+      } : current);
+      setStructuredMechanics((previous) => Object.fromEntries(Object.entries(previous).filter(([key]) => key !== slot)));
+      setStructuredMechanicSlots((previous) => previous.filter((candidate) => candidate !== slot));
+      setConfirmedStructuredMechanicSlots((previous) => previous.filter((candidate) => candidate !== slot));
+    } else if (item.source_type === "state" && typeof item.source_index === "number") {
+      const sourceIndex = item.source_index;
+      setStructuredStateRows((previous) => previous.map((row) => row.sourceIndex === sourceIndex
+        ? {sourceIndex, kind: "UNRESOLVED", resourceId: "", state: {state_id: "", name: "", purpose: "", lifecycle: ""}}
+        : row));
+      const stateId = typeof item.typed_state?.state_id === "string" ? item.typed_state.state_id : "";
+      const durationId = stateId ? `state_${stateId}_duration_seconds` : "";
+      if (durationId && record.draft.numeric) {
+        setRecord((current) => current?.draft.numeric ? {
+          ...current,
+          draft: {
+            ...current.draft,
+            numeric: {
+              ...current.draft.numeric,
+              values: current.draft.numeric.values.filter((value) => value.authoring_id !== durationId),
+            },
+          },
+        } : current);
+      }
+    }
+    setMechanicRecoveryDecisions((previous) => ({...previous, [item.source_id]: decision}));
+    dirty.current = true;
+    setMessage(decision === "KEEP_TEXT"
+      ? "已保留原有历史文字；这条建议不会写入 Typed IR。"
+      : decision === "REJECTED"
+        ? "已拒绝这条建议并恢复其历史来源；其他来源保持不变。"
+        : "已标记暂不确定；历史来源保留，建议不会写入 Typed IR。");
+  }
+  function confirmEditedMechanicRecoveryItem(item: MechanicRecoveryReviewItem) {
+    if (item.source_type === "skill" && item.slot) {
+      const slot = item.slot as CombatSkillSlotV2;
+      setConfirmedStructuredMechanicSlots((previous) => [...new Set([...previous, slot])]);
+    }
+    setMechanicRecoveryDecisions((previous) => ({...previous, [item.source_id]: "ACCEPTED"}));
+    dirty.current = true;
+    setMessage("当前编辑已确认采用，尚未保存；保存后才会写入 Typed IR。");
+  }
+  function addStructuredStateRow() {
+    if (!record) return;
+    const stateId = nextStructuredStateId(record.draft, structuredStateRows);
+    setStructuredStateRows((previous) => [...previous, {
+      sourceIndex: null,
+      kind: "STATE",
+      resourceId: "",
+      state: {state_id: stateId, name: "", purpose: "", lifecycle: ""},
+    }]);
+    setStructuredStatesEdited(true);
+    dirty.current = true;
+  }
+  function updateCatalogNumericValue(target: AuthoringNumericTarget, value: string) {
+    if (!record) return;
+    const numeric = record.draft.numeric ?? {
+      schema_version: "combat_authoring_numeric_ir_v1",
+      values: [],
+      constellations: [],
+      rotations: [],
+    };
+    const index = numeric.values.findIndex((entry) =>
+      entry.target_id === target.key
+      || entry.authoring_id === target.key
+      || (target.saved_authoring_id && entry.authoring_id === target.saved_authoring_id),
+    );
+    const existing = index >= 0 ? numeric.values[index] : null;
+    let values = numeric.values;
+
+    if (value.trim() === "") {
+      if (!existing) return;
+      values = numeric.values.filter((_, entryIndex) => entryIndex !== index);
+    } else {
+      const parsed = Number(value);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        setMessage("请输入 0 或更大的有效数值；草稿尚未保存。 ");
+        return;
+      }
+      const entry = {
+        authoring_id: existing?.authoring_id ?? target.saved_authoring_id ?? target.key,
+        target_id: existing?.target_id ?? target.key,
+        target_fingerprint: existing?.target_fingerprint ?? target.source_fingerprint ?? null,
+        label: existing?.label ?? numericTargetReadablePurpose(target, record.draft),
+        value,
+        unit: existing?.unit ?? target.unit,
+        level_12: existing?.level_12 ?? null,
+        level_15: existing?.level_15 ?? null,
+        level_values: existing?.level_values ?? [],
+      };
+      values = existing
+        ? numeric.values.map((item, entryIndex) => entryIndex === index ? entry : item)
+        : [...numeric.values, entry];
+    }
+
+    dirty.current = true;
+    setRecord({...record, draft: {...record.draft, numeric: {...numeric, values}}});
+  }
+
+  async function save(keepCurrentStep = false) {
     if (!record) return null;
-    if (numericIssueContext?.stateIndex !== undefined) {
-      const index = numericIssueContext.stateIndex;
-      const declaration = record.draft.states[index] ?? "";
-      if (isResourceDeclaration(record.draft, declaration)) {
-        if (resourceExpiryDecision === "UNCONFIRMED") {
-          setMessage("请先明确该资源是否会随时间过期；未选择前不会保存为已处理。原草稿仍保留。");
+    const unconfirmedStructuredSlots = structuredMechanicSlots.filter((slot) => !confirmedStructuredMechanicSlots.includes(slot));
+    if (unconfirmedStructuredSlots.length) {
+      const labels = unconfirmedStructuredSlots.map((slot) => skillLabel(slot as CombatSkillSlotV2));
+      setMessage(`请逐项确认 ${labels.join("、")} 的结构化动作与原有说明对应，再保存。`);
+      return null;
+    }
+    if (stageBPreviewStateSourceIndexes.length > 0 && !stageBPreviewStatesConfirmed) {
+      setMessage("Stage B 的状态候选还未确认；先检查所有状态与来源，再显式勾选确认并保存。草稿未写入 Typed State。");
+      return null;
+    }
+    const draftToSave = structuredClone(record.draft);
+    const sourceResources = Array.isArray(draftToSave.core_concept?.resources)
+      ? draftToSave.core_concept.resources.map((item) => asRecord(item)).filter((item): item is Record<string, unknown> => item !== null)
+      : [];
+    const stateSourceConfirmations: Array<Record<string, unknown>> = [];
+
+    const editingRecoveryItem = mechanicRecoveryProposal
+      ? [...mechanicRecoveryProposal.skill_suggestions, ...mechanicRecoveryProposal.state_suggestions]
+        .find((item) => mechanicRecoveryDecisions[item.source_id] === "EDITING")
+      : undefined;
+    if (editingRecoveryItem) {
+      setMessage(`请先在审核区确认“${editingRecoveryItem.source_id}”是否采用当前编辑；未确认的 AI 建议不会写入。`);
+      return null;
+    }
+
+    if (structuredStatesEdited || stageBPreviewStatesConfirmed) {
+      const typedStates: Record<string, unknown>[] = [];
+      const seenStateIds = new Set<string>();
+      const resourceIds = new Set(sourceResources.map((item) => item.resource_id).filter((id): id is string => typeof id === "string"));
+      const readableStates = [...draftToSave.states];
+      const newStateProjections: string[] = [];
+      for (const [rowIndex, row] of structuredStateRows.entries()) {
+        if (row.kind === "UNRESOLVED") {
+          if (row.sourceIndex === null) {
+            setMessage(`状态与来源第 ${rowIndex + 1} 项是新条目，必须明确填写结构化状态；旧历史文字可以暂时保留。`);
+            return null;
+          }
+          continue;
+        }
+        if (row.sourceIndex !== null) {
+          if (row.kind === "RESOURCE") {
+            if (!resourceIds.has(row.resourceId)) {
+              setMessage(`states.${row.sourceIndex}：请选择角色核心构思中已有的资源。`);
+              return null;
+            }
+            stateSourceConfirmations.push({source_index: row.sourceIndex, kind: "resource", resource_id: row.resourceId});
+          } else {
+            const stateId = typeof row.state.state_id === "string" ? row.state.state_id : "";
+            stateSourceConfirmations.push({source_index: row.sourceIndex, kind: "state", state_id: stateId});
+          }
+        }
+        if (row.kind !== "STATE") continue;
+        const stateId = typeof row.state.state_id === "string" ? row.state.state_id.trim() : "";
+        const name = typeof row.state.name === "string" ? row.state.name.trim() : "";
+        const purpose = typeof row.state.purpose === "string" ? row.state.purpose.trim() : "";
+        const lifecycle = typeof row.state.lifecycle === "string" ? row.state.lifecycle : "";
+        if (!/^[a-z][a-z0-9_]{1,39}$/.test(stateId) || resourceIds.has(stateId) || seenStateIds.has(stateId)) {
+          setMessage(`typed_states[${rowIndex}].state_id：状态标识无效、重复或与角色资源冲突。`);
           return null;
         }
-        if (resourceExpiryDecision === "EXPIRES" && !stateExpiryCondition(declaration)) {
-          setMessage("已选择资源会过期；请补充具体过期条件后再保存。当前资源 Runtime 仍不支持时效，重验会继续显示能力缺口。");
+        if (!name || name.length > 24) {
+          setMessage(`typed_states[${rowIndex}].name：状态名称必须填写且不超过 24 个字符。`);
           return null;
         }
-      } else {
-        const stateId = stableMechanicId(declaration.split(" · ")[0]);
-        if (!stateDeclarationName(declaration).trim()) {
-          setMessage("请填写状态名称后再保存；当前规则和数值仍保留。");
+        if (!purpose || purpose.length > 80) {
+          setMessage(`typed_states[${rowIndex}].purpose：状态用途必须填写且不超过 80 个字符。`);
           return null;
         }
-        if (!stateId) {
-          setMessage("请先把该光环绑定到实际的状态创建动作；没有匹配来源时不能把文字描述当作已创建状态。");
+        if (!["persistent", "timed", "event_bound"].includes(lifecycle)) {
+          setMessage(`typed_states[${rowIndex}].lifecycle：请选择持续、计时或事件结束。`);
           return null;
         }
-        const durationId = `state_${stateId}_duration_seconds`;
-        const duration = record.draft.numeric?.values.find((entry) => entry.authoring_id === durationId);
-        const seconds = Number(duration?.value);
-        if (!duration || !Number.isFinite(seconds) || seconds <= 0 || duration.unit !== "seconds") {
-          setMessage("请填写大于 0 的持续时间（秒）。当前可表达的结束方式是计时结束；没有选择或生成事件结束条件。");
+        const typedState: Record<string, unknown> = {state_id: stateId, name, purpose, lifecycle};
+        if (lifecycle === "event_bound") {
+          const expiresOn = typeof row.state.expires_on === "string" ? row.state.expires_on : "";
+          if (!expiresOn) {
+            setMessage(`typed_states[${rowIndex}].expires_on：请选择结束事件。`);
+            return null;
+          }
+          typedState.expires_on = expiresOn;
+        }
+        // WHY: The Typed State lifecycle and its numeric duration are reviewed
+        // separately. An unset duration remains a numeric gap, not a reason to
+        // discard an otherwise confirmed mechanic source.
+        seenStateIds.add(stateId);
+        typedStates.push(typedState);
+        const projection = structuredStateReadableProjection(typedState);
+        if (row.sourceIndex === null) newStateProjections.push(projection);
+        else readableStates[row.sourceIndex] = projection;
+      }
+      draftToSave.typed_states = typedStates;
+      draftToSave.states = [...readableStates, ...newStateProjections];
+    }
+
+    for (const slot of structuredMechanicSlots) {
+      const mechanic = structuredMechanics[slot]
+        ?? initialStructuredMechanic(record.draft.skills[slot]);
+      const name = typeof mechanic.name === "string" ? mechanic.name.trim() : "";
+      const description = typeof mechanic.description === "string" ? mechanic.description.trim() : "";
+      const inputType = typeof mechanic.input_type === "string" ? mechanic.input_type : "";
+      const trigger = typeof mechanic.trigger === "string" ? mechanic.trigger.trim() : "";
+      const role = typeof mechanic.role_in_loop === "string" ? mechanic.role_in_loop : "";
+      const activationCost = typeof mechanic.activation_cost_mode === "string" ? mechanic.activation_cost_mode : null;
+      const actions = Array.isArray(mechanic.actions)
+        ? mechanic.actions.map((item) => asRecord(item) ?? {})
+        : [];
+      const storedSkill = draftToSave.skills[slot];
+
+      if (!storedSkill) {
+        setMessage(`skills.${slot}：请先在角色草稿中保存技能名称和说明，再确认机制规则。`);
+        return null;
+      }
+      if (!name || name.length > 32 || !description || description.length > 120 || !inputType || !trigger || trigger.length > 64 || !role) {
+        setMessage(`skills.${slot}.typed_mechanic：请填写名称、120 字以内说明、输入方式、64 字以内触发条件和循环职责。`);
+        return null;
+      }
+      if ((slot === "e" || slot === "q") && !activationCost) {
+        setMessage(`skills.${slot}.typed_mechanic.activation_cost_mode：E/Q 必须明确选择冷却、次数、资源或无消耗。`);
+        return null;
+      }
+      if (!actions.length || actions.length > 4) {
+        setMessage(`skills.${slot}.typed_mechanic.actions：技能需要 1 至 4 个结构化动作。`);
+        return null;
+      }
+      const savedStates = structuredStatesEdited || stageBPreviewStatesConfirmed
+        ? structuredStateRows.filter((row) => row.kind === "STATE").map((row) => row.state)
+        : (Array.isArray(draftToSave.typed_states) ? draftToSave.typed_states.map((item) => asRecord(item)).filter((item): item is Record<string, unknown> => item !== null) : []);
+      const validStateIds = new Set(savedStates.map((state) => state.state_id).filter((id): id is string => typeof id === "string"));
+      for (const [actionIndex, action] of actions.entries()) {
+        const kind = typeof action.kind === "string" ? action.kind : "";
+        const path = `skills.${slot}.typed_mechanic.actions[${actionIndex}]`;
+        if (!STRUCTURED_ACTION_OPTIONS.some((item) => item.id === kind)) {
+          setMessage(`${path}.kind：请选择机制动作类型。`);
           return null;
+        }
+        const target = typeof action.target === "string" ? action.target : "";
+        if (!STRUCTURED_TARGET_OPTIONS.some(([id]) => id === target)) {
+          setMessage(`${path}.target：请选择作用对象。`);
+          return null;
+        }
+        const triggerText = typeof action.trigger_text === "string" ? action.trigger_text.trim() : "";
+        if (!triggerText || triggerText.length > 64) {
+          setMessage(`${path}.trigger_text：请填写不超过 64 字的动作条件。`);
+          return null;
+        }
+        const detail = typeof action.detail === "string" ? action.detail.trim() : "";
+        if (detail.length > 64) {
+          setMessage(`${path}.detail：效果说明不能超过 64 个字符。`);
+          return null;
+        }
+        const event = typeof action.machine_event === "string" ? action.machine_event : "";
+        const allowedEvents = structuredEventsForAction(record, slot as CombatSkillSlotV2, action);
+        if (event && !allowedEvents.includes(event)) {
+          setMessage(`${path}.machine_event：所选触发时机不适用于此动作和技能槽；请从允许选项中选择。`);
+          return null;
+        }
+        if (["damage", "heal", "shield"].includes(kind) && !["percent_atk", "flat"].includes(String(action.unit))) {
+          setMessage(`${path}.unit：请选择攻击力百分比或固定数值。`);
+          return null;
+        }
+        if (["resource_gain", "resource_spend"].includes(kind)) {
+          const referenceId = typeof action.reference_id === "string" ? action.reference_id : "";
+          const resource = sourceResources.find((item) => item.resource_id === referenceId);
+          const allowedSlots = kind === "resource_gain" ? resource?.gained_by_slots : resource?.spent_by_slots;
+          if (!resource || !Array.isArray(allowedSlots) || !allowedSlots.includes(slot)) {
+            setMessage(`${path}.reference_id：请选择 Stage A 已授权此技能槽获取或消耗的资源。`);
+            return null;
+          }
+        }
+        if (["state_apply", "state_consume", "state_clear"].includes(kind)) {
+          const referenceId = typeof action.reference_id === "string" ? action.reference_id : "";
+          if (!validStateIds.has(referenceId)) {
+            setMessage(`${path}.reference_id：请选择已确认的结构化状态。`);
+            return null;
+          }
+          const operation = typeof action.state_operation === "string" ? action.state_operation : "";
+          const validOperations = kind === "state_apply"
+            ? ["create", "create_if_marked_target_exists", "create_after_direct_hit", "create_after_legal_hit"]
+            : kind === "state_consume" ? ["consume_on_direct_hit", "consume_then_refresh"] : ["clear"];
+          if (!validOperations.includes(operation)) {
+            setMessage(`${path}.state_operation：请选择该状态动作支持的变化方式。`);
+            return null;
+          }
         }
       }
+      const numericFields = mechanicNumericFields(mechanic);
+      const topLevelNumericIds = new Set(
+        ["cooldown_seconds", "charges", "action_time_seconds"].map((field) => `skill_${slot}_${field}`),
+      );
+      const requiredNumericFields = [...new Set([
+        ...(storedSkill.required_numeric_fields ?? []).filter((field) => !topLevelNumericIds.has(field)),
+        ...numericFields.map((field) => `skill_${slot}_${field}`),
+      ])];
+      const typedMechanic: Record<string, unknown> = {
+        ...mechanic,
+        status: "DEFINED",
+        name,
+        description,
+        input_type: inputType,
+        trigger,
+        role_in_loop: role,
+        activation_cost_mode: activationCost,
+        actions: actions.map((action) => ({
+          ...action,
+          machine_event: typeof action.machine_event === "string" && action.machine_event ? action.machine_event : null,
+          trigger_text: typeof action.trigger_text === "string" ? action.trigger_text.trim() : "",
+          target: typeof action.target === "string" ? action.target : "",
+          detail: typeof action.detail === "string" ? action.detail.trim() : "",
+        })),
+        numeric_fields: numericFields,
+      };
+      draftToSave.skills[slot] = {
+        ...storedSkill,
+        trigger,
+        required_numeric_fields: requiredNumericFields,
+        typed_mechanic: typedMechanic,
+      };
+      if (slot === "r") draftToSave.r_status = "DEFINED";
     }
     setBusy(true);
     try {
       const response = await fetch(url, {method: "PUT", headers: {"Content-Type": "application/json"}, body: JSON.stringify({
         expected_revision: record.revision,
         base_draft: baseDraft.current ?? record.draft,
-        draft: record.draft,
+        draft: draftToSave,
+        ...(structuredMechanicSlots.length ? {
+          structured_mechanic_slots: structuredMechanicSlots,
+          confirm_structured_mechanic_slots: confirmedStructuredMechanicSlots.filter((slot) => structuredMechanicSlots.includes(slot)),
+        } : {}),
+        ...(structuredStatesEdited || stageBPreviewStatesConfirmed ? {
+          confirm_structured_states: true,
+          structured_state_sources: stateSourceConfirmations,
+        } : {}),
         confirm_mechanic_text_slots: confirmedMechanicTextSlots.filter((slot) => {
           const before = (baseDraft.current ?? record.draft).skills[slot];
           const after = record.draft.skills[slot];
@@ -1577,10 +3000,10 @@ function AuthoringDraftPanel({
       baseDraft.current = structuredClone(saved.draft);
       setRecord(saved);
       setConfirmedMechanicTextSlots([]);
+      setConfirmedStructuredMechanicSlots([]);
       setConfirmStatesAsWording(false);
       dirty.current = false;
-      reportedDirty.current = false;
-      const returnToNumericTask = numericIssueContext !== null;
+      const returnToNumericTask = numericIssueContext !== null || keepCurrentStep;
       if (returnToNumericTask) persistProductStep("numbers");
       setRequestedProductStep(returnToNumericTask ? "numbers" : null);
       if (returnToNumericTask) {
@@ -1618,9 +3041,6 @@ function AuthoringDraftPanel({
       setActiveNumericId(focus.numericId);
       setActiveNumericGroupId(numericGroupId(focus.numericId));
     }
-    if (focus.stateIndex !== undefined && focus.stateEditorField === "resource-expiry") {
-      setResourceExpiryDecision("UNCONFIRMED");
-    }
     setNumericIssueContext(focus);
     setPendingNumericIssueFocus(focus);
     setRequestedProductStep(focus.step);
@@ -1629,7 +3049,6 @@ function AuthoringDraftPanel({
   function persistProductStep(step: AuthoringProductStep) {
     if (!record) return;
     window.sessionStorage.setItem(`combat-authoring-step:${record.draft_id}`, step);
-    window.dispatchEvent(new Event(SESSION_STORAGE_CHANGE_EVENT));
   }
   function inspectNumericIssue(issue: NumericValidationIssue) {
     if (!record) return;
@@ -1662,6 +3081,10 @@ function AuthoringDraftPanel({
     requestId = newAuthoringRequestId(),
     requestRecord = record,
   ) {
+    if (generationBlocked) {
+      setMessage("任务状态未确认；没有发送新的模型请求。请先检查任务记录。");
+      return false;
+    }
     if (skillProposalInFlight.current || busy) return false;
     if (SLOTS.some((item) => item.id === slot)) setSelectedSkillSlot(slot as CombatSkillSlotV2);
     setRequestedProductStep("skills");
@@ -1723,30 +3146,146 @@ function AuthoringDraftPanel({
     // revision must not silently repeat a user-authorized Provider call.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [repairRequest, record]);
+  async function proposeMechanicRecovery(scope: {sourceId?: string; fields?: string[]; existingEvidence?: boolean} = {}) {
+    if (generationBlocked) {
+      setMessage("任务状态未确认；机制恢复请求没有发送。请先检查任务记录。");
+      return;
+    }
+    if (!record || busy) return;
+    if (!providerReady && !scope.existingEvidence) {
+      setMessage("当前模型配置不可用；没有发送请求。请先检查模型设置，手动结构化编辑仍可使用。");
+      return;
+    }
+    if (dirty.current) {
+      setMessage("当前有未保存修改。先保存草稿，再生成建议；没有调用模型。");
+      return;
+    }
+    const stageBPreview = record.typed_mechanic_preview;
+    const previewedSources = new Set([
+      ...Object.keys(stageBPreview?.skills ?? {}).map((slot) => `skills.${slot}`),
+      ...(stageBPreview?.states ?? []).map((item) => `states.${item.source_index}`),
+    ]);
+    const allSources = (record.mechanic_recovery_sources ?? []).filter((source) => scope.existingEvidence || !previewedSources.has(source.source_id));
+    const sourceIds = scope.sourceId
+      ? [scope.sourceId]
+      : allSources.map((source) => source.source_id);
+    const sourceCount = sourceIds.length;
+    if (sourceCount === 0) {
+      setMessage("当前没有待识别的历史技能或状态来源；手动编辑器仍可使用。");
+      return;
+    }
+    if (mechanicRecoveryProposal) {
+      if (!window.confirm("当前还有未保存的机制建议。继续将替换这批待审核建议；草稿内容仍保持不变。继续吗？")) return;
+    }
+    const requestId = crypto.randomUUID().replaceAll("-", "").toLowerCase();
+    const confirmed = scope.existingEvidence || window.confirm(
+      `本次将处理 ${sourceCount} 个${scope.sourceId ? "技能来源" : "技能或状态来源"}，最多调用模型 1 次。该调用可能产生费用，按当前模型和 Provider 计费。建议只会显示供你审核，不会自动修改草稿、编译 Runtime 或写入 Canon。是否继续？`,
+    );
+    if (!confirmed) {
+      setMessage("已取消机制识别；没有调用模型，草稿未改变。");
+      return;
+    }
+    setBusy(true);
+    const requestedDraftId = record.draft_id;
+    const requestedRevision = record.revision;
+    const requestedSkillSlot = scope.sourceId?.startsWith("skills.")
+      ? scope.sourceId.slice("skills.".length)
+      : null;
+    setMessage(`正在${scope.existingEvidence ? "无费用核对已有证据" : "一次性识别"} ${sourceCount} 个历史来源；草稿不会被自动修改。`);
+    try {
+      const response = await fetch(`${url}/propose-mechanic-recovery`, {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({
+          authorized_provider_call: true,
+          ...(scope.existingEvidence ? {recovery_mode: "EXISTING_EVIDENCE", authorized_provider_call: false} : {}),
+          expected_revision: requestedRevision,
+          expected_source_count: sourceCount,
+          source_ids: sourceIds,
+          ...(scope.sourceId && scope.fields?.length
+            ? {fields_by_source: {[scope.sourceId]: scope.fields}}
+            : {}),
+          request_id: requestId,
+        }),
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => null) as {
+          error?: {message?: string; details?: {field_errors?: Array<{field_path?: string; message?: string}>}};
+        } | null;
+        const fieldErrors = body?.error?.details?.field_errors ?? [];
+        const detail = fieldErrors.length
+          ? ` ${fieldErrors.map((item) => `${item.field_path ?? "response"}：${item.message ?? "无法校验"}`).join("；")}`
+          : "";
+        throw new Error(`${body?.error?.message ?? `机制建议请求失败（HTTP ${response.status}）`}${detail} 原草稿和已有建议保持不变。`);
+      }
+      const result = await response.json() as MechanicRecoveryProposal;
+      const latest = recordRef.current;
+      if (
+        !latest
+        || latest.draft_id !== requestedDraftId
+        || latest.revision !== requestedRevision
+        || dirty.current
+        || (requestedSkillSlot !== null && selectedSkillSlotRef.current !== requestedSkillSlot)
+      ) {
+        setMessage("模型建议已返回，但期间草稿或当前技能发生变化；旧响应未载入。请先保存或重新选择后重试。");
+        return;
+      }
+      setMechanicRecoveryProposal(result);
+      setMechanicRecoveryDecisions(Object.fromEntries(
+        [...result.skill_suggestions, ...result.state_suggestions].map((item) => [item.source_id, "UNDECIDED"]),
+      ));
+      const errorCount = result.source_errors?.length ?? 0;
+      setMessage(`${scope.existingEvidence ? "无费用证据恢复" : "一次模型调用"}已返回 ${result.skill_suggestions.length + result.state_suggestions.length} 项结构化建议${errorCount ? `，另有 ${errorCount} 项缺少可靠证据` : ""}。请逐项审核；未确认内容不会写入。`);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "机制建议未完成；原草稿、历史文字和已有建议均保留。可继续手动编辑。");
+    } finally {
+      setBusy(false);
+    }
+  }
+  const handledMechanicRecoveryRequest = useRef<number | null>(null);
+  useEffect(() => {
+    const request = mechanicRecoveryRequest;
+    if (
+      !request
+      || !record
+      || request.runId !== run.run_id
+      || request.draftId !== record.draft_id
+      || request.revision !== record.revision
+      || handledMechanicRecoveryRequest.current === request.id
+    ) return;
+    handledMechanicRecoveryRequest.current = request.id;
+    onMechanicRecoveryRequestHandled(request.id);
+    void proposeMechanicRecovery();
+  }, [mechanicRecoveryRequest, record, run.run_id, onMechanicRecoveryRequestHandled]);
   function locateCurrentIssue(issue: CurrentDraftValidation["issues"][number]) {
-    if (issue.field_path === "typed_states" || issue.field_path === "typed_states_binding_fingerprint") {
+    if (issue.field_path === "typed_states" || issue.field_path === "typed_states_binding_fingerprint" || issue.field_path === "states") {
+      setNumericIssueContext(null);
       setRequestedProductStep("skills");
-      setPendingNumericIssueFocus({path: "states", step: "skills", label: "结构化状态来源"});
-      setMessage("状态文本与已保存 Typed State 不一致；请查看状态来源。确认恢复为原结构化语义后，数值目标才会重新启用。");
+      setPendingNumericIssueFocus({path: "typed_states", step: "skills", label: "状态和资源来源编辑器"});
+      setMessage("已打开结构化来源编辑器。请逐条选择已有角色资源，或明确填写状态类型、用途和生命周期；旧文本不会被自动解释。");
       return;
     }
     const stateMatch = /^states\.(\d+)$/.exec(issue.field_path);
     if (stateMatch && record) {
       const stateIndex = Number(stateMatch[1]);
-      const declaration = record.draft.states[stateIndex] ?? "";
-      setRequestedProductStep("skills");
-      setNumericIssueContext({
+      navigateToNumericIssueRoute({
         path: `states.${stateIndex}`,
         step: "skills",
         stateIndex,
-        stateEditorField: isResourceDeclaration(record.draft, declaration) ? "resource-expiry" : "state-source",
-      });
+        stateEditorField: "structured-source",
+      }, `历史来源第 ${stateIndex + 1} 项`);
       return;
     }
     const skillMatch = /^skills\.([a-z_]+)/.exec(issue.field_path);
     if (skillMatch && SLOTS.some((slot) => slot.id === skillMatch[1])) {
+      const slot = skillMatch[1] as CombatSkillSlotV2;
+      setNumericIssueContext(null);
       setRequestedProductStep("skills");
-      setSelectedSkillSlot(skillMatch[1] as CombatSkillSlotV2);
+      setSelectedSkillSlot(slot);
+      setPendingNumericIssueFocus({path: `skills.${slot}.typed_mechanic.actions`, step: "skills", skillSlot: slot, label: `${skillLabel(slot)}结构化机制`});
+      setMessage(stageBPreviewSlots.includes(slot)
+        ? `${skillLabel(slot)}的 Stage B 结构化候选已预填；请检查技能动作与状态来源，显式确认后再保存。`
+        : `${skillLabel(slot)}缺少 Typed 机制来源。请在下方选择动作、事件、目标及资源/状态引用，再显式保存；不会调用模型。`);
       return;
     }
     const constellationMatch = /^numeric\.constellations\[(\d+)\]/.exec(issue.field_path);
@@ -1777,7 +3316,6 @@ function AuthoringDraftPanel({
           baseDraft.current = structuredClone(refreshed.draft);
           setRecord(refreshed);
           dirty.current = false;
-          reportedDirty.current = false;
         }
         setMessage("草稿修订已变化；C3 未修改。已重新读取最新草稿，请再次检查。");
         return false;
@@ -1787,7 +3325,6 @@ function AuthoringDraftPanel({
       baseDraft.current = structuredClone(saved.draft);
       setRecord(saved);
       dirty.current = false;
-      reportedDirty.current = false;
       setRequestedProductStep("constellations");
       setActiveConstellationId("C3");
       const sourceRebound = saved.source_compatibility?.draft_source_matches_current === true;
@@ -1880,6 +3417,16 @@ function AuthoringDraftPanel({
   }
 
   function numericRepairBlockMessage(issue: CurrentDraftValidation["issues"][number]): string | null {
+    if (isMechanicDecisionIssue(issue)) {
+      const sourcePath = issue.source_path ?? issue.field_path;
+      locateCurrentIssue({...issue, field_path: sourcePath});
+      const scope = issue.decision_constellation_id
+        ? `${issue.decision_constellation_id} 命座`
+        : issue.decision_skill_slot
+          ? `${skillLabel(issue.decision_skill_slot as CombatSkillSlotV2)}技能`
+          : "关联机制";
+      return `${issue.message}请查看${scope}效果与已批准机制决定；来源不匹配时需要人工重新审核。没有调用模型或改动既有数值。`;
+    }
     const catalog = record?.numeric_target_catalog;
     if (!catalog) {
       locateCurrentIssue(issue);
@@ -2023,6 +3570,10 @@ function AuthoringDraftPanel({
     targetRepair?: {targetId: string; sourceAttemptId: string | null; sourceAuthoringId: string | null},
     repairIssueKey?: string,
   ): Promise<boolean> {
+    if (generationBlocked) {
+      setMessage("任务状态未确认；没有发送新的数值或命座模型请求。请先检查任务记录。");
+      return false;
+    }
     if (!record || busy) return false;
     setRequestedProductStep(targetConstellationId || proposalScope === "constellations" ? "constellations" : "numbers");
     if (targetConstellationId) setActiveConstellationId(targetConstellationId);
@@ -2114,7 +3665,7 @@ function AuthoringDraftPanel({
         const body = await response.json().catch(() => null);
         throw new Error(body?.error?.message ?? "修改审核失败；原候选和建议均已保留。");
       }
-      const result = await response.json() as {draft: AuthoringDraftRecord; generation_run: CombatSkillKitGenerationRunV2};
+      const result = await response.json() as {draft: AuthoringDraftRecord; generation_run: CombatDesignerGenerationRun};
       setMechanicReviewOverride(null);
       onRunRefresh(result.generation_run);
       setMessage(decision === "APPLY" ? `${review.target_id} 机制修改已更新到原待审候选；未接受整条命座。` : "已拒绝机制修改；原待审候选保持不变。");
@@ -2174,7 +3725,6 @@ function AuthoringDraftPanel({
           : `提案已接受并自动保存；当前草稿仍有 ${remaining.length} 项未通过：${remaining.join("；")}`;
       baseDraft.current = structuredClone(checked.draft);
       dirty.current = false;
-      reportedDirty.current = false;
       setConfirmedMechanicTextSlots([]);
       setConfirmStatesAsWording(false);
       setRecord(checked);
@@ -2229,7 +3779,6 @@ function AuthoringDraftPanel({
           baseDraft.current = structuredClone(latest.draft);
           setRecord(latest);
           dirty.current = false;
-          reportedDirty.current = false;
         }
         try {
           onRunRefresh(await apiClient.getCombatSkillKitGenerationRun(run.run_id));
@@ -2251,7 +3800,6 @@ function AuthoringDraftPanel({
       baseDraft.current = structuredClone(saved.draft);
       setRecord(saved);
       dirty.current = false;
-      reportedDirty.current = false;
       setRequestedProductStep("constellations");
       const choices = Object.entries(resolutions).map(([id, choice]) =>
         choice === "keep_current" ? `${id} 保留当前内容`
@@ -2392,10 +3940,10 @@ function AuthoringDraftPanel({
       }
       baseDraft.current = structuredClone(finalized.draft);
       dirty.current = false;
-      reportedDirty.current = false;
       setRecord(finalized);
       setRequestedProductStep("review");
       setFormalDesignOpen(false);
+      setAcceptRuntimeGaps(false);
       setMessage("创作设计已定稿并保存在 Authoring Draft；尚未编译或验证，正式 Canon 未改变。");
       try {
         onRunRefresh(await apiClient.getCombatSkillKitGenerationRun(run.run_id));
@@ -2411,7 +3959,6 @@ function AuthoringDraftPanel({
           if (refreshed.creative_finalized) {
             baseDraft.current = structuredClone(refreshed.draft);
             dirty.current = false;
-            reportedDirty.current = false;
             setRecord(refreshed);
             setRequestedProductStep("review");
             setMessage("已恢复当前 Authoring Draft 的创作定稿状态；Runtime 仍待单独编译和验证。");
@@ -2476,6 +4023,21 @@ function AuthoringDraftPanel({
 
   async function runGuidedCompletion(request: GuidedCompletionRequest) {
     if (request.runId !== run.run_id) return;
+    if (generationBlocked) {
+      const message = "任务状态未确认；没有发送新的模型请求。请先检查任务记录。";
+      setMessage(message);
+      onCompletionProgress({
+        status: "PARTIAL",
+        currentStep: "任务状态未确认",
+        nextStep: "检查任务记录",
+        completedSteps: [],
+        totalSteps: request.skillSlots.length + Number(request.includeConstellations) + Number(request.includeNumeric),
+        callsUsed: 0,
+        maxCalls: request.maxCalls,
+        resultMessage: message,
+      });
+      return;
+    }
     if (!providerReady || dirty.current) {
       const message = !providerReady
         ? "当前模型配置不可用；没有发送请求。请先检查模型设置。"
@@ -2565,7 +4127,6 @@ function AuthoringDraftPanel({
       const saved = await loadDraft();
       baseDraft.current = structuredClone(saved.draft);
       dirty.current = false;
-      reportedDirty.current = false;
       setRecord(saved);
       return saved;
     };
@@ -2767,10 +4328,6 @@ function AuthoringDraftPanel({
   }, [guidedCompletionRequest, record, run.run_id]);
   function updateSkill(slot: string, field: "name" | "description" | "trigger" | "actions", value: string) {
     dirty.current = true;
-    if (!reportedDirty.current) {
-      reportedDirty.current = true;
-      onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
-    }
     if (field === "trigger" || field === "actions") {
       setConfirmedMechanicTextSlots((current) => current.filter((item) => item !== slot));
     }
@@ -2788,10 +4345,6 @@ function AuthoringDraftPanel({
   }
   function updateConstellationField(id: string, field: "name" | "effect", value: string) {
     dirty.current = true;
-    if (!reportedDirty.current) {
-      reportedDirty.current = true;
-      onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
-    }
     setRecord((current) => {
       if (!current) return current;
       if (!current.draft.numeric && current.draft.stage_c_proposal) {
@@ -2874,12 +4427,6 @@ function AuthoringDraftPanel({
       const localDraft = draftWithName(record.draft, targetType, targetId, name);
       const stillDirty = JSON.stringify(localDraft) !== JSON.stringify(saved.draft);
       dirty.current = stillDirty;
-      if (stillDirty && !reportedDirty.current) {
-        reportedDirty.current = true;
-        onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
-      } else if (!stillDirty) {
-        reportedDirty.current = false;
-      }
       setRecord({...saved, draft: localDraft});
       setMessage(stillDirty
         ? "名称已保存；其他未保存修改仍留在编辑器中，请保存后继续。"
@@ -3026,7 +4573,7 @@ function AuthoringDraftPanel({
         candidate_index: candidateIndex,
         expected_revision: record.revision,
       });
-      const saved = result.draft as unknown as AuthoringDraftRecord;
+      const saved = result.draft;
       setNameProposalOverride(targetId.startsWith("C")
         ? constellationNameProposalForTarget(result.generation_run, targetId)
         : result.generation_run.authoring_name_proposals?.find((item) => item.attempt_id === nameProposal.attempt_id) ?? null);
@@ -3036,7 +4583,6 @@ function AuthoringDraftPanel({
       } else {
         baseDraft.current = structuredClone(saved.draft);
         dirty.current = false;
-        reportedDirty.current = false;
         setRecord(saved);
         setMessage(`名称“${saved.draft.skills[targetId]?.name ?? saved.draft.numeric?.constellations.find((entry) => entry.id === targetId)?.name ?? targetId}”已应用并保存。`);
         onDraftStatus(saved.validation.status === "PASSED" ? "REVALIDATED" : "REVALIDATION_FAILED",
@@ -3143,10 +4689,9 @@ function AuthoringDraftPanel({
         selection.decision !== "KEEP_CURRENT" && constellationNameSource(selection.target_id) === null,
       );
       if (wroteSavedDraft) {
-        const saved = result.draft as unknown as AuthoringDraftRecord;
+        const saved = result.draft;
         baseDraft.current = structuredClone(saved.draft);
         dirty.current = false;
-        reportedDirty.current = false;
         setRecord(saved);
         onDraftStatus(
           saved.validation.status === "PASSED" ? "REVALIDATED" : "REVALIDATION_FAILED",
@@ -3226,10 +4771,6 @@ function AuthoringDraftPanel({
       authoringId = `${manualNumericTarget}_manual_${suffix}`;
     }
     dirty.current = true;
-    if (!reportedDirty.current) {
-      reportedDirty.current = true;
-      onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
-    }
     setRecord({...record, draft: {
       ...record.draft,
       numeric: {
@@ -3306,7 +4847,7 @@ function AuthoringDraftPanel({
       const updated = body.draft as AuthoringDraftRecord;
       setRecord(updated);
       baseDraft.current = structuredClone(updated.draft);
-      onRunRefresh(body.generation_run as CombatSkillKitGenerationRunV2);
+      onRunRefresh(body.generation_run as CombatDesignerGenerationRun);
       setNumericProposal(body.generation_run.authoring_numeric_proposal as AuthoringNumericProposal);
       setMessage(action === "APPLY" ? `${item.id} 已应用；仅更新该项机制，原数值已免费重新验证。剩余问题仍需审核。` : action === "REJECT" ? `${item.id} 已拒绝；草稿保持不变。` : "推荐描述已保存；尚未接受机制，没有调用模型。");
       return true;
@@ -3497,26 +5038,127 @@ function AuthoringDraftPanel({
   const selectedSkill = record?.draft.skills[selectedSkillSlot] ?? {name: "", description: "", trigger: "", actions: []};
   const selectedSkillInfo = SLOTS.find((slot) => slot.id === selectedSkillSlot) ?? SLOTS[0];
   const selectedMechanicStatus = record?.typed_mechanic_sync?.skills[selectedSkillSlot] ?? (selectedSkill.typed_mechanic ? "NEEDS_REVIEW" : "MISSING");
+  const selectedSkillSavedNumbers = record?.draft.numeric?.values.filter((entry) => numericGroupId(entry.authoring_id) === selectedSkillSlot) ?? [];
+  const selectedSkillTargetIds = new Set(
+    (record?.numeric_target_catalog?.targets ?? []).filter((target) => target.skill_slot === selectedSkillSlot).map((target) => target.key),
+  );
+  const selectedSkillIssueCount = record?.validation.issues.filter((issue) =>
+    issue.field_path.startsWith(`skills.${selectedSkillSlot}.`),
+  ).length ?? 0;
+  const selectedSkillConstellations = record?.draft.numeric?.constellations.filter((item) =>
+    (item.mechanic_modifiers ?? []).some((value) => {
+      const modifier = asRecord(value);
+      return modifier?.skill_slot === selectedSkillSlot
+        || (typeof modifier?.parameter_id === "string" && selectedSkillSavedNumbers.some((entry) => entry.authoring_id === modifier.parameter_id))
+        || (typeof modifier?.target_id === "string" && selectedSkillTargetIds.has(modifier.target_id));
+    }),
+  ) ?? [];
   const selectedSkillBase = baseDraft.current?.skills[selectedSkillSlot];
   const selectedMechanicTextChanged = Boolean(selectedSkillBase && (
     selectedSkill.trigger !== selectedSkillBase.trigger
     || JSON.stringify(selectedSkill.actions) !== JSON.stringify(selectedSkillBase.actions)
   ));
+  const mechanicRecoverySourceCount = record
+    ? unresolvedMechanicRecoverySources(record).length
+    : 0;
+  const mechanicRecoveryItems = mechanicRecoveryProposal
+    ? [...mechanicRecoveryProposal.skill_suggestions, ...mechanicRecoveryProposal.state_suggestions]
+    : [];
   const roleFields = ["element", "combat_profession", "team_role"] as const;
-  const productStepDone = {
-    role: Boolean(record && record.draft.character_name.trim() && roleFields.every((field) => {
-      const value = record.draft.combat_identity[field];
-      return typeof value === "string" && value.trim() && value !== "unresolved";
-    })),
-    skills: Boolean(record && !(record.completion_plan?.missing_skill_slots.length ?? record.missing_slots.filter((slot) => SLOTS.some((item) => item.id === slot)).length)),
-    constellations: Boolean(record && !authoringNeedsConstellations(record)),
-    numbers: Boolean(record && !authoringNeedsNumericValues(record)),
-    review: record?.creative_finalized === true,
+  const stepIssues = record?.validation.issues ?? [];
+  const roleIsFilled = Boolean(record && record.draft.character_name.trim() && roleFields.every((field) => {
+    const value = record.draft.combat_identity[field];
+    return typeof value === "string" && value.trim() && value !== "unresolved";
+  }));
+  const skillValidationIssues = stepIssues.some((issue) =>
+    issue.field_path.startsWith("skills.")
+    || issue.field_path.startsWith("states.")
+    || ["states", "typed_states", "typed_states_binding_fingerprint"].includes(issue.field_path),
+  );
+  const constellationValidationIssues = stepIssues.some((issue) =>
+    issue.field_path.startsWith("numeric.constellations")
+    || issue.rule_code.startsWith("C3_FIXED_"),
+  );
+  const numericValidationIssues = stepIssues.some((issue) =>
+    issue.field_path.startsWith("numeric.")
+    || issue.rule_code.startsWith("NUMERIC_"),
+  );
+  const pendingMechanicReview = stageBPreviewSlots.length > 0
+    || mechanicRecoveryItems.some((item) => {
+      const decision = mechanicRecoveryDecisions[item.source_id] ?? "UNDECIDED";
+      return decision === "UNDECIDED" || decision === "EDITING" || decision === "ACCEPTED";
+    });
+  const activeNumericProposalForStep = numericProposal ?? run.authoring_numeric_proposal as AuthoringNumericProposal | null | undefined;
+  const pendingNumericReview = isCurrentPendingNumericProposal(
+    activeNumericProposalForStep,
+    record?.revision,
+  );
+  const missingSkillSlots = record?.completion_plan?.missing_skill_slots
+    ?? record?.missing_slots.filter((slot) => SLOTS.some((item) => item.id === slot))
+    ?? [];
+  const numericTargetGaps = record?.numeric_target_catalog?.unresolved_targets.length ?? 0;
+  const initialNumbersNeedCalibration = Boolean(
+    record?.draft.numeric?.values.length
+    && record.draft.stage_c_proposal === null
+    && run.integrated_numeric_design?.status !== "CALIBRATED",
+  );
+  const hasRuntimeVerificationGap = Boolean(
+    record?.runtime_gaps?.length
+    || (record?.runtime_status && record.runtime_status !== "VERIFIED"),
+  );
+  const productStepStatus: Record<AuthoringProductStep, AuthoringProductStepStatus> = {
+    role: !record || !roleIsFilled
+      ? "NOT_DESIGNED"
+      : stepIssues.some((issue) => issue.field_path === "character_name" || issue.field_path.startsWith("combat_identity."))
+        ? "FILLED_WITH_ISSUES"
+        : "PASSED_CURRENT_VALIDATION",
+    skills: !record
+      ? "NOT_DESIGNED"
+      : pendingMechanicReview
+        ? "AI_PENDING_REVIEW"
+        : missingSkillSlots.length > 0
+          ? "NOT_DESIGNED"
+          : skillValidationIssues || mechanicRecoverySourceCount > 0
+            ? "FILLED_WITH_ISSUES"
+            : hasRuntimeVerificationGap
+              ? "RUNTIME_VALIDATION_REQUIRED"
+              : "PASSED_CURRENT_VALIDATION",
+    constellations: !record || authoringNeedsConstellations(record)
+      ? "NOT_DESIGNED"
+      : constellationValidationIssues
+        ? "FILLED_WITH_ISSUES"
+        : "PASSED_CURRENT_VALIDATION",
+    numbers: !record
+      ? "NOT_DESIGNED"
+      : pendingNumericReview
+        ? "AI_PENDING_REVIEW"
+        : numericValidationIssues || numericTargetGaps > 0
+          ? "FILLED_WITH_ISSUES"
+          : authoringNeedsNumericValues(record)
+            ? "NOT_DESIGNED"
+            : initialNumbersNeedCalibration
+              ? "WAITING_CALIBRATION"
+              : hasRuntimeVerificationGap
+                ? "RUNTIME_VALIDATION_REQUIRED"
+                : "PASSED_CURRENT_VALIDATION",
+    review: !record
+      ? "NOT_DESIGNED"
+      : record.creative_finalized
+      ? "FINALIZED"
+      : stepIssues.length > 0
+        ? "FILLED_WITH_ISSUES"
+        : "WAITING_HUMAN_REVIEW",
   };
+  const productStepDone = Object.fromEntries(
+    Object.entries(productStepStatus).map(([step, status]) => [
+      step,
+      status === "PASSED_CURRENT_VALIDATION" || status === "FINALIZED",
+    ]),
+  ) as Record<AuthoringProductStep, boolean>;
   const productStepAvailable = {
     role: true,
     skills: true,
-    constellations: productStepDone.skills || Boolean(numericProposal),
+    constellations: Boolean(record),
     numbers: true,
     // Review is a safe inspection step; only its finalization action requires
     // complete validation. Authors must be able to carry unfinished work into it.
@@ -3526,18 +5168,10 @@ function AuthoringDraftPanel({
   const isConstellationGroupProposal = numericProposal?.proposal_scope === "constellations"
     && numericProposal.target_constellation_id === null
     && numericProposal.target_authoring_id === null;
-  const hasCurrentPendingMechanicDecision = Boolean(
-    numericProposal
-    && record
-    && numericProposal.expected_revision === record.revision
-    && numericProposal.mechanic_decisions?.some((decision) => decision.status === "PENDING"),
-  );
   const numericProposalIsActive = Boolean(
     numericProposal
-    && (hasCurrentPendingMechanicDecision || (
-      hasReviewableNumericProposalContent(numericProposal)
-      && !isTerminalNumericProposalStatus(numericProposal.status)
-    )),
+    && hasReviewableNumericProposalContent(numericProposal)
+    && !isTerminalNumericProposalStatus(numericProposal.status),
   );
   const numericProposalBelongsToNumbers = Boolean(
     numericProposalIsActive
@@ -3570,22 +5204,12 @@ function AuthoringDraftPanel({
     rotations: [],
   };
   const savedNumericProposal = numericProposal ?? run.authoring_numeric_proposal as AuthoringNumericProposal | null | undefined;
-  const savedPendingMechanicDecision = Boolean(
-    savedNumericProposal
-    && record
-    && savedNumericProposal.expected_revision === record.revision
-    && savedNumericProposal.mechanic_decisions?.some((decision) => decision.status === "PENDING"),
-  );
-  const savedNumericProposalPending = Boolean(
-    savedNumericProposal
-    && (savedPendingMechanicDecision || (
-      hasReviewableNumericProposalContent(savedNumericProposal)
-      && !isTerminalNumericProposalStatus(savedNumericProposal.status)
-    ))
-    && (savedNumericProposal.proposal_scope === "numbers"
+  const savedNumericProposalPending = isCurrentPendingNumericProposal(savedNumericProposal, record?.revision)
+    && Boolean(savedNumericProposal && (
+      savedNumericProposal.proposal_scope === "numbers"
       || savedNumericProposal.target_authoring_id
-      || savedNumericProposal.numeric.values.length > 0),
-  );
+      || savedNumericProposal.numeric.values.length > 0
+    ));
   const numericBlockers: string[] = [];
   if (record) {
     if (record.creative_finalized) numericBlockers.push("当前作品已创作定稿；请先重新打开为可编辑草稿。");
@@ -3620,22 +5244,205 @@ function AuthoringDraftPanel({
   const selectedNumericEntry = selectedNumericGroup?.values.find((item) => item.authoring_id === activeNumericId)
     ?? selectedNumericGroup?.values[0]
     ?? null;
-  const issueStateIndex = numericIssueContext?.stateIndex;
-  const issueStateDeclaration = issueStateIndex !== undefined ? record?.draft.states[issueStateIndex] ?? "" : "";
-  const issueStateIsResource = Boolean(record && issueStateIndex !== undefined && isResourceDeclaration(record.draft, issueStateDeclaration));
-  const issueStateId = stableMechanicId(issueStateDeclaration.split(" · ")[0]);
-  const issueStateName = issueStateDeclaration ? stateDeclarationName(issueStateDeclaration) : "";
-  const issueStateCreatorSources = record && issueStateId
-    ? stateCreationSources(record.draft).filter((source) => source.stateId === issueStateId)
+  const currentDraftIssues = record?.validation.issues ?? [];
+  const mechanismSourceIssues = currentDraftIssues.filter((issue) =>
+    issue.rule_code === "NUMERIC_TARGET_DEFINITION_REQUIRED"
+    && (/^skills\.[a-z_]+$/.test(issue.field_path)
+      || /^states\.\d+$/.test(issue.field_path)
+      || ["states", "typed_states", "typed_states_binding_fingerprint"].includes(issue.field_path)),
+  );
+  const numericCoverageIssues = currentDraftIssues.filter((issue) =>
+    issue.rule_code === "NUMERIC_RESOURCE_CAP_REQUIRED"
+    || issue.rule_code === "NUMERIC_MECHANIC_COVERAGE_REQUIRED"
+    || issue.rule_code === "NUMERIC_STATE_DURATION_REQUIRED",
+  );
+  const editableMissingNumericTargets = record ? missingNumericCatalogTargets(record) : [];
+  const numericGapGroups = record ? groupMissingNumericTargets(record, numericCoverageIssues) : [];
+  const currentNumericSuggestions = record ? currentV6NumericSuggestions(run, record) : [];
+  const groupedCurrentIssues = new Set([...mechanismSourceIssues, ...numericCoverageIssues]);
+  const otherCurrentIssues = currentDraftIssues.filter((issue) => !groupedCurrentIssues.has(issue));
+  const selectedMechanicDraft = record
+    ? structuredMechanics[selectedSkillSlot] ?? initialStructuredMechanic(record.draft.skills[selectedSkillSlot])
+    : {};
+  const selectedMechanicActions = Array.isArray(selectedMechanicDraft.actions)
+    ? selectedMechanicDraft.actions.map((item) => asRecord(item) ?? {})
     : [];
-  const issueStateSourceOptions = record
-    ? Array.from(new Map(stateCreationSources(record.draft).map((source) => [source.stateId, source])).values())
+  const selectedMechanicNumericFields = Array.isArray(selectedMechanicDraft.numeric_fields)
+    ? selectedMechanicDraft.numeric_fields.filter((item): item is string => typeof item === "string")
     : [];
-  const issueStateDurationId = numericIssueContext?.stateDurationTargetId
-    ?? (issueStateId ? `state_${issueStateId}_duration_seconds` : null);
-  const issueStateDuration = issueStateDurationId
-    ? record?.draft.numeric?.values.find((entry) => entry.authoring_id === issueStateDurationId)
-    : undefined;
+  const sourceResourceOptions = record && Array.isArray(record.draft.core_concept?.resources)
+    ? record.draft.core_concept.resources.map((item) => asRecord(item)).filter((item): item is Record<string, unknown> => item !== null)
+    : [];
+  const structuredStateOptions = structuredStateRows.filter((row) => row.kind === "STATE");
+  function mechanicRecoveryDecisionLabel(item: MechanicRecoveryReviewItem): string {
+    const decision = mechanicRecoveryDecisions[item.source_id] ?? "UNDECIDED";
+    return ({
+      UNDECIDED: "待审核",
+      EDITING: "已载入编辑器，尚未确认",
+      ACCEPTED: "已确认，待保存",
+      REJECTED: "已拒绝",
+      KEEP_TEXT: "保留历史文字",
+    } as Record<MechanicRecoveryDecision, string>)[decision];
+  }
+  function mechanicRecoveryOriginLabel(value: string): string {
+    if (value === "EXACT_HISTORICAL_PROJECTION") return "历史结构与当前设计逐字段匹配（待确认）";
+    if (value === "REUSED_FROM_SAVED_DRAFT") return "沿用已保存字段";
+    if (value === "PRESERVED_FROM_EXISTING_TYPED_MECHANIC") return "保留已有结构化字段";
+    if (value === "MODEL_INFERENCE_REQUIRES_CONFIRMATION") return "模型推断，待你确认";
+    if (value === "DETERMINISTICALLY_DERIVED_FROM_TYPED_MECHANIC") return "按 Typed 机制确定";
+    if (value === "DETERMINISTICALLY_DERIVED_FROM_TYPED_STATE") return "按 Typed State 确定";
+    if (value === "DETERMINISTICALLY_COMPILED_FROM_TIMING_INTENT") return "由编译器根据建议时机确定";
+    if (value === "SYSTEM_RESERVED_FOR_SOURCE") return "系统为原始来源分配";
+    return "不适用";
+  }
+  function mechanicRecoveryFieldLabel(field: string): string {
+    const labels: Record<string, string> = {
+      name: "技能名称",
+      description: "Typed 技能说明",
+      trigger: "技能触发条件",
+      input_type: "输入方式",
+      role_in_loop: "技能循环职责",
+      activation_cost_mode: "技能使用消耗方式",
+      actions: "机制动作",
+      numeric_fields: "所需数值参数",
+      all: "全部结构化字段",
+      purpose: "状态用途",
+      lifecycle: "状态生命周期",
+      expires_on: "状态结束条件",
+      "actions.kind": "机制类型",
+      "actions.trigger_text": "动作说明",
+      "actions.timing_intent": "触发时机",
+      "actions.target": "作用对象",
+      "actions.resource_reference": "资源引用",
+      "actions.state_reference": "状态引用",
+      "actions.state_operation": "状态操作",
+      "actions.runtime_gap": "Runtime 能力缺口",
+    };
+    return labels[field] ?? field;
+  }
+  function mechanicRecoverySourceLabel(sourceId: string): string {
+    const skillSource = /^skills\.([a-z_]+)$/.exec(sourceId);
+    if (skillSource && record) {
+      const slot = skillSource[1] as CombatSkillSlotV2;
+      const name = record.draft.skills[slot]?.name.trim();
+      return `${skillLabel(slot)}${name ? ` · ${name}` : ""}`;
+    }
+    const stateSource = /^states\.(\d+)$/.exec(sourceId);
+    if (stateSource && record) {
+      const sourceIndex = Number(stateSource[1]);
+      const sourceText = record.draft.states[sourceIndex];
+      return sourceText
+        ? `历史机制原文「${historicalSourceExcerpt(sourceText)}」`
+        : `历史机制来源 ${sourceIndex + 1} · 原文不可读`;
+    }
+    return "无法识别的历史来源";
+  }
+  function mechanicRecoveryStateLabel(stateId: string): string {
+    const savedStates = Array.isArray(record?.draft.typed_states)
+      ? record.draft.typed_states.map((state) => asRecord(state)).filter((state): state is Record<string, unknown> => state !== null)
+      : [];
+    const proposedState = mechanicRecoveryProposal?.state_suggestions.find((item) =>
+      item.typed_state?.state_id === stateId,
+    )?.typed_state;
+    const state = savedStates.find((candidate) => candidate.state_id === stateId) ?? proposedState;
+    if (!state || typeof state.name !== "string" || !state.name) return "尚未确认的状态";
+    const sourceItem = mechanicRecoveryProposal?.state_suggestions.find((item) =>
+      item.typed_state?.state_id === stateId,
+    );
+    const sourceText = typeof sourceItem?.source_text === "string" ? sourceItem.source_text : "";
+    return sourceText
+      ? `${state.name} · 原文「${historicalSourceExcerpt(sourceText)}」`
+      : state.name;
+  }
+  function renderMechanicRecoveryItem(item: MechanicRecoveryReviewItem) {
+    const typedMechanic = item.typed_mechanic ?? {};
+    const roleLabels: Record<string, string> = {
+      setup: "铺垫", build: "积累", payoff: "兑现", bridge: "衔接", follow_up: "追击",
+      support: "支援", utility: "功能", defense: "防护", control: "控制", resource: "资源管理",
+    };
+    const actions = Array.isArray(typedMechanic.actions)
+      ? typedMechanic.actions.map((action) => asRecord(action)).filter((action): action is Record<string, unknown> => action !== null)
+      : [];
+    const numericFieldLabels: Record<string, string> = {
+      cooldown_seconds: "冷却时间",
+      charges: "使用次数",
+      action_time_seconds: "动作时长",
+      axis_duration_seconds: "双拍持续时间",
+      first_beat_window_seconds: "第一拍判定窗口",
+      maximum_gap_after_first_beat_seconds: "两拍最大间隔",
+      second_beat_gap_bonus_seconds: "第二拍额外间隔",
+    };
+    const numericFields = Array.isArray(typedMechanic.numeric_fields)
+      ? typedMechanic.numeric_fields.filter((field): field is string => typeof field === "string")
+      : [];
+    const sourceText = typeof item.source_text === "string"
+      ? item.source_text
+      : [item.source_text.name, item.source_text.description, item.source_text.trigger,
+        ...(Array.isArray(item.source_text.actions) ? item.source_text.actions : [])]
+        .filter((part): part is string => typeof part === "string" && part.length > 0).join("；");
+    const decision = mechanicRecoveryDecisions[item.source_id] ?? "UNDECIDED";
+    const skillLabelText = item.slot ? skillLabel(item.slot as CombatSkillSlotV2) : "";
+    const typedState = item.typed_state ?? {};
+    const stateId = typeof typedState.state_id === "string" ? typedState.state_id : "";
+    const relatedSkillLabels = stateId
+      ? mechanicRecoveryProposal?.skill_suggestions
+        .filter((suggestion) => suggestion.required_state_ids?.includes(stateId))
+        .map((suggestion) => suggestion.slot && SLOTS.some((slot) => slot.id === suggestion.slot)
+          ? skillLabel(suggestion.slot as CombatSkillSlotV2)
+          : null)
+        .filter((label): label is string => Boolean(label)) ?? []
+      : [];
+    return <article className="combat-mechanic-recovery-suggestion" key={item.source_id} data-testid={`mechanic-recovery-${item.source_id.replaceAll(".", "-")}`}>
+      <header>
+        <div><h5>{item.source_type === "skill"
+          ? `${skillLabelText}机制建议`
+          : `历史机制原文「${sourceText ? historicalSourceExcerpt(sourceText) : "原文缺失"}」 · Typed State 候选`}</h5>
+          <small>{mechanicRecoveryDecisionLabel(item)}</small></div>
+      </header>
+      <p><strong>历史设计：</strong>{sourceText || "没有可读的历史文字"}</p>
+      {item.source_type === "skill" ? <>
+        <p><strong>结构化说明：</strong>{String(typedMechanic.description ?? "未填写")}</p>
+        <p><strong>输入方式与循环职责：</strong>{String(typedMechanic.input_type ?? "待确认")} · {roleLabels[String(typedMechanic.role_in_loop ?? "")] ?? "待确认"}</p>
+        <p><strong>建议动作：</strong>{actions.length
+          ? actions.map((action, index) => {
+            const kind = STRUCTURED_ACTION_OPTIONS.find((option) => option.id === action.kind)?.label ?? "其他动作";
+            const event = typeof action.machine_event === "string" ? STRUCTURED_EVENT_LABELS[action.machine_event] ?? action.machine_event : "未绑定事件";
+            const target = STRUCTURED_TARGET_OPTIONS.find(([id]) => id === action.target)?.[1] ?? "作用对象待确认";
+            const reference = typeof action.reference_id === "string" ? ` · 引用 ${action.reference_id}` : "";
+            return `${index ? "；" : ""}${kind} · ${event} · ${target}${reference}`;
+          })
+          : "建议未包含结构化动作"}</p>
+        <p><strong>需要数值参数：</strong>{numericFields.length
+          ? numericFields.map((field) => numericFieldLabels[field] ?? field).join("、")
+          : "当前建议没有额外的数值字段声明"}</p>
+        {(item.required_state_ids?.length ?? 0) > 0 && <p role="note">此技能依赖状态：{item.required_state_ids?.map(mechanicRecoveryStateLabel).join("、")}。请同时确认对应状态建议，或在手动编辑器中选择已确认状态。</p>}
+      </> : <>
+        <p role="note">本次候选将该历史来源解释为 Typed State；原文未被自动认定为正式状态。请确认分类，Resource 必须继续引用 Stage A 资源目录。</p>
+        <p><strong>建议状态：</strong>{String(typedState.name ?? "")} · {String(typedState.purpose ?? "")}</p>
+        <p><strong>生命周期：</strong>{typedState.lifecycle === "timed" ? "计时" : typedState.lifecycle === "persistent" ? "持续到被消费或清除" : typedState.lifecycle === "event_bound" ? `事件结束（${String(typedState.expires_on ?? "事件待确认")}）` : "待确认"}</p>
+        <p role="note"><strong>AI 建议关联技能：</strong>{relatedSkillLabels.length > 0 ? `${relatedSkillLabels.join("、")}（来自本批动作引用，待你确认）` : "本批候选没有建立可验证的技能引用；所属技能待确认"}</p>
+        {(item.required_numeric_parameters?.length ?? 0) > 0 && <p role="note">所需数值参数：{item.required_numeric_parameters?.map((parameter) => `${parameter.label}（${parameter.unit}）`).join("、")}</p>}
+      </>}
+      <p role="status">{item.runtime_check.status === "RUNTIME_GAP" ? "Runtime 能力缺口" : "尚未做 Runtime 验证"}：{item.runtime_check.message}</p>
+      {(item.schema_gap_reasons?.length ?? 0) > 0 && <p role="alert"><strong>当前 Typed Schema 无法保存：</strong>{item.schema_gap_reasons?.map((gap) => `${gap.field_path}：${gap.message}`).join("；")}</p>}
+      {(item.fields_requiring_confirmation?.length ?? 0) > 0 && <p role="note"><strong>需要你确认：</strong>{item.fields_requiring_confirmation?.map(mechanicRecoveryFieldLabel).join("、")}</p>}
+      {(item.runtime_gap_reasons?.length ?? 0) > 0 && <p role="note"><strong>缺口说明：</strong>{item.runtime_gap_reasons?.map((gap) => gap.message).join("；")}</p>}
+      <details><summary>字段来源与技术详情</summary>
+        <p>历史来源 ID：{item.source_id}</p>
+        <ul>{Object.entries(item.field_origins).map(([field, origin]) => <li key={field}>{mechanicRecoveryFieldLabel(field)}：{mechanicRecoveryOriginLabel(origin)}</li>)}</ul>
+        <pre>{JSON.stringify(item.source_type === "skill" ? item.typed_mechanic : item.typed_state, null, 2)}</pre>
+      </details>
+      <div className="combat-mechanic-recovery-actions">
+        {decision === "EDITING"
+          ? <button className="button-primary" type="button" disabled={busy} onClick={() => confirmEditedMechanicRecoveryItem(item)}>确认采用当前编辑</button>
+          : decision !== "ACCEPTED" && <button className="button-primary" type="button" disabled={busy} onClick={() => loadMechanicRecoveryItem(item, true)}>接受此建议</button>}
+        <button className="button-secondary" type="button" disabled={busy || decision === "EDITING"} onClick={() => loadMechanicRecoveryItem(item, false)}>载入编辑器修改</button>
+        <button className="button-secondary" type="button" disabled={busy} onClick={() => clearMechanicRecoveryItem(item, "REJECTED")}>拒绝建议</button>
+        <button className="button-secondary" type="button" disabled={busy} onClick={() => clearMechanicRecoveryItem(item, "KEEP_TEXT")}>保留历史文字</button>
+        <button className="button-secondary" type="button" disabled={busy} onClick={() => clearMechanicRecoveryItem(item, "UNDECIDED")}>暂不确定</button>
+      </div>
+    </article>;
+  }
   return <section ref={reviewNavigation.rootRef} className={`combat-authoring-draft${numericProposalBelongsToNumbers ? " combat-numeric-review-open" : ""}`} aria-label="可编辑创作草稿" data-draft-id={record?.draft_id ?? initialDraftRecord?.draft_id} onClickCapture={(event) => {
     const target = event.target as HTMLElement;
     const productStepButton = target.closest<HTMLElement>("[data-product-step]");
@@ -3653,10 +5460,8 @@ function AuthoringDraftPanel({
     {message && <p className="combat-authoring-feedback" role="status">{message}</p>}
     {record && numericIssueContext && activeProductStep !== "numbers" && <aside className="combat-numeric-issue-edit-context" aria-label="数值问题处理导航" data-testid="numeric-issue-edit-context">
       <strong>正在处理：{numericIssueContext.label ?? "数值验证问题"}</strong>
-      <p>保存成功会返回数值方案；原提案和参数会保留，之后可免费重新验证。</p>
-      {dirty.current
-        ? <button className="button-primary" type="button" disabled={busy} onClick={() => void save()}>保存并返回数值审核</button>
-        : <button className="button-secondary" type="button" disabled={busy} onClick={returnToNumericTaskWithoutSaving}>返回数值审核</button>}
+      <p>使用下方唯一的保存按钮写入草稿；保存后会返回数值方案并重新读取诊断。</p>
+      {!dirty.current && <button className="button-secondary" type="button" disabled={busy} onClick={returnToNumericTaskWithoutSaving}>返回数值审核</button>}
     </aside>}
     {!record && run.status === "FAILED" && run.current_stage === "skill_mechanics" && <button className="button-secondary" type="button" disabled={busy} onClick={() => void recover()}>从响应恢复技能草稿</button>}
     {record && <>
@@ -3710,43 +5515,211 @@ function AuthoringDraftPanel({
           data-product-step={step.id}
           aria-current={activeProductStep === step.id ? "step" : undefined}
           data-complete={productStepDone[step.id] ? "true" : "false"}
+          data-step-status={productStepStatus[step.id]}
           disabled={!productStepAvailable[step.id]}
           onClick={() => setRequestedProductStep(step.id)}
         >
           <span>{step.label}</span>
-          <small>{productStepDone[step.id] ? "已完成" : activeProductStep === step.id ? "当前" : "待处理"}</small>
+          <small>{AUTHORING_PRODUCT_STEP_STATUS_LABELS[productStepStatus[step.id]]}</small>
         </button>)}
       </nav>
-      {record.validation.issues.length > 0 && <section className="combat-authoring-current-issues" aria-label="当前草稿问题" data-validation-revision={record.validation.revision}>
-        <header><div><p className="section-label">当前草稿校验</p><strong>待处理 {record.validation.issues.length} 项</strong><small>这些问题来自当前已保存修订；历史任务失败状态不会加入此列表。</small></div></header>
-        <ul>{record.validation.issues.map((issue, index) => {
-          const issueKey = `${issue.field_path}:${issue.rule_code}`;
-          const repairable = issue.field_path.startsWith("skills.")
-            || /^numeric\.constellations\[\d+\]/.test(issue.field_path)
-            || /^numeric\.values\.[a-z0-9_]+/.test(issue.field_path);
-          return <li key={`${issue.field_path}:${issue.rule_code}:${index}`}>
-            <div><strong>{issue.message}</strong><small>{issue.field_path}</small></div>
-            {numericRepairFeedback?.issueKey === issueKey && <p className="combat-numeric-repair-feedback" role="status">{numericRepairFeedback.message}</p>}
-            {numericRepairChoice?.issueKey === issueKey && <div className="combat-numeric-repair-choices" role="group" aria-label="选择要修复的数值作用点">
-              <strong>请选择一个具体作用点</strong>
-              {numericRepairChoice.options.map((option, optionIndex) => <button
-                key={`${option.target.key}:${option.sourceAuthoringId ?? optionIndex}`}
-                className="button-secondary"
-                type="button"
-                disabled={busy}
-                onClick={() => repairNumericTarget(issue, option)}
-              >
-                <span>{option.label}</span><small>{option.detail}</small>
-              </button>)}
-            </div>}
-            <div className="combat-authoring-current-issue-actions">
-              <button className="button-ghost" type="button" onClick={() => locateCurrentIssue(issue)}>查看字段</button>
-              {issue.rule_code.startsWith("C3_FIXED_")
-                ? <button className="button-secondary" type="button" disabled={busy || dirty.current} onClick={() => void upgradeC3()}>更新为当前 C3 等级规则</button>
-                : repairable && <button className="button-ghost combat-inline-ai" type="button" disabled={busy} onClick={() => requestCurrentIssueRepair(issue)}>AI 修复此问题</button>}
+      {(record.validation.issues.length > 0 || mechanicRecoverySourceCount > 0) && <section className="combat-authoring-current-issues" aria-label="当前草稿问题" data-validation-revision={record.validation.revision}>
+        <header><div><p className="section-label">当前草稿校验</p><strong>待处理 {record.validation.issues.length} 项</strong><small>这些问题来自当前已保存修订；另有 {stageBPreviewSlots.length} 个当前 Stage B 候选待审核，以及 {mechanicRecoverySourceCount} 个没有候选的历史来源。</small></div></header>
+        {(mechanismSourceIssues.length > 0 || mechanicRecoverySourceCount > 0) && <section className="combat-authoring-issue-group" aria-label="技能机制来源需要确认" data-testid="diagnostic-group-mechanism-source">
+          <header><h4>技能机制来源需要确认</h4><p>{mechanismSourceIssues.length} 条诊断，{stageBPreviewSlots.length} 个 Stage B 候选待审核，{mechanicRecoverySourceCount} 个历史来源可用 AI 补全。文字内容保留；不会从自然语言静默重建机制。</p></header>
+          <section className="combat-mechanic-recovery" aria-label="AI 批量机制建议" data-testid="mechanic-recovery-entry">
+            <p>先核对已有证据：只恢复与当前技能原文逐字段匹配的历史结构。缺少事件、状态归属或数值依据时保留未知，随后可授权一次批量 AI 补全。</p>
+            <button className="button-secondary" type="button" disabled={busy || dirty.current} onClick={() => void proposeMechanicRecovery({existingEvidence: true})}>从已有证据恢复候选（无费用）</button>
+            <p>需要同时重新提出机制、初始数值与命座时，可使用当前 Draft 的 V6 联合候选。生成仍需模型授权；审核前保持原作品，局部采纳继续检查共享资源与状态依赖。</p>
+            {!dirty.current && <a className="button-secondary" href={`/skills?character_id=${encodeURIComponent(run.character_id)}&draft_id=${encodeURIComponent(record.draft_id)}&view=generation&from=studio`}>前往当前 Draft 的 V6 联合补全</a>}
+            {stageBPreviewSlots.length > 0
+              ? <p>本次 Stage B 已提供 {stageBPreviewSlots.length} 个结构化候选；这些内容只填入当前编辑器。先检查并显式确认后才能写入草稿。</p>
+              : <p>预计处理 {mechanicRecoverySourceCount} 个待补全来源（包含技能和状态），最多 1 次模型调用。可能产生费用；取消确认不会发起请求。AI 只预填供审核的建议，只有你确认并保存的项目才写入 Typed IR。</p>}
+            <button className="button-primary" type="button" disabled={busy || !providerReady || dirty.current || mechanicRecoverySourceCount === 0} onClick={() => void proposeMechanicRecovery()}>
+              {busy ? "当前操作处理中…" : "AI 批量补全结构化机制"}
+            </button>
+            {!providerReady && <small className="error-text">模型未配置或当前离线；没有调用 Provider。手动编辑器仍可用。<a href="/studio/settings">前往模型设置</a></small>}
+            {dirty.current && <small role="status">存在未保存修改；先保存草稿再运行 AI 识别，没有发起模型请求。</small>}
+            {busy && <small role="status">当前操作正在执行；等待完成后再提交，避免重复请求。</small>}
+            {mechanicRecoverySourceCount === 0 && stageBPreviewSlots.length === 0 && <small>当前没有待补全来源；需要时仍可在下方手动编辑。</small>}
+          </section>
+          {mechanicRecoveryProposal && <section className="combat-mechanic-recovery-review" aria-label="批量机制建议审核" data-testid="mechanic-recovery-review">
+            <header><h4>批量建议审核</h4><p>{mechanicRecoveryProposal.recovery_mode === "EXISTING_EVIDENCE" ? "已有来源确定性恢复 · 0 次模型调用" : "本次最多 1 次模型调用"}，返回 {mechanicRecoveryItems.length} 条建议；草稿当前仍未写入。先逐条审核，再保存已确认项。</p></header>
+            {mechanicRecoveryProposal.recovery_mode === "EXISTING_EVIDENCE" && <section aria-label="已有数值证据">
+              <h5>已有数值与命座</h5>
+              {mechanicRecoveryProposal.numeric_evidence
+                ? <><ul>{mechanicRecoveryProposal.numeric_evidence.values.map((item) => <li key={item.authoring_id}>{item.label}：{item.value} {item.unit} · 已有 Draft 值 · {item.target_id ?? item.authoring_id}</li>)}</ul><p>已保留 {mechanicRecoveryProposal.numeric_evidence.constellations.length} 项命座。机制接受后按当前 Numeric Target 重新校验。</p></>
+                : <p>未保存数值依据：冷却、动作时间、倍率与资源数量仍为未知；本次没有生成占位值。</p>}
+              <button className="button-secondary" type="button" onClick={() => setRequestedProductStep("numbers")}>查看或修改已有数值</button>
+            </section>}
+            {mechanicRecoveryProposal.warnings.map((warning, index) => <p role="note" key={index}>{warning}</p>)}
+            {mechanicRecoveryProposal.historical_stage_b_source && <details>
+              <summary>历史 Stage B 响应 · {mechanicRecoveryProposal.historical_stage_b_source.status === "AVAILABLE" ? "可读取，尚未采纳" : "不可用或未保存"}</summary>
+              <p>历史响应只作为来源证据；它与当前草稿不一致时不会覆盖当前设计。</p>
+              {mechanicRecoveryProposal.historical_stage_b_source.skills
+                && Object.entries(mechanicRecoveryProposal.historical_stage_b_source.skills).map(([slot, evidence]) => <article key={slot}>
+                  <strong>{skillLabel(slot as CombatSkillSlotV2)} · 历史 Stage B 证据</strong>
+                  <pre className="combat-json-readonly">{JSON.stringify(evidence, null, 2)}</pre>
+                </article>)}
+              {mechanicRecoveryProposal.historical_stage_b_source.states.length > 0
+                && <pre className="combat-json-readonly">{JSON.stringify(mechanicRecoveryProposal.historical_stage_b_source.states, null, 2)}</pre>}
+            </details>}
+            {mechanicRecoveryProposal.current_numeric_target_catalog && <details>
+              <summary>当前 Numeric Target 目录 · {mechanicRecoveryProposal.current_numeric_target_catalog.targets.length} 个目标 · {mechanicRecoveryProposal.current_numeric_target_catalog.gaps.length} 个结构缺口</summary>
+              <ul>{mechanicRecoveryProposal.current_numeric_target_catalog.targets.map((target, index) => <li key={`${String(target.target_id ?? "target")}:${index}`}>
+                {String(target.purpose ?? "未命名数值目标")} · {String(target.unit ?? "单位待确认")}
+                <details><summary>目标来源</summary><code>{String(target.target_id ?? "目标 ID 未知")}</code> · {String(target.field_path ?? "来源字段未知")}</details>
+              </li>)}</ul>
+              {mechanicRecoveryProposal.current_numeric_target_catalog.gaps.length > 0 && <ul aria-label="数值目标结构缺口">
+                {mechanicRecoveryProposal.current_numeric_target_catalog.gaps.map((gap, index) => <li key={`${String(gap.field_path ?? "gap")}:${index}`}>
+                  {String(gap.message ?? "数值目标缺少可验证的机制来源。")}
+                </li>)}
+              </ul>}
+              <p>本次机制建议不会更改数值；接受结构化机制后，数值目标会按同一目录重新核对。</p>
+            </details>}
+            {mechanicRecoveryProposal.coverage.unmatched_state_source_ids.length > 0 && <p role="note">以下历史机制来源没有形成可直接关联的 Typed State 建议，原文字保留并继续显示待确认：{mechanicRecoveryProposal.coverage.unmatched_state_source_ids.map(mechanicRecoverySourceLabel).join("；")}。可用手动编辑器选择 Stage A 资源或填写状态。</p>}
+            {mechanicRecoveryItems.length > 0
+              ? <div className="combat-mechanic-recovery-list">{mechanicRecoveryItems.map(renderMechanicRecoveryItem)}</div>
+              : <p>{mechanicRecoveryProposal.recovery_mode === "EXISTING_EVIDENCE"
+                ? "没有找到与当前原文一致的历史结构；请查看下方具体缺口，可授权一次批量 AI 补全或补充来源证据。"
+                : "模型没有返回可关联的结构化建议；查看具体缺口后补充约束，再决定是否重新授权。原文保持不变。"}</p>}
+            {(mechanicRecoveryProposal.source_errors?.length ?? 0) > 0 && <section aria-label="未能结构化的来源" className="combat-mechanic-recovery-errors">
+              <h5>部分来源需要人工处理</h5>
+              {mechanicRecoveryProposal.source_errors?.map((sourceError) => <article key={sourceError.source_id}>
+                <strong>{mechanicRecoverySourceLabel(sourceError.source_id)}</strong>
+                <small>来源 ID：{sourceError.source_id}</small>
+                {sourceError.field_errors.map((fieldError, index) => <p key={`${fieldError.field_path ?? "source"}-${index}`} role={fieldError.rule_code === "SCHEMA_GAP" ? "note" : "alert"}>
+                  {fieldError.rule_code === "SCHEMA_GAP" ? "Schema 缺口" : "未能补全"}{fieldError.field_path ? ` · ${fieldError.field_path}` : ""}：{presentCombatDiagnosticMessage(fieldError.message, fieldError.rule_code) || "当前内容无法通过 Typed 校验。"}
+                </p>)}
+              </article>)}
+            </section>}
+            {mechanicRecoveryItems.some((item) => mechanicRecoveryDecisions[item.source_id] === "ACCEPTED") && <button className="button-primary" type="button" disabled={busy || !dirty.current} onClick={() => void save(true)}>保存已确认项并重新检查</button>}
+          </section>}
+          <ul>
+            {mechanismSourceIssues.map((issue) => {
+              const stateIndexMatch = /^states\.(\d+)$/.exec(issue.field_path);
+              const stateIndex = stateIndexMatch ? Number(stateIndexMatch[1]) : null;
+              const stateSourceText = stateIndex !== null ? record.draft.states[stateIndex] : null;
+              const stateRoot = Boolean(stateIndexMatch)
+                || ["states", "typed_states", "typed_states_binding_fingerprint"].includes(issue.field_path);
+              const slot = /^skills\.([a-z_]+)$/.exec(issue.field_path)?.[1];
+              return <li key={`${issue.field_path}:${issue.rule_code}`}>
+                {stateRoot
+                  ? <div className="combat-authoring-issue-locations">
+                    <strong>{stateSourceText
+                      ? `历史机制原文「${historicalSourceExcerpt(stateSourceText)}」`
+                      : "历史机制来源 · 需要选择具体条目"}</strong>
+                    {stateSourceText && <p>{stateSourceText}</p>}
+                    {stateIndexMatch
+                      ? <button
+                        className="button-secondary"
+                        type="button"
+                        onClick={() => locateCurrentIssue(issue)}
+                      >定位这段原文</button>
+                      : record.draft.states.length > 0
+                      ? record.draft.states.map((declaration, stateIndex) => <button
+                        key={`${stateIndex}:${declaration}`}
+                        className="button-secondary"
+                        type="button"
+                        onClick={() => locateCurrentIssue({...issue, field_path: `states.${stateIndex}`})}
+                      >定位「{historicalSourceExcerpt(declaration)}」</button>)
+                      : <p>没有保存的状态条目可定位；当前没有可编辑来源。</p>}
+                  </div>
+                  : <button className="combat-authoring-issue-locator" type="button" onClick={() => locateCurrentIssue(issue)}>
+                    前往 {slot ? `${skillLabel(slot as CombatSkillSlotV2)} · ${record.draft.skills[slot]?.name || "机制来源"}` : "对应技能来源"}
+                  </button>}
+                <details><summary>技术详情</summary><p>{issue.field_path} · {issue.rule_code}</p><p>{issue.message}</p></details>
+              </li>;
+            })}
+          </ul>
+        </section>}
+        {numericCoverageIssues.length > 0 && <section className="combat-authoring-issue-group combat-numeric-gap-summary" aria-label="按技能汇总的数值缺口" data-testid="diagnostic-group-numeric-targets">
+          <header>
+            <div>
+              <h4>按技能汇总待设计数值</h4>
+              <p>{editableMissingNumericTargets.length} 个缺失目标，归入 {numericGapGroups.length} 组。Draft 中已有的数值保持原样；当前没有绑定到 revision {record.revision} 的 V6 候选时，不显示或制造建议值。</p>
             </div>
-          </li>;
-        })}</ul>
+            <small>{numericCoverageIssues.length} 条校验诊断</small>
+          </header>
+          <p role="note">没有可信来源的目标保持未知，不使用占位值。让现有 V6 联合流程按完整技能组生成机制与初始数值提案，再在统一候选审核页编辑并选择采纳。调用前会显示 Provider、模型和预算并要求你确认。</p>
+          <a
+            className="button-primary combat-numeric-gap-ai-entry"
+            data-testid="design-missing-numeric-values"
+            href={`/skills?character_id=${encodeURIComponent(record.character_id ?? run.character_id)}&draft_id=${encodeURIComponent(record.draft_id)}&view=generation&from=studio`}
+          >让 AI 设计缺失数值</a>
+          {numericGapGroups.map((group) => <section className="combat-authoring-numeric-issue" key={group.id} data-testid={`numeric-gap-group-${group.id}`}>
+            <header><h5>{group.label}</h5><small>{group.targets.length > 0 ? `${group.targets.length} 项` : "机制来源待确认"}</small></header>
+            {group.targets.length > 0
+              ? <ul className="combat-authoring-numeric-target-list combat-numeric-gap-read-list">{group.targets.map((target) => {
+                const label = numericTargetReadableLabel(target, record.draft);
+                const suggestion = numericSuggestionForTarget(currentNumericSuggestions, target);
+                const suggestionReviewHref = `/skills?character_id=${encodeURIComponent(record.character_id ?? run.character_id)}&draft_id=${encodeURIComponent(record.draft_id)}&view=review&focus=numeric&from=studio`;
+                return <li key={target.key} data-testid={`numeric-target-${target.key}`}>
+                  <strong>{label}</strong>
+                  {suggestion
+                    ? <p className="combat-ai-suggestion-state"><b>AI 建议 · 未确认</b>：{String(suggestion.value)} {numericUnitLabel(suggestion.unit)} · Stage B 初始值
+                      {suggestion.calibratedValue !== undefined && String(suggestion.calibratedValue) !== String(suggestion.value)
+                        ? `；Stage C 校准建议 ${String(suggestion.calibratedValue)} ${numericUnitLabel(suggestion.unit)}`
+                        : ""}
+                      {suggestion.rationale && <small>依据：{suggestion.rationale}</small>}
+                      <a href={suggestionReviewHref}>在同一 V6 候选审核页编辑并选择采纳</a>
+                    </p>
+                    : <p className="combat-numeric-gap-status">待 AI 设计 · 暂无可信数值</p>}
+                  <details><summary>专业详情</summary>
+                    <dl>
+                      <dt>Numeric Target ID</dt><dd>{target.key}</dd>
+                      <dt>字段来源</dt><dd>{target.field_path}</dd>
+                      <dt>单位与范围</dt><dd>{target.unit} · {numericUnitLabel(target.unit)} · {target.allowed_units.join(" / ")}</dd>
+                      <dt>目标来源</dt><dd>{target.source_fingerprint ?? "当前目录未提供来源指纹"}</dd>
+                      <dt>Runtime</dt><dd>{target.runtime_status === "AUTHORING_ONLY" ? "仅创作侧；数值填写不会验证 Runtime" : "仍需独立核验"}</dd>
+                    </dl>
+                  </details>
+                </li>;
+              })}</ul>
+              : <div role="note"><p>{group.issues.map((issue) => issue.message).join("；") || "当前目录尚未建立安全可编辑的目标。"}</p>
+                <p>请先确认对应技能或机制来源；不会为通过校验创建虚假参数。</p></div>}
+          </section>)}
+          <details className="combat-numeric-gap-manual-fallback">
+            <summary>手动补充数值（仅当你已有可信依据时）</summary>
+            <p>这里的保存只写入 Authoring Draft，并重新运行现有校验；不知道的值应留空。成长要求、机制绑定和 Runtime 能力仍由原校验器处理。</p>
+            {numericGapGroups.flatMap((group) => group.targets).map((target) => {
+              const savedValue = record.draft.numeric?.values.find((entry) =>
+                entry.target_id === target.key
+                || entry.authoring_id === target.key
+                || (target.saved_authoring_id && entry.authoring_id === target.saved_authoring_id),
+              );
+              const label = numericTargetReadableLabel(target, record.draft);
+              return <label className="combat-numeric-manual-value" key={`manual:${target.key}`}>{label} · 基础数值
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  data-diagnostic-path={`numeric.values.${target.key}.value`}
+                  aria-label={`${label}基础数值`}
+                  value={savedValue?.value ?? ""}
+                  onChange={(event) => updateCatalogNumericValue(target, event.target.value)}
+                />
+                <small>{target.growth_policy === "REQUIRED" ? "还需满足目录要求的等级成长曲线。" : "保存后仍需通过机制绑定和 Runtime 边界校验。"}</small>
+              </label>;
+            })}
+            {numericGapGroups.flatMap((group) => group.issues).length > 0 && <details>
+              <summary>没有可安全编辑目标的诊断</summary>
+              <ul>{numericGapGroups.flatMap((group) => group.issues).map((issue, index) => <li key={`${issue.field_path}:${issue.rule_code}:${index}`}>
+                {issue.message}<small>{issue.rule_code} · {issue.field_path}</small>
+              </li>)}</ul>
+            </details>}
+            <button className="button-secondary" type="button" disabled={busy || !dirty.current} onClick={() => void save(true)}>
+              {busy ? "正在保存…" : "保存可信手工值并重新检查"}
+            </button>
+          </details>
+        </section>}
+        {otherCurrentIssues.length > 0 && <section className="combat-authoring-issue-group" aria-label="其他草稿问题">
+          <header><h4>其他待处理问题</h4><p>{otherCurrentIssues.length} 项需要分别核对。</p></header>
+          <ul>{otherCurrentIssues.map((issue, index) => <li key={`${issue.field_path}:${issue.rule_code}:${index}`}>
+            <button className="combat-authoring-issue-locator" type="button" onClick={() => locateCurrentIssue(issue)}>{issue.message}</button>
+            <details><summary>技术详情</summary><p>{issue.field_path} · {issue.rule_code}</p></details>
+          </li>)}</ul>
+        </section>}
       </section>}
       <details className="combat-authoring-advanced combat-authoring-ai-instruction">
         <summary>可选的 AI 修改要求</summary>
@@ -3769,26 +5742,18 @@ function AuthoringDraftPanel({
         <p className="combat-authoring-brief">{run.brief?.trim() || "本任务没有单独保存的设计需求说明。"}</p>
         <label>角色名称<input aria-label="创作角色名称" value={record.draft.character_name} onChange={(event) => {
           dirty.current = true;
-          if (!reportedDirty.current) {
-            reportedDirty.current = true;
-            onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
-          }
           setRecord({...record, draft: {...record.draft, character_name: event.target.value}});
         }} /></label>
         <div className="combat-identity-grid">{(["element", "combat_profession", "team_role"] as const).map((field) => {
           const current = String(record.draft.combat_identity[field] ?? "unresolved");
-          const options = Object.entries(IDENTITY_LABELS[field]);
+          const options = Object.entries(COMBAT_IDENTITY_LABELS[field]);
           const updateIdentity = (value: string) => {
             dirty.current = true;
-            if (!reportedDirty.current) {
-              reportedDirty.current = true;
-              onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
-            }
             setRecord({...record, draft: {...record.draft, combat_identity: {...record.draft.combat_identity, [field]: value}}});
           };
           return <label key={field}>{field === "element" ? "属性" : field === "combat_profession" ? "战斗职业" : "队伍职责"}
             <select aria-label={field === "element" ? "角色属性" : field === "combat_profession" ? "角色战斗职业" : "角色队伍职责"} value={current} onChange={(event) => updateIdentity(event.target.value)}>
-              {!IDENTITY_LABELS[field][current] && <option value={current}>{identityDisplay(field, current)}</option>}
+              {!COMBAT_IDENTITY_LABELS[field][current] && <option value={current}>{identityDisplay(field, current)}</option>}
               {options.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
             </select>
           </label>;
@@ -3842,8 +5807,53 @@ function AuthoringDraftPanel({
         <section className="combat-authoring-skill-card" data-status={selectedSkill.name && selectedSkill.description ? "complete" : "incomplete"} data-diagnostic-slot={selectedSkillSlot}>
           <header className="combat-authoring-section-heading">
             <div><p className="section-label">{selectedSkillInfo.label}</p><h4>{selectedSkill.name || "待补全"}</h4><p>{selectedSkill.description || "先补充技能说明和触发条件。"}</p></div>
-            <span className="combat-status-pill" data-status={selectedSkillSlot === "r" && record.draft.r_status === "NO_SKILL" ? "optional" : selectedSkill.name && selectedSkill.actions.length ? "complete" : "incomplete"}>{selectedSkillSlot === "r" && record.draft.r_status === "NO_SKILL" ? "可选" : selectedSkill.name && selectedSkill.actions.length ? "已填写" : "待补全"}</span>
+            <span className="combat-status-pill" data-status={selectedSkillSlot === "r" && record.draft.r_status === "NO_SKILL" ? "optional" : selectedSkill.name && selectedSkill.description ? "complete" : "incomplete"}>
+              {selectedSkillSlot === "r" && record.draft.r_status === "NO_SKILL"
+                ? "R 未配置 · 可选"
+                : !selectedSkill.name || !selectedSkill.description
+                  ? "设计内容待补全"
+                  : selectedSkillIssueCount > 0
+                    ? `${selectedSkillIssueCount} 项待处理`
+                    : selectedMechanicStatus === "CURRENT"
+                      ? "结构化来源已保存 · Runtime 未验证"
+                      : selectedMechanicStatus === "NEEDS_REVIEW"
+                        ? "结构化内容待审核"
+                        : "技能说明已保存 · 机制来源待确认"}
+            </span>
           </header>
+          {selectedMechanicStatus === "MISSING" && <p className="combat-authoring-semantic-review-note" role="note" data-testid="typed-mechanic-source-missing">
+            这项技能目前只有历史说明。可先阅读原设计；结构化来源缺失时，系统会保留未知，不会把文字自动标记为已验证。
+          </p>}
+          <section className="combat-readable-skill-overview" aria-label={`${selectedSkillInfo.label}技能说明`}>
+            <p><strong>何时触发</strong>：{selectedSkill.trigger || "触发条件待确认"}</p>
+            <section className="combat-readable-mechanics" aria-label={`${selectedSkillInfo.label}效果说明`}>
+              <h5>效果说明</h5>
+              {selectedSkill.actions.length
+                ? selectedSkill.actions.filter(Boolean).map((action, index) => <AuthoringActionSummary key={`${selectedSkillSlot}-${index}`} action={action} index={index} />)
+                : <p>尚未填写技能效果。</p>}
+            </section>
+            <section aria-label={`${selectedSkillInfo.label}已保存数值`}>
+              <h5>已保存数值</h5>
+              {selectedSkillSavedNumbers.length > 0
+                ? <ul>{selectedSkillSavedNumbers.map((entry) => <li key={entry.authoring_id}>
+                  {entry.label}：{entry.value} {numericUnitLabel(entry.unit)} · 已保存到当前 Draft
+                </li>)}</ul>
+                : <p>当前没有已保存的技能数值；缺失目标按技能汇总，待有依据的候选或人工确认。</p>}
+            </section>
+            <section aria-label={`${selectedSkillInfo.label}相关命座`}>
+              <h5>明确关联的命座</h5>
+              {selectedSkillConstellations.length > 0
+                ? <ul>{selectedSkillConstellations.map((item) => <li key={item.id}>{item.id} · {item.name || "未命名"}：{item.effect}</li>)}</ul>
+                : <p>当前数据没有明确的技能—命座绑定；没有根据相似文本推断关联。</p>}
+            </section>
+            <p><strong>机制审核状态</strong>：{selectedMechanicStatus === "CURRENT"
+              ? "Typed 来源与已保存说明匹配；Runtime 仍需独立验证。"
+              : selectedMechanicStatus === "NEEDS_REVIEW"
+                ? "结构化来源待与当前说明核对。"
+                : "只有历史文本，没有可依赖的结构化来源。"}</p>
+          </section>
+          <details className="combat-readable-skill-edit" open={professionalDetailsInitiallyOpen}>
+            <summary>编辑技能说明与触发文字</summary>
           <div className="combat-authoring-skill-fields">
             <div className="combat-authoring-name-field">
               <label>技能名称<input data-diagnostic-path={`skills.${selectedSkillSlot}.name`} aria-label={`${selectedSkillInfo.label}创作名称`} value={selectedSkill.name} onChange={(event) => updateSkill(selectedSkillSlot, "name", event.target.value)} onBlur={(event) => void saveNameOnly("skill", selectedSkillSlot, event.currentTarget.value)} /></label>
@@ -3885,112 +5895,213 @@ function AuthoringDraftPanel({
               {selectedMechanicTextChanged && !confirmedMechanicTextSlots.includes(selectedSkillSlot)
                 && <small>不确认也可保存文本；数值目录会暂停复用这份旧机制，直到你更新结构化机制或确认措辞。</small>}
             </section>}
-            <section className="combat-readable-mechanics" aria-label={`${selectedSkillInfo.label}效果说明`}>
-              <h5>效果说明</h5>
-              {selectedSkill.actions.length
-                ? selectedSkill.actions.filter(Boolean).map((action, index) => <AuthoringActionSummary key={`${selectedSkillSlot}-${index}`} action={action} index={index} />)
-                : <p>尚未填写技能效果。</p>}
+          </div>
+          </details>
+          {!(selectedSkillSlot === "r" && record.draft.r_status === "NO_SKILL") && <details className="combat-professional-skill-details" open={professionalDetailsInitiallyOpen}>
+            <summary>专业详情 · Typed Mechanic、结构化动作、来源与校验</summary>
+            <section
+              className="combat-repair-actions combat-structured-mechanic-editor"
+              aria-label={`${selectedSkillInfo.label}结构化机制编辑器`}
+              data-testid="typed-mechanic-editor"
+              data-structured-slot={selectedSkillSlot}
+            >
+              <header className="combat-repair-actions-heading">
+                <div>
+                  <strong>{selectedSkillInfo.label} · 结构化规则</strong>
+                  <p>选择实际动作、时机和引用。保存后会建立 Typed 来源；这不会编译或验证 Runtime。</p>
+                  {run.stage_status.skill_mechanics === "SUCCEEDED"
+                    && record.draft.run_id === run.run_id
+                    && (selectedSkill.typed_mechanic || stageBPreviewSlots.includes(selectedSkillSlot))
+                    && <small role="status">AI 已预填结构化候选。请核对原始技能说明与下方 Typed 字段；预填不代表创作定稿或 Runtime 已验证。</small>}
+                </div>
+                <div className="combat-mechanic-ai-completion" aria-label={`${selectedSkillInfo.label} AI 结构化补全`}>
+                  <button className="button-secondary" type="button" disabled={busy || !providerReady || dirty.current} onClick={() => void proposeMechanicRecovery({
+                    sourceId: `skills.${selectedSkillSlot}`,
+                    ...(selectedSkill.typed_mechanic ? {fields: ["all"]} : {}),
+                  })}>AI 补全结构化字段</button>
+                  <select aria-label="选择要重新生成的结构化字段" value={selectedMechanicAiField} disabled={busy || !providerReady || dirty.current || !selectedSkill.typed_mechanic} onChange={(event) => setSelectedMechanicAiField(event.target.value as typeof selectedMechanicAiField)}>
+                    <option value="role_in_loop">仅循环职责</option>
+                    <option value="description">仅 Typed 技能说明</option>
+                    <option value="actions">仅机制动作</option>
+                  </select>
+                  <button className="button-ghost" type="button" disabled={busy || !providerReady || dirty.current || !selectedSkill.typed_mechanic} onClick={() => void proposeMechanicRecovery({
+                    sourceId: `skills.${selectedSkillSlot}`,
+                    fields: [selectedMechanicAiField],
+                  })}>仅重生成所选字段</button>
+                  {!providerReady && <small>模型未配置；手动结构化编辑仍可用。</small>}
+                  {dirty.current && <small>存在未保存修改；先保存后再请求补全。</small>}
+                  {!selectedSkill.typed_mechanic && <small>当前没有可保留的 Typed 字段；请用上方按钮补全整项结构。</small>}
+                </div>
+                {stageBPreviewSlots.length > 0 && <label className="combat-structured-mechanic-confirm combat-stage-b-preview-confirm">
+                  <input
+                    type="checkbox"
+                    aria-label="确认全部 AI 预填技能机制"
+                    checked={stageBPreviewSlots.every((slot) => confirmedStructuredMechanicSlots.includes(slot))}
+                    onChange={(event) => setConfirmedStructuredMechanicSlots((current) => event.target.checked
+                      ? [...new Set([...current, ...stageBPreviewSlots])]
+                      : current.filter((slot) => !stageBPreviewSlots.includes(slot)))}
+                  />我已逐项检查全部 AI 预填技能机制与技能说明一致
+                </label>}
+                <button className="button-secondary" type="button" disabled={busy || selectedMechanicActions.length >= 4} onClick={() => addStructuredAction(selectedSkillSlot)}>添加机制动作</button>
+              </header>
+              <div className="combat-repair-grid">
+                <label className="skill-field"><span>输入方式</span><select data-diagnostic-path={`skills.${selectedSkillSlot}.typed_mechanic.input_type`} value={typeof selectedMechanicDraft.input_type === "string" ? selectedMechanicDraft.input_type : ""} onChange={(event) => updateStructuredMechanic(selectedSkillSlot, {input_type: event.target.value || null})}>
+                  <option value="">请选择</option>{STRUCTURED_INPUT_OPTIONS.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+                </select></label>
+                <label className="skill-field"><span>技能循环职责</span><select data-diagnostic-path={`skills.${selectedSkillSlot}.typed_mechanic.role_in_loop`} value={typeof selectedMechanicDraft.role_in_loop === "string" ? selectedMechanicDraft.role_in_loop : ""} onChange={(event) => updateStructuredMechanic(selectedSkillSlot, {role_in_loop: event.target.value || null})}>
+                  <option value="">请选择</option>{STRUCTURED_ROLE_OPTIONS.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+                </select></label>
+                {(selectedSkillSlot === "e" || selectedSkillSlot === "q") && <label className="skill-field"><span>使用消耗方式</span><select data-diagnostic-path={`skills.${selectedSkillSlot}.typed_mechanic.activation_cost_mode`} value={typeof selectedMechanicDraft.activation_cost_mode === "string" ? selectedMechanicDraft.activation_cost_mode : ""} onChange={(event) => updateStructuredActivationCost(selectedSkillSlot, event.target.value)}>
+                  <option value="">请选择</option><option value="COOLDOWN">冷却时间</option><option value="CHARGES">使用次数</option><option value="RESOURCE">消耗资源</option><option value="FREE">无额外消耗</option>
+                </select></label>}
+                <label className="skill-field"><span>Typed 技能说明（不超过 120 字）</span><textarea data-diagnostic-path={`skills.${selectedSkillSlot}.typed_mechanic.description`} maxLength={120} value={typeof selectedMechanicDraft.description === "string" ? selectedMechanicDraft.description : ""} onChange={(event) => updateStructuredMechanic(selectedSkillSlot, {description: event.target.value})} /></label>
+                <label className="skill-field"><span>结构化触发条件（不超过 64 字）</span><input data-diagnostic-path={`skills.${selectedSkillSlot}.typed_mechanic.trigger`} maxLength={64} value={typeof selectedMechanicDraft.trigger === "string" ? selectedMechanicDraft.trigger : ""} onChange={(event) => updateStructuredMechanic(selectedSkillSlot, {trigger: event.target.value})} /></label>
+              </div>
+              <fieldset className="combat-structured-numeric-fields">
+                <legend>该技能需要的数值参数</legend>
+                {["cooldown_seconds", "charges", "action_time_seconds"].map((field) => {
+                  const forced = (selectedSkillSlot === "e" || selectedSkillSlot === "q")
+                    && ((field === "cooldown_seconds" && selectedMechanicDraft.activation_cost_mode === "COOLDOWN")
+                      || (field === "charges" && selectedMechanicDraft.activation_cost_mode === "CHARGES"));
+                  return <label key={field}><input type="checkbox" checked={selectedMechanicNumericFields.includes(field) || forced} disabled={busy || forced} onChange={(event) => updateStructuredMechanic(selectedSkillSlot, {
+                    numeric_fields: event.target.checked
+                      ? [...new Set([...selectedMechanicNumericFields, field])]
+                      : selectedMechanicNumericFields.filter((item) => item !== field),
+                  })} />{{cooldown_seconds: "冷却秒数", charges: "使用次数", action_time_seconds: "动作时间秒数"}[field]}</label>;
+                })}
+                <small>具体数值在数值阶段填写；这里仅确认该技能需要哪些参数。资源增减量和计时状态持续时间也会作为独立数值目标出现。</small>
+              </fieldset>
+              {selectedMechanicActions.map((action, index) => {
+                const path = `skills.${selectedSkillSlot}.typed_mechanic.actions[${index}]`;
+                const kind = typeof action.kind === "string" ? action.kind : "";
+                const eventOptions = structuredEventsForAction(record, selectedSkillSlot, action);
+                const actionResources = sourceResourceOptions.filter((resource) => {
+                  const permitted = kind === "resource_gain" ? resource.gained_by_slots : resource.spent_by_slots;
+                  return Array.isArray(permitted) && permitted.includes(selectedSkillSlot);
+                });
+                return <article className="combat-repair-action" key={`${selectedSkillSlot}-typed-action-${index}`} data-diagnostic-slot={selectedSkillSlot} data-diagnostic-path={path}>
+                  <h5>机制动作 {index + 1}</h5>
+                  <div className="combat-repair-grid">
+                    <label className="skill-field"><span>机制类型</span><select data-diagnostic-path={`${path}.kind`} value={kind} onChange={(event) => changeStructuredActionKind(selectedSkillSlot, index, event.target.value)}>
+                      <option value="">请选择动作</option>{STRUCTURED_ACTION_OPTIONS.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
+                    </select></label>
+                    <label className="skill-field"><span>触发事件</span><select data-diagnostic-path={`${path}.machine_event`} value={typeof action.machine_event === "string" ? action.machine_event : ""} onChange={(event) => updateStructuredAction(selectedSkillSlot, index, {machine_event: event.target.value})}>
+                      <option value="">暂不绑定事件 · 保留为 Runtime GAP</option>{eventOptions.map((event) => <option key={event} value={event}>{STRUCTURED_EVENT_LABELS[event] ?? event}</option>)}
+                    </select>{eventOptions.length === 0 && kind && <small>此动作在当前技能槽没有可执行事件组合；保存后会保留设计并显示 Runtime GAP。</small>}</label>
+                    <label className="skill-field"><span>作用对象</span><select data-diagnostic-path={`${path}.target`} value={typeof action.target === "string" ? action.target : ""} onChange={(event) => updateStructuredAction(selectedSkillSlot, index, {target: event.target.value})}>
+                      <option value="">请选择作用对象</option>{STRUCTURED_TARGET_OPTIONS.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+                    </select></label>
+                    <label className="skill-field"><span>触发条件（不超过 64 字）</span><input data-diagnostic-path={`${path}.trigger_text`} maxLength={64} value={typeof action.trigger_text === "string" ? action.trigger_text : ""} onChange={(event) => updateStructuredAction(selectedSkillSlot, index, {trigger_text: event.target.value})} /></label>
+                    <label className="skill-field"><span>效果补充说明（可选）</span><input data-diagnostic-path={`${path}.detail`} maxLength={64} value={typeof action.detail === "string" ? action.detail : ""} onChange={(event) => updateStructuredAction(selectedSkillSlot, index, {detail: event.target.value})} /></label>
+                    {["damage", "heal", "shield"].includes(kind) && <label className="skill-field"><span>数值单位</span><select data-diagnostic-path={`${path}.unit`} value={typeof action.unit === "string" ? action.unit : "percent_atk"} onChange={(event) => updateStructuredAction(selectedSkillSlot, index, {unit: event.target.value})}>
+                      <option value="percent_atk">攻击力百分比</option><option value="flat">固定数值</option>
+                    </select></label>}
+                    {["resource_gain", "resource_spend"].includes(kind) && <label className="skill-field"><span>{kind === "resource_gain" ? "获取的资源" : "消耗的资源"}</span><select data-diagnostic-path={`${path}.reference_id`} value={typeof action.reference_id === "string" ? action.reference_id : ""} onChange={(event) => updateStructuredAction(selectedSkillSlot, index, {reference_id: event.target.value})}>
+                      <option value="">请选择 Stage A 已授权资源</option>{actionResources.map((resource) => <option key={String(resource.resource_id)} value={String(resource.resource_id)}>{String(resource.name ?? resource.resource_id)}{resource.purpose ? ` · ${String(resource.purpose)}` : ""}</option>)}
+                    </select>{actionResources.length === 0 && <small>角色核心构思没有授权此技能槽获取或消耗资源；需要调整 Stage A 设计决定。</small>}</label>}
+                    {["state_apply", "state_consume", "state_clear"].includes(kind) && <>
+                      <label className="skill-field"><span>关联状态</span><select data-diagnostic-path={`${path}.reference_id`} value={typeof action.reference_id === "string" ? action.reference_id : ""} onChange={(event) => updateStructuredAction(selectedSkillSlot, index, {reference_id: event.target.value})}>
+                        <option value="">请选择已确认状态</option>{structuredStateOptions.map((row, stateIndex) => <option key={String(row.state.state_id)} value={String(row.state.state_id)}>{String(row.state.name || `状态 ${stateIndex + 1}`)}</option>)}
+                      </select>{structuredStateOptions.length === 0 && <small>先在下方状态来源编辑器中确认状态名称、用途和生命周期。</small>}</label>
+                      <label className="skill-field"><span>状态变化</span><select data-diagnostic-path={`${path}.state_operation`} value={typeof action.state_operation === "string" ? action.state_operation : ""} onChange={(event) => updateStructuredAction(selectedSkillSlot, index, {state_operation: event.target.value})}>
+                        <option value="">请选择状态变化</option>{(kind === "state_apply"
+                          ? ["create", "create_if_marked_target_exists", "create_after_direct_hit", "create_after_legal_hit"]
+                          : kind === "state_consume" ? ["consume_on_direct_hit", "consume_then_refresh"] : ["clear"]
+                        ).map((operation) => <option key={operation} value={operation}>{STRUCTURED_OPERATION_LABELS[operation]}</option>)}
+                      </select></label>
+                    </>}
+                  </div>
+                  <button className="button-secondary" type="button" disabled={busy} onClick={() => removeStructuredAction(selectedSkillSlot, index)}>删除该动作</button>
+                </article>;
+              })}
+              {structuredMechanicSlots.includes(selectedSkillSlot) && <label className="combat-structured-mechanic-confirm">
+                <input type="checkbox" aria-label={`确认${selectedSkillInfo.label}结构化机制来源`} checked={confirmedStructuredMechanicSlots.includes(selectedSkillSlot)} onChange={(event) => setConfirmedStructuredMechanicSlots((current) => event.target.checked
+                  ? [...new Set([...current, selectedSkillSlot])]
+                  : current.filter((slot) => slot !== selectedSkillSlot))} />
+                我已核对原有动作说明，并确认下方结构化动作符合本设计
+              </label>}
+              {selectedMechanicActions.length === 0 && <p>尚无结构化动作；选择“添加机制动作”后明确填写类型和条件。</p>}
+              {Array.isArray(selectedMechanicDraft.modes) && selectedMechanicDraft.modes.length > 0 && <details className="combat-authoring-advanced">
+                <summary>已有 {selectedMechanicDraft.modes.length} 个模式（保留现有规则）</summary>
+                <p>当前表单不修改模式分支；已保存的模式动作会原样保留在 Typed IR 中。</p>
+              </details>}
             </section>
-            <details className="combat-authoring-advanced combat-technical-editor">
-              <summary>编辑机制字段（技术详情）</summary>
-              <label>每行一条机制字段<textarea data-diagnostic-path={`skills.${selectedSkillSlot}.actions`} aria-label={`${selectedSkillInfo.label}创作动作`} value={selectedSkill.actions.join("\n")} onChange={(event) => updateSkill(selectedSkillSlot, "actions", event.target.value)} /></label>
-            </details>
+          </details>}
             <div className="combat-authoring-skill-actions">
               <button className="button-secondary" type="button" disabled={busy} onClick={() => void proposeSkill(selectedSkillSlot)}>{selectedSkillSlot === "r" && (record.draft.r_status === "NO_SKILL" || !selectedSkill.actions.length) ? "AI 创建此技能" : "AI 修改此技能"}</button>
               <AIReviewFeedback feedback={reviewNavigation.feedback} source={`skill:${selectedSkillSlot}`} />
               {selectedSkillSlot === "r" && <button className="button-ghost" type="button" disabled={busy} onClick={() => {
                 dirty.current = true;
-                if (!reportedDirty.current) {
-                  reportedDirty.current = true;
-                  onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
-                }
                 const skills = {...record.draft.skills};
                 const enabling = record.draft.r_status === "NO_SKILL";
                 if (!enabling) delete skills.r;
                 setRecord({...record, draft: {...record.draft, skills, r_status: enabling ? "UNKNOWN" : "NO_SKILL"}});
               }}>{record.draft.r_status === "NO_SKILL" ? "启用 R 技能槽" : "标记为未配置"}</button>}
             </div>
-          </div>
           <RecentAuthoringChangeNotice change={run.recent_authoring_change as RecentAuthoringChange} slot={selectedSkillSlot} />
+          {activeProductStep === "skills" && <section className="combat-repair-section combat-structured-state-editor" aria-label="状态与资源结构化来源" data-testid="structured-state-editor" data-diagnostic-path="typed_states">
+            <header><p className="section-label">状态和资源来源</p><h4>确认真实结构</h4><p>逐条选择现有角色资源，或填写状态名称、用途和生命周期。旧文本不会自动转成规则。</p></header>
+            {stageBPreviewStateSourceIndexes.length > 0 && <label className="combat-structured-mechanic-confirm combat-stage-b-preview-confirm">
+              <input
+                type="checkbox"
+                aria-label="确认 AI 预填的全部状态来源"
+                checked={stageBPreviewStatesConfirmed}
+                onChange={(event) => {
+                  setStageBPreviewStatesConfirmed(event.target.checked);
+                  if (event.target.checked) setStructuredStatesEdited(true);
+                  dirty.current = true;
+                }}
+              />我已检查 AI 预填的全部 Typed State 与对应历史来源一致
+            </label>}
+            {structuredStateRows.map((row, rowIndex) => {
+              const originalSourceText = row.sourceIndex === null ? null : record.draft.states[row.sourceIndex];
+              const sourceLabel = row.sourceIndex === null
+                ? `新状态 ${rowIndex + 1}`
+                : originalSourceText
+                  ? `历史机制原文「${historicalSourceExcerpt(originalSourceText)}」`
+                  : `历史机制来源 ${row.sourceIndex + 1} · 原文不可读`;
+              const stateId = typeof row.state.state_id === "string" ? row.state.state_id : "";
+              const lifecycle = typeof row.state.lifecycle === "string" ? row.state.lifecycle : "";
+              const savedDuration = record.draft.numeric?.values.find((item) => item.authoring_id === "state_" + stateId + "_duration_seconds");
+              return <article className="combat-repair-action combat-structured-state-row" key={(row.sourceIndex ?? "new") + ":" + rowIndex} data-state-source-index={row.sourceIndex === null ? undefined : row.sourceIndex} data-diagnostic-path={row.sourceIndex === null ? "typed_states.new." + rowIndex : "states." + row.sourceIndex}>
+                <h5>{sourceLabel}</h5>
+                {row.sourceIndex !== null && <details><summary>查看原始历史说明</summary><p>{record.draft.states[row.sourceIndex] ?? "原说明已经不存在。"}</p></details>}
+                <label className="skill-field"><span>这条来源是什么</span><select data-diagnostic-path={row.sourceIndex === null ? "typed_states.new." + rowIndex + ".kind" : "states." + row.sourceIndex + ".kind"} value={row.kind} onChange={(event) => {
+                  const kind = event.target.value as StructuredStateRow["kind"];
+                  const stateIdForRow = typeof row.state.state_id === "string" && row.state.state_id ? row.state.state_id : nextStructuredStateId(record.draft, structuredStateRows);
+                  updateStructuredStateRow(rowIndex, {kind, resourceId: kind === "RESOURCE" ? row.resourceId : "", state: kind === "STATE" ? {...row.state, state_id: stateIdForRow} : row.state});
+                }}>
+                  <option value="UNRESOLVED">请选择</option><option value="RESOURCE">角色核心构思中的资源</option><option value="STATE">战斗状态</option>
+                </select></label>
+                {row.kind === "RESOURCE" && <>
+                  <label className="skill-field"><span>对应的既有资源</span><select data-diagnostic-path={row.sourceIndex === null ? "typed_states.new." + rowIndex + ".resource_id" : "states." + row.sourceIndex + ".resource_id"} value={row.resourceId} onChange={(event) => updateStructuredStateRow(rowIndex, {resourceId: event.target.value})}>
+                    <option value="">请选择已定义资源</option>{sourceResourceOptions.map((resource) => <option key={String(resource.resource_id)} value={String(resource.resource_id)}>{String(resource.name ?? resource.resource_id)}{resource.purpose ? " · " + String(resource.purpose) : ""}</option>)}
+                  </select>{sourceResourceOptions.length === 0 && <small>当前核心构思没有可绑定资源；不能从说明文字创建资源。</small>}</label>
+                  <p role="note">资源通过技能动作获取或消耗。当前 Typed IR/Runtime 没有资源按时间过期或清空动作；文本中的 timed 不改变资源规则。</p>
+                </>}
+                {row.kind === "STATE" && <div className="combat-repair-grid">
+                  <label className="skill-field"><span>状态名称</span><input data-diagnostic-path={"typed_states." + rowIndex + ".name"} maxLength={24} value={typeof row.state.name === "string" ? row.state.name : ""} onChange={(event) => updateStructuredStateRow(rowIndex, {state: {name: event.target.value}})} /></label>
+                  <label className="skill-field"><span>状态作用</span><input data-diagnostic-path={"typed_states." + rowIndex + ".purpose"} maxLength={80} value={typeof row.state.purpose === "string" ? row.state.purpose : ""} onChange={(event) => updateStructuredStateRow(rowIndex, {state: {purpose: event.target.value}})} /></label>
+                  <label className="skill-field"><span>状态生命周期</span><select data-diagnostic-path={"typed_states." + rowIndex + ".lifecycle"} value={lifecycle} onChange={(event) => updateStructuredStateRow(rowIndex, {state: {lifecycle: event.target.value, ...(event.target.value === "event_bound" ? {} : {expires_on: ""})}})}>
+                    <option value="">请选择生命周期</option><option value="persistent">持续到被清除</option><option value="timed">持续指定秒数</option><option value="event_bound">由战斗事件结束</option>
+                  </select></label>
+                  {lifecycle === "event_bound" && <label className="skill-field"><span>结束事件</span><select data-diagnostic-path={"typed_states." + rowIndex + ".expires_on"} value={typeof row.state.expires_on === "string" ? row.state.expires_on : ""} onChange={(event) => updateStructuredStateRow(rowIndex, {state: {expires_on: event.target.value}})}>
+                    <option value="">请选择结束事件</option>{Object.entries(STRUCTURED_EVENT_LABELS).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+                  </select></label>}
+                  {lifecycle === "timed" && <label className="skill-field"><span>持续时间（秒）</span><input data-diagnostic-path={"numeric.values.state_" + stateId + "_duration_seconds"} type="number" min="0.1" step="any" value={savedDuration?.value ?? ""} onChange={(event) => updateStateDuration(stateId, (typeof row.state.name === "string" && row.state.name ? row.state.name : "状态") + "持续时间", event.target.value)} /></label>}
+                  <details><summary>高级信息</summary><code>{stateId || "状态标识将在保存时校验"}</code></details>
+                </div>}
+                {row.sourceIndex === null && <button className="button-secondary" type="button" disabled={busy} onClick={() => {setStructuredStateRows((current) => current.filter((_, index) => index !== rowIndex)); setStructuredStatesEdited(true); dirty.current = true;}}>删除未保存的新状态</button>}
+              </article>;
+            })}
+            {structuredStateRows.length === 0 && <p>当前没有历史状态条目；可添加由你明确设计的新状态。</p>}
+            <button className="button-secondary" type="button" disabled={busy || structuredStateRows.length >= 6} onClick={addStructuredStateRow}>添加结构化状态</button>
+            {record.draft.mechanism_gap && <p role="status">历史机制缺口仍保留；填写状态不会自动创建 Generic Mechanic Program，也不会标记 Runtime 已验证。</p>}
+            <details className="combat-authoring-advanced"><summary>补充设计说明（可选）</summary><label>机制补充说明<textarea aria-label="可选机制补充说明" value={record.draft.mechanism_notes.join("\n")} onChange={(event) => {dirty.current = true; setRecord({...record, draft: {...record.draft, mechanism_notes: event.target.value.split("\n")}});}} /></label></details>
+            <button className="button-primary" type="button" disabled={busy || !dirty.current} onClick={() => void save()}>{busy ? "正在保存…" : "保存结构化规则并重新检查"}</button>
+          </section>}
         </section>
       </section>}
-      {activeProductStep === "skills" && <details className="combat-authoring-advanced" ref={mechanismDetailsRef}>
-        <summary>机制说明与设计边界</summary>
-        <small>点击局部技能 AI 设计最多请求当前模型两次（初次生成及一次自动纠错），可能产生费用；数值提案请求一次。提案需你接受，不会自动替换草稿。</small>
-      {record && issueStateIndex !== undefined && <section className="combat-state-issue-editor" aria-label={`${issueStateName}机制规则编辑`} data-testid={`numeric-state-issue-${issueStateIndex}`} data-state-index={issueStateIndex}>
-        <header>
-          <p className="section-label">正在处理数值阻断</p>
-          <h4>{issueStateName} · 机制规则</h4>
-          <p>修改会写入本草稿的“状态与时效”来源；保存后数值审核会返回当前任务，可免费重新验证。</p>
-        </header>
-        <p><strong>当前规则：</strong>{issueStateDeclaration || "尚未填写"}</p>
-        {issueStateIsResource ? <>
-          <p>该条规则引用了已声明的 Resource。资源获得和消耗本身不意味着它会随时间过期。</p>
-          <label>{issueStateName}是否随时间过期
-            <select ref={stateExpiryDecisionRef} aria-label={`${issueStateName}是否随时间过期`} value={resourceExpiryDecision === "UNCONFIRMED" ? "" : resourceExpiryDecision}
-              onChange={(event) => {
-                if (event.target.value === "NO_EXPIRY" || event.target.value === "EXPIRES") {
-                  setResourceExpiry(issueStateIndex, event.target.value);
-                }
-              }}>
-              <option value="">请确认真实规则</option>
-              <option value="NO_EXPIRY">不会随时间过期</option>
-              <option value="EXPIRES">会过期</option>
-            </select>
-          </label>
-          <label>资源用途与规则说明<textarea ref={stateIssueDescriptionRef} aria-label={`${issueStateName}资源规则说明`} value={stateDeclarationDescription(issueStateDeclaration)} onChange={(event) => updateStateRuleDescription(issueStateIndex, event.target.value)} /></label>
-          {resourceExpiryDecision === "EXPIRES" && <>
-            <label>过期条件（必填）<textarea ref={stateExpiryConditionRef} aria-label={`${issueStateName}过期条件`} value={stateExpiryCondition(issueStateDeclaration)} onChange={(event) => updateResourceExpiryCondition(issueStateIndex, event.target.value)} placeholder="写明什么条件使资源过期；不要只写“定时”。" /></label>
-            <p role="note">当前 Resource/Runtime 只表达获取、消耗和容量，没有资源按时间过期的执行语义。填写条件会保留设计并让 Validator 明确报告该能力缺口，不会伪装为已通过。</p>
-          </>}
-        </> : <>
-          <p>该光环由一个具体的状态创建动作建立。选择实际来源后，Validator 会用此状态 ID 关联创建动作和持续时间参数。</p>
-          <label>状态创建来源
-            <select ref={stateIssueSourceRef} aria-label={`${issueStateName}状态创建来源`} value={issueStateId ?? ""} onChange={(event) => {
-              const selected = event.target.value;
-              if (selected) bindStateDeclarationToCreator(issueStateIndex, selected);
-            }}>
-              <option value="">请选择已保存的状态创建动作</option>
-              {issueStateId && !issueStateSourceOptions.some((source) => source.stateId === issueStateId) && <option value={issueStateId}>当前已保存 ID：{issueStateId}</option>}
-              {issueStateSourceOptions.map((source) => <option key={source.stateId} value={source.stateId}>{source.stateId} · {source.skillSlot.toUpperCase()} · {source.target}</option>)}
-            </select>
-          </label>
-          {issueStateCreatorSources.length > 0
-            ? <ul aria-label={`${issueStateName}实际创建动作`}>{issueStateCreatorSources.map((source, index) => <li key={`${source.skillSlot}:${index}`}>{SLOTS.find((slot) => slot.id === source.skillSlot)?.label ?? source.skillSlot}：{source.action}</li>)}</ul>
-            : <p role="status">当前尚未绑定创建动作。可选 ID 来自已保存的 state_apply 动作；没有候选时不会把描述文本当成创建证据。</p>}
-          <label>状态名称<input aria-label="待处理状态名称" value={issueStateName} onChange={(event) => updateStateDeclarationName(issueStateIndex, event.target.value)} /></label>
-          <label>光环效果与结束说明<textarea ref={stateIssueDescriptionRef} aria-label={`${issueStateName}状态规则说明`} value={stateDeclarationDescription(issueStateDeclaration)} onChange={(event) => updateStateRuleDescription(issueStateIndex, event.target.value)} /></label>
-          <p role="note">当前可由此规则与 NumericTargetIR 表达的结束方式：持续设定秒数后结束。event-bound 结束需要明确的受支持机器事件；此编辑器不把自由文本冒充事件引用。</p>
-          <label>持续时间（秒）<input ref={stateDurationRef} aria-label={`${issueStateName}持续时间秒`} type="number" min="0.1" step="any"
-            disabled={!issueStateId}
-            value={issueStateDuration?.value ?? ""}
-            onChange={(event) => issueStateId && updateStateDuration(issueStateId, `${issueStateName}持续时间`, event.target.value)} /></label>
-        </>}
-        <button className="button-primary" type="button" disabled={busy || (issueStateIsResource
-          ? resourceExpiryDecision === "UNCONFIRMED" || (resourceExpiryDecision === "EXPIRES" && !stateExpiryCondition(issueStateDeclaration))
-          : !issueStateId || !issueStateName.trim() || (issueStateDuration ? !Number.isFinite(Number(issueStateDuration.value)) || Number(issueStateDuration.value) <= 0 || issueStateDuration.unit !== "seconds" : true))}
-          onClick={() => void save()}>{busy ? "正在保存…" : "保存规则并返回数值审核"}</button>
-      </section>}
-      <label>机制说明（每行一项）<textarea aria-label="创作机制说明" value={record.draft.mechanism_notes.join("\n")} onChange={(event) => {
-        dirty.current = true;
-        if (!reportedDirty.current) {
-          reportedDirty.current = true;
-          onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
-        }
-        setRecord({...record, draft: {...record.draft, mechanism_notes: event.target.value.split("\n")}});
-      }} /></label>
-      <label>状态与时效说明（每行一项）<textarea ref={stateDescriptionsRef} data-diagnostic-path="states" aria-label="创作状态说明" value={record.draft.states.join("\n")} onChange={(event) => {
-        dirty.current = true;
-        if (!reportedDirty.current) {
-          reportedDirty.current = true;
-          onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
-        }
-        setConfirmStatesAsWording(false);
-        setRecord({...record, draft: {...record.draft, states: event.target.value.split("\n")}});
-      }} /></label>
-      {record.draft.typed_states && <label><input type="checkbox" checked={confirmStatesAsWording} disabled={JSON.stringify(record.draft.states) === JSON.stringify(baseDraft.current?.states ?? record.draft.states)} onChange={(event) => setConfirmStatesAsWording(event.target.checked)} />确认状态文本仅为措辞调整，保留已保存的 Typed State</label>}
-      {record.draft.mechanism_gap && <p>机制缺口：原响应包含尚未恢复的内部规则；原始内容保存在加密工件中，尚未验证。</p>}
-      </details>}
       {proposal && activeProductStep === "skills" && proposal.slot === selectedSkillSlot && <section className="combat-authoring-proposal" data-ai-review-key={`skill:${proposal.attempt_id ?? proposal.slot}`} aria-label={proposal.repairIssueId ? "AI 修复差异预览" : "局部 AI 提案"}>
         <h4 tabIndex={-1} data-ai-review-heading>{proposal.repairIssueId ? `${SLOTS.find((slot) => slot.id === proposal.slot)?.label} · 修复建议差异` : `${SLOTS.find((slot) => slot.id === proposal.slot)?.label} 的局部提案`}</h4>
         {proposal.repairIssueId && <div className="combat-repair-plan">
@@ -4205,7 +6316,7 @@ function AuthoringDraftPanel({
           <button
             className="button-primary combat-numeric-generate-primary"
             type="button"
-            disabled={numericBlockers.length > 0}
+            disabled={numericBlockers.length > 0 || generationBlocked}
             onClick={() => onStartNumericGeneration(hasSavedNumericValues)}
           >
             {busy ? "正在生成数值方案…" : hasSavedNumericValues ? "AI 重新设计数值方案" : "AI 生成完整数值方案"}
@@ -4259,19 +6370,11 @@ function AuthoringDraftPanel({
                       : "当前没有该等级的已展开成长值"}</p>
               <label>基础数值<input aria-label={`数值 ${selectedNumericEntry.label}`} data-diagnostic-path={`numeric.values.${selectedNumericEntry.authoring_id}.value`} value={selectedNumericEntry.value} onChange={(event) => {
                 dirty.current = true;
-                if (!reportedDirty.current) {
-                  reportedDirty.current = true;
-                  onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
-                }
                 const numeric = record.draft.numeric ?? currentNumeric;
                 setRecord({...record, draft: {...record.draft, numeric: {...numeric, values: numeric.values.map((item) => item.authoring_id === selectedNumericEntry.authoring_id ? {...item, value: event.target.value} : item)}}});
               }} /></label>
               {(["level_12", "level_15"] as const).map((field) => <label key={field}>{field === "level_12" ? "12 级锚点" : "15 级锚点"}<input aria-label={`${selectedNumericEntry.label} ${field === "level_12" ? "12级" : "15级"}`} data-diagnostic-path={`numeric.values.${selectedNumericEntry.authoring_id}.${field}`} value={selectedNumericEntry[field] ?? ""} onChange={(event) => {
                 dirty.current = true;
-                if (!reportedDirty.current) {
-                  reportedDirty.current = true;
-                  onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
-                }
                 const numeric = record.draft.numeric ?? currentNumeric;
                 setRecord({...record, draft: {...record.draft, numeric: {...numeric, values: numeric.values.map((item) => item.authoring_id === selectedNumericEntry.authoring_id ? {...item, [field]: event.target.value || null} : item)}}});
               }} /></label>)}
@@ -4286,10 +6389,6 @@ function AuthoringDraftPanel({
           <div className="combat-stage-c-fields">
             {Object.entries(asRecord(record.draft.stage_c_proposal.values) ?? {}).map(([key, value], index) => <label key={key}>{numericLabel(key, index)}<input aria-label={`已保存数值 ${numericLabel(key, index)}`} data-diagnostic-path={`numeric.values.${key}`} value={String(value)} onChange={(event) => {
               dirty.current = true;
-              if (!reportedDirty.current) {
-                reportedDirty.current = true;
-                onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
-              }
               const stageC = record.draft.stage_c_proposal!;
               setRecord({...record, draft: {...record.draft, stage_c_proposal: {...stageC, values: {...asRecord(stageC.values), [key]: event.target.value}}}});
             }} /></label>)}
@@ -4312,10 +6411,6 @@ function AuthoringDraftPanel({
           <summary>输出循环与数值高级内容</summary>
           {record.draft.numeric && <label className="combat-authoring-rotations">输出循环（每行一项）<textarea aria-label="数值输出循环" value={record.draft.numeric.rotations.join("\n")} onChange={(event) => {
             dirty.current = true;
-            if (!reportedDirty.current) {
-              reportedDirty.current = true;
-              onDraftStatus("STALE", "当前创作草稿已修改；原生成诊断仍保留为历史，尚未重新校验这份草稿。");
-            }
             setRecord({...record, draft: {...record.draft, numeric: {...record.draft.numeric!, rotations: event.target.value.split("\n")}}});
           }} /></label>}
         </details>
@@ -4582,7 +6677,7 @@ function AuthoringDraftPanel({
       }}>保存并继续 AI 设计</button>
       <button className="button-secondary" type="button" disabled={busy} onClick={() => setPendingSkillRequest(null)}>取消 AI 请求，保留编辑</button>
     </div>}
-    {skillProposalErrors.length > 0 && <details><summary>查看技能提案错误字段</summary><ul>{skillProposalErrors.map((error, index) => <li key={index}>{error.field_path} · {error.rule_code}：{error.message}</li>)}</ul></details>}
+    {skillProposalErrors.length > 0 && <details><summary>查看技能提案错误字段</summary><ul>{skillProposalErrors.map((error, index) => <li key={index}>{error.field_path} · {error.rule_code}：{presentCombatDiagnosticMessage(error.message, error.rule_code)}</li>)}</ul></details>}
   </section>;
 }
 
@@ -4598,10 +6693,17 @@ function FormalCombatDesignView({kit}: {kit: CombatSkillKitV2}) {
   );
   return <section className="combat-canon-formal-design" aria-label="正式战斗设计内容" data-testid="formal-combat-design">
     <header>
-      <div><p className="section-label">正式战斗设计 · v{design.content_version}</p><h5>{kit.display_name} · 已写入 Canon</h5></div>
-      <small>角色 ID：{kit.character_id}</small>
+      <div><p className="section-label">正式战斗设计</p><h5>{kit.display_name} · 已写入 Canon</h5></div>
+      <details>
+        <summary>高级信息</summary>
+        <dl>
+          <dt>角色 ID</dt><dd>{kit.character_id}</dd>
+          <dt>设计版本</dt><dd>{design.content_version}</dd>
+          <dt>来源创作修订</dt><dd>{design.source_authoring_revision}</dd>
+        </dl>
+      </details>
     </header>
-    <p>来源草稿修订 {design.source_authoring_revision} · {new Date(design.finalized_at).toLocaleString()}</p>
+    <p>来源：Studio 内创作定稿 · {new Date(design.finalized_at).toLocaleString()}</p>
     <p>{design.runtime_validation_status === "GAPS_UNVERIFIED" || design.mechanism_gap
       ? "机制 GAP 保持未验证；本次定稿没有把 GAP 标成 Runtime PASS。"
       : "Runtime 机制验证尚未运行。"}</p>
@@ -4616,8 +6718,11 @@ function FormalCombatDesignView({kit}: {kit: CombatSkillKitV2}) {
           <strong>{typeof skill?.name === "string" ? skill.name : optionalR ? "未配置" : kit.skills[id].name ?? "待补充"}</strong>
           {typeof skill?.description === "string" && <p>{skill.description}</p>}
           {typeof skill?.trigger === "string" && <small>触发：{skill.trigger}</small>}
-          {actions.length > 0 && <ul>{actions.map((action, index) => <li key={`${id}-${index}`}>{action}</li>)}</ul>}
-          {design.skill_ids[id] && <small>稳定 ID：{design.skill_ids[id]}</small>}
+          {actions.length > 0 && <ul>{actions.map((action, index) => <li key={`${id}-${index}`}><AuthoringActionSummary action={action} index={index} /></li>)}</ul>}
+          {design.skill_ids[id] && <details>
+            <summary>高级信息</summary>
+            <small>技能 ID：{design.skill_ids[id]}</small>
+          </details>}
         </article>;
       })}</div>
     </section>
@@ -4634,7 +6739,7 @@ function FormalCombatDesignView({kit}: {kit: CombatSkillKitV2}) {
       {values.map((value, index) => {
         const item = asRecord(value);
         if (!item) return null;
-        const label = String(item.label ?? item.authoring_id ?? `数值 ${index + 1}`);
+        const label = String(item.label ?? `数值参数 ${index + 1}`);
         const unit = String(item.unit ?? "");
         const levels = Array.isArray(item.level_values) ? item.level_values : [];
         return <details key={String(item.authoring_id ?? index)}>
@@ -4680,12 +6785,10 @@ function AuthoringReviewPanel({
   onOpenRuntimeDraft?: (draftId: string) => void;
   onContinueEditing: () => void;
 }) {
-  const runtimeGapAcceptanceKey = `${record.draft_id}:${record.revision}:${record.runtime_gap_digest ?? ""}`;
   const [acceptedRuntimeGapKey, setAcceptedRuntimeGapKey] = useState<string | null>(null);
-  const acceptRuntimeGaps = acceptedRuntimeGapKey === runtimeGapAcceptanceKey;
-  const setAcceptRuntimeGaps = (accepted: boolean) => {
-    setAcceptedRuntimeGapKey(accepted ? runtimeGapAcceptanceKey : null);
-  };
+  const runtimeGapKey = `${record.revision}:${record.runtime_gap_digest ?? ""}`;
+  const acceptRuntimeGaps = acceptedRuntimeGapKey === runtimeGapKey;
+  const setAcceptRuntimeGaps = (accepted: boolean) => setAcceptedRuntimeGapKey(accepted ? runtimeGapKey : null);
   const complete = record.validation.status === "PASSED"
     && !authoringNeedsConstellations(record)
     && !authoringNeedsNumericValues(record);
@@ -4711,22 +6814,41 @@ function AuthoringReviewPanel({
     </header>
     {finalized && <section className="combat-canon-finalized-banner" aria-label="创作定稿与 Runtime 状态">
       <p role="status"><strong>创作设计已在 Studio 内定稿并保存在 Authoring Draft</strong></p>
-      <p>设计 v{record.draft.finalization?.content_version ?? "—"} · 设计 ID {record.draft.finalization?.design_id ?? "—"} · 草稿修订 {record.revision}</p>
       <p>Runtime 状态：{runtimeStatusLabel(record.runtime_status)}。</p>
       <p aria-label="Canon 发布状态">{canonPublicationLabel(record.canon_publication_status)}</p>
+      <details>
+        <summary>定稿技术详情</summary>
+        <dl>
+          <dt>设计版本</dt><dd>{record.draft.finalization?.content_version ?? "—"}</dd>
+          <dt>设计 ID</dt><dd>{record.draft.finalization?.design_id ?? "—"}</dd>
+          <dt>草稿修订</dt><dd>{record.revision}</dd>
+        </dl>
+      </details>
       {record.runtime_gaps && record.runtime_gaps.length > 0 && <details>
         <summary>已接受的 Runtime 缺口（{record.runtime_gaps.length}）</summary>
-        <ul>{record.runtime_gaps.map((gap) => <li key={`${gap.rule_code}:${gap.field_path}`}>{gap.message}</li>)}</ul>
+        <RuntimeGapList gaps={record.runtime_gaps} />
       </details>}
-      <div className="combat-review-actions">
+      <details className="combat-runtime-advanced-actions">
+        <summary>高级操作 · Runtime 候选</summary>
+        <p>Runtime 候选与已定稿创作分开管理。编译、实际验证和 Canon 写回是独立步骤。</p>
+        <div className="combat-review-actions">
         <button className="button-primary" type="button" disabled={busy || unsavedChanges} onClick={onCompileRuntime}>
           {record.runtime_candidate ? "重新编译 Runtime 候选" : "编译为 Runtime 候选"}
         </button>
         {record.runtime_candidate && <button className="button-secondary" type="button" disabled={!onOpenRuntimeDraft || busy || unsavedChanges} onClick={() => onOpenRuntimeDraft?.(record.runtime_candidate!.draft_id)}>
-          打开 Runtime 验证 · 修订 {record.runtime_candidate.revision}
+          打开 Runtime 验证
         </button>}
-      </div>
-      {record.runtime_candidate && <p role="status">Runtime 候选 {record.runtime_candidate.draft_id} · {runtimeStatusLabel(record.runtime_candidate.status)}。只有实际验证通过后才可写回 Canon。</p>}
+        </div>
+      </details>
+      {record.runtime_candidate && <p role="status">{runtimeStatusLabel(record.runtime_candidate.status)}。只有实际验证通过后才可写回 Canon。</p>}
+      {record.runtime_candidate && <details>
+        <summary>Runtime 技术详情</summary>
+        <dl>
+          <dt>Runtime 候选 ID</dt><dd>{record.runtime_candidate.draft_id}</dd>
+          <dt>候选修订</dt><dd>{record.runtime_candidate.revision}</dd>
+          <dt>来源创作修订</dt><dd>{record.runtime_candidate.source_authoring_revision ?? "未知"}</dd>
+        </dl>
+      </details>}
       {formalDesign?.authoring_design && <details className="combat-legacy-canon-design">
         <summary>查看 Canon 中保留的历史创作记录</summary>
         <p>这是旧写回路径留下的兼容记录；当前创作定稿不会再覆盖或依赖它。</p>
@@ -4782,6 +6904,7 @@ function AuthoringReviewPanel({
           {skill?.actions.length ? skill.actions.filter(Boolean).map((action, index) => <AuthoringActionSummary key={`${id}-${index}`} action={action} index={index} />) : <p>技能效果尚未填写。</p>}
         </article>;
       })}</div>
+      <SkillNamingReviewList skills={SLOTS.map(({id, label}) => ({label, name: record.draft.skills[id]?.name || null}))} />
     </section>
     <RecentAuthoringChangeNotice change={recentChange} />
     <section className="combat-review-section" aria-label="六命座作品">
@@ -4831,7 +6954,7 @@ function AuthoringReviewPanel({
     <section className="combat-review-mechanism" aria-label="机制验证状态">
       <h5>机制与验证边界</h5>
       <p>创作定稿只确认人类审核的设计内容。Runtime 需要单独编译、运行场景验证并保存可追溯证据。</p>
-      {record.runtime_gaps && record.runtime_gaps.length > 0 && <ul>{record.runtime_gaps.map((gap) => <li key={`${gap.rule_code}:${gap.field_path}`}>{gap.message}</li>)}</ul>}
+      {record.runtime_gaps && record.runtime_gaps.length > 0 && <RuntimeGapList gaps={record.runtime_gaps} />}
       {record.draft.mechanism_notes.length > 0 && <ul>{record.draft.mechanism_notes.map((note, index) => <li key={index}>{note}</li>)}</ul>}
     </section>
     {!complete && <section className="combat-review-open-issues" aria-label="尚未完成内容">
@@ -4938,6 +7061,10 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+function recordStringSet(value: unknown): Set<string> {
+  return new Set(Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : []);
+}
+
 function asSafeText(value: unknown): string | null {
   return typeof value === "string" && value.length <= 256 ? value : null;
 }
@@ -4985,10 +7112,10 @@ function AuthoringNameProposalCard({
   onEditCandidate?: (index: number, name: string) => Promise<boolean>;
   feedback?: ReviewFeedback | null;
 }) {
-  const item = proposal.proposal.items.find((entry) => entry.target_id === targetId);
   const [expandedCandidateName, setExpandedCandidateName] = useState<string | null>(null);
   const [adjusting, setAdjusting] = useState(false);
   const [manualNames, setManualNames] = useState<Record<string, string>>({});
+  const item = proposal.proposal.items.find((entry) => entry.target_id === targetId);
   if (!item) return null;
   const appliedName = proposal.applied_names[targetId];
   const sourceAttemptId = proposal.constellation_source_attempt_ids?.[targetId]
@@ -5163,8 +7290,8 @@ function mergeScopedKit(current: CombatSkillKitV2, proposed: CombatSkillKitV2, s
   }
 }
 
-function generationResult(run: CombatSkillKitGenerationRunV2): CombatSkillKitAiResult | null {
-  if (run.status !== "SUCCEEDED" || !run.final_kit) return null;
+function generationResult(run: CombatDesignerGenerationRun): CombatSkillKitAiResult | null {
+  if (run.generation_mode === "design_first" || run.status !== "SUCCEEDED" || !run.final_kit) return null;
   const audits = run.audits.filter((audit) => audit.provider_call_status !== "NOT_CALLED");
   const tokens = ["input_tokens", "output_tokens", "total_tokens"] as const;
   const usage = audits.length === 0
@@ -5189,9 +7316,21 @@ function generationResult(run: CombatSkillKitGenerationRunV2): CombatSkillKitAiR
   };
 }
 
-function generationStageLabel(stage: string): string {
+const V6_UNIFIED_GENERATION_CONTRACT = "combat_designer_v6_unified" as const;
+
+function generationStageLabel(stage: string, generationContract?: string | null): string {
+  if (generationContract === V6_UNIFIED_GENERATION_CONTRACT) {
+    if (stage === "core_concept") return "角色战斗概念";
+    if (stage === "skill_mechanics") return "完整技能机制";
+    if (stage === "initial_numeric_design") return "初始数值与 C1–C6";
+    if (stage === "numeric_constellations") return "数值校准";
+    if (stage === "compile") return "结构检查";
+    if (stage === "mechanism_validation") return "机制核验";
+    if (stage === "human_review") return "审核方案";
+  }
   if (stage === "core_concept") return "核心玩法构思";
   if (stage === "skill_mechanics") return "技能机制展开";
+  if (stage === "initial_numeric_design") return "技能初始数值与命座设计";
   if (stage === "numeric_constellations") return "数值与六命座";
   if (stage === "core_design") return "核心机制创作";
   if (stage === "numeric_detail") return "技能与命座细化";
@@ -5200,6 +7339,112 @@ function generationStageLabel(stage: string): string {
   if (stage === "human_review") return "待人工审核";
   return stage;
 }
+
+function IntegratedNumericDesignReview({
+  run,
+  design,
+  isolatedCandidate = false,
+}: {
+  run: CombatDesignerGenerationRun;
+  design: NonNullable<CombatDesignerGenerationRun["integrated_numeric_design"]>;
+  isolatedCandidate?: boolean;
+}) {
+  const initial = design.initial.proposal;
+  const calibrated = design.calibrated?.proposal ?? initial;
+  const calibratedByTarget = new Map(
+    calibrated.values.flatMap((entry) => entry.target_id ? [[entry.target_id, entry] as const] : []),
+  );
+  const changes = new Map(design.calibration_changes.map((change) => [change.target_id, change]));
+  const valueLabel = (value: string | number | undefined) => value === undefined ? "缺少" : String(value);
+  const unitLabel = (unit: string) => ({
+    percent_atk: "攻击力百分比",
+    percent_hp: "生命值百分比",
+    percent_def: "防御力百分比",
+    resource_units: "资源",
+    seconds: "秒",
+    charges: "次",
+    flat: "固定值",
+  }[unit] ?? unit);
+  const calibrationBasis = calibrated.design_basis;
+  const basisText = (key: string) => {
+    const value = calibrationBasis[key];
+    if (typeof value === "string") return value;
+    if (Array.isArray(value)) return value.filter((item): item is string => typeof item === "string").join("；");
+    return "";
+  };
+  const basisItems = [
+    ["resource_loop_assessment", "资源收支"],
+    ["output_contribution_assessment", "伤害 / 治疗 / 增益贡献"],
+    ["growth_assessment", "成长曲线"],
+    ["relative_strength_assessment", "相对强度"],
+  ] as const;
+
+  return <section className="combat-integrated-numeric-review" aria-label="技能机制与数值联合审核" data-testid="integrated-numeric-design-review">
+    <h3>技能机制、初始数值与校准</h3>
+    <p>
+      初始值随 Stage B 机制和命座一起提出；Stage C 只校准平衡值与成长。当前结果为
+      {design.status === "CALIBRATED" ? "已校准，待人工审核" : "已完成初始设计，校准尚未完成"}。
+      {isolatedCandidate ? "候选保存在生成记录中；本阶段不会写入当前作品。" : "接受完整提案后才会保存到草稿。"}
+    </p>
+    <div className="combat-integrated-numeric-table-wrap">
+      <table>
+        <thead><tr><th scope="col">技能 / 数值目标</th><th scope="col">Stage B 初始值</th><th scope="col">Stage C 校准值</th><th scope="col">单位</th></tr></thead>
+        <tbody>{initial.values.map((entry) => {
+          const targetId = entry.target_id ?? entry.authoring_id;
+          const calibratedEntry = calibratedByTarget.get(targetId);
+          const change = changes.get(targetId);
+          return <tr key={targetId}>
+            <th scope="row">{v6NumericPresentation(run, entry, initial.values.indexOf(entry)).label}</th>
+            <td>{valueLabel(entry.value)}</td>
+            <td>{valueLabel(calibratedEntry?.value)}{change && <small> · 已调整</small>}</td>
+            <td>{unitLabel(entry.unit)}</td>
+          </tr>;
+        })}</tbody>
+      </table>
+    </div>
+    {design.calibration_changes.length > 0
+      ? <div aria-label="已提出的数值调整"><h4>数值调整依据</h4><ul>
+        {design.calibration_changes.map((change) => <li key={change.target_id}>
+          {valueLabel(change.before)} → {valueLabel(change.after)}：{change.reason}（影响：{(() => {
+            const entry = initial.values.find((value) => (value.target_id ?? value.authoring_id) === change.target_id);
+            return entry ? v6NumericPresentation(run, entry, initial.values.indexOf(entry)).label : "关联数值（目标待核对）";
+          })()}）
+          <details><summary>专业详情 · 校准原始范围</summary>{change.target_id} · {change.affected_design}</details>
+        </li>)}
+      </ul></div>
+      : design.status === "CALIBRATED" && <p>Stage C 没有改动基础数值；成长配置和校验结果仍需人工审核。</p>}
+    {design.mechanism_adjustment_suggestions.length > 0 && <div role="note" aria-label="机制调整建议">
+      <h4>需要人工确认的机制调整建议</h4>
+      <ul>{design.mechanism_adjustment_suggestions.map((suggestion, index) => <li key={`${index}:${suggestion}`}>{suggestion}</li>)}</ul>
+      <p>这些建议没有应用到当前技能或数值。</p>
+    </div>}
+    <details aria-label="Stage C 校准分析">
+      <summary>Stage C 校准分析与校验限制</summary>
+      {basisItems.map(([key, label]) => basisText(key) && <p key={key}><strong>{label}：</strong>{basisText(key)}</p>)}
+      {basisText("balance_risks") && <p><strong>平衡风险：</strong>{basisText("balance_risks")}</p>}
+      {basisText("calculation_limits") && <p><strong>计算限制：</strong>{basisText("calculation_limits")}</p>}
+    </details>
+    <section aria-label="Stage B 命座联合设计">
+      <h4>Stage B 命座设计</h4>
+      <div className="combat-integrated-constellations">{initial.constellations.map((constellation) => <article key={constellation.id}>
+        <strong>{constellation.id} · {constellation.name || "待命名"}</strong>
+        <p>{constellation.effect || v6ConstellationRelation(run, constellation).effects.join("；") || "命座效果尚未确定，需要人工审核。"}</p>
+        {v6ConstellationRelation(run, constellation).gaps.map((gap) => <p role="note" key={gap}>{gap}</p>)}
+        {constellation.mechanic_modifiers && constellation.mechanic_modifiers.length > 0
+          && <small>结构化机制调整 {constellation.mechanic_modifiers.length} 项</small>}
+      </article>)}</div>
+    </section>
+    <details>
+      <summary>技术详情：目标绑定与来源指纹</summary>
+      <ul>{initial.values.map((entry) => <li key={`target:${entry.target_id ?? entry.authoring_id}`}>
+        {entry.label} · {entry.target_id ?? entry.authoring_id} · {entry.target_fingerprint ?? "无单项指纹"}
+      </li>)}</ul>
+      {Object.entries(design.fingerprints).map(([name, fingerprint]) => <p key={name}><code>{name}</code> · {fingerprint}</p>)}
+    </details>
+  </section>;
+}
+
+
 
 function generationStageStatusLabel(status: string): string {
   const labels: Record<string, string> = {
@@ -5218,12 +7463,17 @@ function generationStageStatusLabel(status: string): string {
     NOT_RUN: "未运行",
     REVIEW_REQUIRED: "待人工审核",
     MECHANISM_VERIFIED: "机制验证通过",
+    STRUCTURAL_ONLY: "结构检查完成，机制仍待验证",
+    STRUCTURED_NOT_EXECUTABLE: "尚无可执行机制规则",
+    EXECUTABLE_WITH_GAPS: "存在未覆盖的机制能力",
+    EXECUTED_NO_EFFECT: "未观察到机制效果",
+    EXECUTION_FAILED: "机制执行失败",
     INTERRUPTED_UNKNOWN: "中断，调用状态未知",
   };
   return labels[status] ?? status;
 }
 
-function generationStatusLabel(status: CombatSkillKitGenerationRunV2["status"]): string {
+function generationStatusLabel(status: CombatDesignerGenerationRun["status"]): string {
   if (status === "QUEUED") return "排队中";
   if (status === "RUNNING") return "生成中";
   if (status === "FAILED") return "失败，可检查后恢复";
@@ -5232,14 +7482,90 @@ function generationStatusLabel(status: CombatSkillKitGenerationRunV2["status"]):
   return "已完成，待人工审核";
 }
 
-function generationRunStatusLabel(run: CombatSkillKitGenerationRunV2): string {
-  if (run.status === "FAILED" && ["skill_mechanics", "numeric_constellations", "compile", "mechanism_validation"].includes(run.current_stage)) {
+function generationRunStatusLabel(run: CombatDesignerGenerationRun): string {
+  if (run.status === "FAILED" && run.failure_summary) {
+    return "失败 · " + run.failure_summary.stage_label;
+  }
+  if (
+    run.status === "FAILED"
+    && run.error?.details.reason_code === "STAGE_RESPONSE_SCHEMA_INVALID"
+  ) {
+    return run.error.details.automatic_repair_status === "FAILED"
+      ? "阶段结构校验失败；自动修复也未通过"
+      : "阶段结构校验失败";
+  }
+  if (run.status === "FAILED" && ["skill_mechanics", "initial_numeric_design", "numeric_constellations", "compile", "mechanism_validation"].includes(run.current_stage)) {
     return "部分成果可查看，后续阶段未完成";
   }
   if (run.status === "FAILED" && run.pipeline_version >= 4 && !run.resume_available) {
     return "失败，自动纠错额度已用完";
   }
   return generationStatusLabel(run.status);
+}
+
+type GenerationReviewBaselineSource = "REQUEST_SNAPSHOT" | "RUN_SNAPSHOT";
+
+type GenerationReviewBaseline = {
+  kit: CombatSkillKitV2;
+  source: GenerationReviewBaselineSource;
+};
+
+function generationReviewBaselineStorageKey(runId: string): string {
+  return `combat-skillkit-generation:${runId}:review-baseline`;
+}
+
+function cloneGenerationReviewKit(kit: CombatSkillKitV2): CombatSkillKitV2 {
+  const snapshot = structuredClone(kit) as unknown as Record<string, unknown>;
+  delete snapshot._numeric_growth_curve_snapshot;
+  return snapshot as unknown as CombatSkillKitV2;
+}
+
+function isGenerationReviewBaselineKit(
+  value: unknown,
+  run: CombatDesignerGenerationRun,
+): value is CombatSkillKitV2 {
+  const kit = asRecord(value);
+  return kit?.schema_version === "combat-skillkit/2.0"
+    && kit.character_id === run.character_id
+    && kit.source_fingerprint === run.source_fingerprint
+    && asRecord(kit.skills) !== null;
+}
+
+function persistGenerationReviewBaseline(runId: string, kit: CombatSkillKitV2): void {
+  try {
+    sessionStorage.setItem(generationReviewBaselineStorageKey(runId), JSON.stringify({
+      run_id: runId,
+      kit,
+    }));
+  } catch {
+    // The persisted Run snapshot remains available if this tab cannot retain its
+    // exact browser-side, possibly unsaved, generation baseline.
+  }
+}
+
+function resolveGenerationReviewBaseline(
+  run: CombatDesignerGenerationRun,
+  requestSnapshot?: CombatSkillKitV2 | null,
+): GenerationReviewBaseline | null {
+  if (isGenerationReviewBaselineKit(requestSnapshot, run)) {
+    return {kit: requestSnapshot, source: "REQUEST_SNAPSHOT"};
+  }
+
+  try {
+    const stored = sessionStorage.getItem(generationReviewBaselineStorageKey(run.run_id));
+    if (stored) {
+      const envelope = asRecord(JSON.parse(stored));
+      if (envelope?.run_id === run.run_id && isGenerationReviewBaselineKit(envelope.kit, run)) {
+        return {kit: envelope.kit, source: "REQUEST_SNAPSHOT"};
+      }
+    }
+  } catch {
+    // A malformed browser cache is not a trustworthy comparison source.
+  }
+
+  return isGenerationReviewBaselineKit(run.generation_base_kit, run)
+    ? {kit: run.generation_base_kit, source: "RUN_SNAPSHOT"}
+    : null;
 }
 
 function CombatAiFailureDetails({error}: {error: ApiClientError}) {
@@ -5298,7 +7624,7 @@ function CombatAiFailureDetails({error}: {error: ApiClientError}) {
       const path = asSafeText(field?.field_path);
       const errorType = asSafeText(field?.error_type);
       const ruleCode = asSafeText(field?.rule_code);
-      const message = asSafeText(field?.message);
+      const message = presentCombatDiagnosticMessage(asSafeText(field?.message), ruleCode);
       const expectedType = asSafeText(field?.expected_type);
       const actualType = asSafeText(field?.actual_type);
       const repairability = asSafeText(field?.repairability);
@@ -5342,6 +7668,7 @@ function CombatAiFailureDetails({error}: {error: ApiClientError}) {
 function GenerationRunPanel({
   run,
   historyOnly = false,
+  statusUnconfirmed = false,
   busy,
   onReplay,
   onResume,
@@ -5350,37 +7677,59 @@ function GenerationRunPanel({
   onRepairApplied,
   providerReady,
   guidedCompletionRequest,
+  mechanicRecoveryRequest,
+  onMechanicRecoveryRequestHandled,
   guidedCancelSignal,
   onStartNumericGeneration,
   onWorkflowSnapshot,
   onCompletionProgress,
   onRunRefresh,
   currentDraftValidation,
+  issueViewActive,
+  focusedIssueId,
+  onIssueFocus,
 }: {
-  run: CombatSkillKitGenerationRunV2;
+  run: CombatDesignerGenerationRun;
   historyOnly?: boolean;
+  statusUnconfirmed?: boolean;
   busy: boolean;
   onReplay: () => void;
   onResume: () => void;
   onDeleteArtifact: () => void;
   onRefresh: () => void;
-  onRepairApplied: (run: CombatSkillKitGenerationRunV2) => void;
+  onRepairApplied: (run: CombatDesignerGenerationRun) => void;
   providerReady: boolean;
   guidedCompletionRequest: GuidedCompletionRequest | null;
+  mechanicRecoveryRequest: MechanicRecoveryRequest | null;
+  onMechanicRecoveryRequestHandled: (requestId: number) => void;
   guidedCancelSignal: number;
   onStartNumericGeneration: (redesignExisting: boolean) => void;
   onWorkflowSnapshot: (snapshot: AuthoringWorkflowSnapshot | null) => void;
   onCompletionProgress: (progress: GuidedCompletionProgress | null) => void;
-  onRunRefresh: (run: CombatSkillKitGenerationRunV2) => void;
+  onRunRefresh: (run: CombatDesignerGenerationRun) => void;
   currentDraftValidation: CurrentDraftValidation | null;
+  issueViewActive: boolean;
+  focusedIssueId: string | null;
+  onIssueFocus: (issueId: string) => void;
 }) {
+  const [failureCopyResult, setFailureCopyResult] = useState<{key: string; status: "COPIED" | "FAILED"} | null>(null);
   const [repairOpen, setRepairOpen] = useState(false);
   const [numericRepairOpen, setNumericRepairOpen] = useState(false);
-  const [diagnosisOpen, setDiagnosisOpen] = useState(false);
+  const diagnosisOpenKey = `${run.run_id}:${issueViewActive}:${historyOnly}:${Boolean(run.error)}`;
+  const diagnosisOpenByDefault = issueViewActive && !historyOnly && Boolean(run.error);
+  const [diagnosisOpenState, setDiagnosisOpenState] = useState<{key: string; open: boolean} | null>(null);
+  const diagnosisOpen = diagnosisOpenState?.key === diagnosisOpenKey
+    ? diagnosisOpenState.open
+    : diagnosisOpenByDefault;
+  const setDiagnosisOpen = useCallback((open: boolean) => {
+    setDiagnosisOpenState({key: diagnosisOpenKey, open});
+  }, [diagnosisOpenKey]);
   const [diagnosticTarget, setDiagnosticTarget] = useState<RepairDiagnostic | null>(null);
   const [repairRequest, setRepairRequest] = useState<RepairRequest | null>(null);
+  const [recoveringNameAttempts, setRecoveringNameAttempts] = useState(false);
+  const [nameRecoveryMessage, setNameRecoveryMessage] = useState<string | null>(null);
   const [repairEvents, setRepairEvents] = useState<Record<string, {status: RepairCenterStatus; message: string}>>({});
-  const [stageBDiagnosticState, setStageBDiagnosticState] = useState<{
+  const [stageBDiagnostic, setStageBDiagnostic] = useState<{
     runId: string;
     status: "LOADING" | "READY" | "UNAVAILABLE";
     capabilityGaps: Array<Record<string, unknown>>;
@@ -5389,34 +7738,60 @@ function GenerationRunPanel({
   const requestedStageBDiagnostic = useRef<string | null>(null);
   const technicalDetailsRef = useRef<HTMLDetailsElement | null>(null);
   const historyDetailsRef = useRef<HTMLDetailsElement | null>(null);
-  const active = run.status === "QUEUED" || run.status === "RUNNING";
-  const authoringWorkspace = run.workflow_mode === "product_workbench_vnext" || run.pipeline_version >= 4;
+  const active = !statusUnconfirmed && (run.status === "QUEUED" || run.status === "RUNNING");
+  const failureSummary = normalizeGenerationFailureSummaryForDisplay(run.failure_summary ?? null);
+  const failureBlocksResume = Boolean(
+    statusUnconfirmed
+    || failureSummary?.next_action.kind === "CHECK_STATUS"
+    || failureSummary?.next_action.kind === "CHECK_PROVIDER_STATUS"
+    || failureSummary?.next_action.kind === "CHECK_CURRENT_DRAFT"
+    || failureSummary?.next_action.kind === "CHECK_PERSISTENCE_STATE",
+  );
+  const failureCopyKey = `${run.run_id}:${failureSummary?.copy_text ?? ""}`;
+  const failureCopyState = failureCopyResult?.key === failureCopyKey ? failureCopyResult.status : "IDLE";
+  const copyFailureSummary = async () => {
+    if (!failureSummary?.copy_text) return;
+    try {
+      await navigator.clipboard.writeText(failureSummary.copy_text);
+      setFailureCopyResult({key: failureCopyKey, status: "COPIED"});
+    } catch {
+      setFailureCopyResult({key: failureCopyKey, status: "FAILED"});
+    }
+  };
+  const authoringWorkspace = run.workflow_mode === "product_workbench_vnext";
+  const v6UnifiedRun = run.generation_contract === V6_UNIFIED_GENERATION_CONTRACT;
   const hasSavedDesignContent = Boolean(run.core_proposal || run.skill_proposal || run.numeric_proposal || run.final_kit);
   const authoringOpenByDefault = active
-    || authoringWorkspace
+    || (authoringWorkspace && !v6UnifiedRun)
     || (run.status === "FAILED" && hasSavedDesignContent);
-  const [authoringView, setAuthoringView] = useState<{runId: string; open: boolean; touched: boolean} | null>(null);
-  const authoringViewIsCurrent = authoringView?.runId === run.run_id;
-  const authoringOpen = authoringViewIsCurrent && authoringView.touched
-    ? authoringView.open
-    : authoringOpenByDefault;
+  const [authoringPanelState, setAuthoringPanelState] = useState<{
+    runId: string;
+    open: boolean;
+    touched: boolean;
+  } | null>(null);
+  const currentAuthoringPanelState = authoringPanelState?.runId === run.run_id ? authoringPanelState : null;
+  const authoringOpen = currentAuthoringPanelState?.open ?? authoringOpenByDefault;
+  const authoringTouched = currentAuthoringPanelState?.touched ?? false;
   const setAuthoringOpen = useCallback((open: boolean) => {
-    setAuthoringView({runId: run.run_id, open, touched: true});
+    setAuthoringPanelState((current) => ({
+      runId: run.run_id,
+      open,
+      touched: current?.runId === run.run_id ? current.touched : false,
+    }));
   }, [run.run_id]);
   const setAuthoringTouched = useCallback((touched: boolean) => {
-    setAuthoringView((current) => {
-      const base = current?.runId === run.run_id
-        ? current
-        : {runId: run.run_id, open: authoringOpenByDefault, touched: false};
-      return {...base, touched};
-    });
+    setAuthoringPanelState((current) => ({
+      runId: run.run_id,
+      open: current?.runId === run.run_id ? current.open : authoringOpenByDefault,
+      touched,
+    }));
   }, [authoringOpenByDefault, run.run_id]);
   const handleRepairEvent = useCallback((event: RepairEvent) => {
     setRepairEvents((current) => ({...current, [event.issueId]: {status: event.status, message: event.message}}));
     if (event.status === "AWAITING_ACCEPTANCE") {
       setDiagnosisOpen(false);
     }
-  }, []);
+  }, [setDiagnosisOpen]);
   const reportCurrentDiagnostic = useCallback((status: RepairCenterStatus, message: string) => {
     if (diagnosticTarget) handleRepairEvent({issueId: diagnosticTarget.id, status, message});
   }, [diagnosticTarget, handleRepairEvent]);
@@ -5437,11 +7812,24 @@ function GenerationRunPanel({
       if (historyDetailsRef.current) historyDetailsRef.current.open = true;
       technicalDetailsRef.current?.scrollIntoView({behavior: "smooth", block: "center"});
     }
-  }, [setAuthoringOpen, setAuthoringTouched]);
+  }, []);
   const openManualRepair = useCallback((issue: RepairDiagnostic) => {
     setDiagnosisOpen(false);
     locateDiagnostic(issue);
   }, [locateDiagnostic]);
+  const recoverSavedNameAttempt = async () => {
+    setRecoveringNameAttempts(true);
+    setNameRecoveryMessage(null);
+    try {
+      const recovered = await apiClient.recoverCombatAuthoringNameAttempts(run.run_id);
+      onRunRefresh(recovered);
+      setNameRecoveryMessage("已从本机加密响应恢复命名提案；没有调用模型。");
+    } catch (caught) {
+      setNameRecoveryMessage(safeMessage(caught, "恢复本机命名响应失败；任务记录保持原样。"));
+    } finally {
+      setRecoveringNameAttempts(false);
+    }
+  };
   const requestAiRepair = useCallback((issue: RepairDiagnostic) => {
     if (!issue.target.slot) return;
     const slot = issue.target.slot;
@@ -5461,7 +7849,7 @@ function GenerationRunPanel({
       instruction,
     });
     handleRepairEvent({issueId: issue.id, status: "REQUESTED", message: "已发起用户授权的局部修复请求；尚未更改草稿。"});
-  }, [handleRepairEvent, run.run_id, setAuthoringOpen, setAuthoringTouched]);
+  }, [handleRepairEvent, run.run_id]);
 
   useEffect(() => {
     if (!diagnosticTarget) return;
@@ -5502,14 +7890,22 @@ function GenerationRunPanel({
     timer = window.setTimeout(findTarget, 0);
     return () => window.clearTimeout(timer);
   }, [diagnosticTarget, repairOpen, numericRepairOpen]);
-  const modelStages = new Set(["core_concept", "skill_mechanics", "numeric_constellations"]);
+  const modelStages = new Set(["core_concept", "skill_mechanics", "initial_numeric_design", "numeric_constellations"]);
+  const legacyNumericRecoverySupported = run.pipeline_version >= 3
+    && run.pipeline_version < 5
+    && run.current_stage === "numeric_constellations";
+  const offlineReplaySupported = run.current_stage === "core_concept"
+    || run.current_stage === "skill_mechanics"
+    || legacyNumericRecoverySupported;
+  const integratedNumericRecoveryUnavailable = run.pipeline_version >= 5
+    && ["initial_numeric_design", "numeric_constellations"].includes(run.current_stage);
   const stageFieldErrors = Array.isArray(run.error?.details.field_errors)
     ? run.error.details.field_errors.flatMap((item) => {
       const field = asRecord(item);
       const path = asSafeText(field?.field_path);
       const errorType = asSafeText(field?.error_type);
       const ruleCode = asSafeText(field?.rule_code);
-      const message = asSafeText(field?.message);
+      const message = presentCombatDiagnosticMessage(asSafeText(field?.message), ruleCode);
       const expectedType = asSafeText(field?.expected_type);
       const actualType = asSafeText(field?.actual_type);
       const repairability = asSafeText(field?.repairability);
@@ -5528,7 +7924,7 @@ function GenerationRunPanel({
       const path = asSafeText(field?.field_path);
       const errorType = asSafeText(field?.error_type);
       const ruleCode = asSafeText(field?.rule_code);
-      const message = asSafeText(field?.message);
+      const message = presentCombatDiagnosticMessage(asSafeText(field?.message), ruleCode);
       const expectedType = asSafeText(field?.expected_type);
       const actualType = asSafeText(field?.actual_type);
       return path && errorType ? [{path, errorType, ruleCode, message, expectedType, actualType}] : [];
@@ -5537,46 +7933,65 @@ function GenerationRunPanel({
   const artifactStatus = asSafeText(run.error?.details.diagnostic_artifact_status);
   const hasArtifact = typeof run.error?.details.diagnostic_artifact_id === "string"
     && artifactStatus === "AVAILABLE";
-  const runHeadingStatus = run.status === "FAILED" && currentDraftValidation?.status === "PASSED"
-    ? "历史任务失败；当前草稿校验通过"
-    : generationRunStatusLabel(run);
+  const terminalFailureEvidence = run.status_evidence?.source === "TERMINAL_WRITE_DIAGNOSTIC"
+    ? run.status_evidence.terminal_failure_diagnostic
+    : undefined;
+  const runHeadingStatus = statusUnconfirmed
+    ? "状态未确认"
+    : run.status === "FAILED" && currentDraftValidation?.status === "PASSED"
+      ? "历史任务失败；当前草稿校验通过"
+      : generationRunStatusLabel(run);
   const stageBResponseContract = asSafeText(run.error?.details.response_contract);
-  const stageBRepairSupported = stageBResponseContract === "combat_skillkit_skill_ir_v2"
-    || (!stageBResponseContract && run.pipeline_version === 3);
-  const unsupportedStageBDiagnosticMessage = stageBResponseContract === "combat_skillkit_authoring_ir_v1"
-    ? "此失败响应使用创作草稿契约；请在可视化创作草稿中修复。机制 GAP 与执行状态仍需分别判断。"
-    : "此失败响应契约没有匹配的离线 Stage B 修复工作区；系统不会推断机制 GAP 或要求填写内部字段。";
-  const stageBDiagnostic = stageBDiagnosticState?.runId === run.run_id
-    ? stageBDiagnosticState
-    : diagnosisOpen && run.error && run.current_stage === "skill_mechanics" && hasArtifact
-      ? stageBRepairSupported
-        ? {runId: run.run_id, status: "LOADING" as const, capabilityGaps: [], message: "正在读取本机加密 Stage B 诊断；没有调用模型。"}
-        : {runId: run.run_id, status: "UNAVAILABLE" as const, capabilityGaps: [], message: unsupportedStageBDiagnosticMessage}
-      : null;
+  const stageBRepairSupported = !v6UnifiedRun && (stageBResponseContract === "combat_skillkit_skill_ir_v2"
+    || (!stageBResponseContract && run.pipeline_version === 3));
   useEffect(() => {
     if (!diagnosisOpen || !run.error || run.current_stage !== "skill_mechanics" || !hasArtifact) return;
     if (requestedStageBDiagnostic.current === run.run_id) return;
-    requestedStageBDiagnostic.current = run.run_id;
-    if (!stageBRepairSupported) return;
-    void apiClient.getCombatSkillKitStageBRepairWorkspace(run.run_id).then((workspace) => {
-      const capabilityGaps = workspace.validation.capability_gaps;
-      setStageBDiagnosticState({
-        runId: run.run_id,
-        status: "READY",
-        capabilityGaps,
-        message: capabilityGaps.length > 0
-          ? `读取到 ${capabilityGaps.length} 项机制能力 GAP。它们保持为未验证状态，不会被当作错误设计删除。`
-          : "此 Stage B 工件没有报告机制能力 GAP；执行验证仍未运行。",
-      });
-    }).catch(() => {
-      setStageBDiagnosticState({
-        runId: run.run_id,
-        status: "UNAVAILABLE",
-        capabilityGaps: [],
-        message: "暂时无法读取加密 Stage B 诊断；系统不会推断是否存在机制 GAP。",
+    let active = true;
+    const frame = window.requestAnimationFrame(() => {
+      if (!active) return;
+      requestedStageBDiagnostic.current = run.run_id;
+      if (!stageBRepairSupported) {
+        setStageBDiagnostic({
+          runId: run.run_id,
+          status: "UNAVAILABLE",
+          capabilityGaps: [],
+          message: stageBResponseContract === "combat_skillkit_authoring_ir_v1"
+            ? "此失败响应使用创作草稿契约；请在可视化创作草稿中修复。机制 GAP 与执行状态仍需分别判断。"
+            : "此失败响应契约没有匹配的离线 Stage B 修复工作区；系统不会推断机制 GAP 或要求填写内部字段。",
+        });
+        return;
+      }
+      setStageBDiagnostic({runId: run.run_id, status: "LOADING", capabilityGaps: [], message: "正在读取本机加密 Stage B 诊断；没有调用模型。"});
+      void apiClient.getCombatSkillKitStageBRepairWorkspace(run.run_id).then((workspace) => {
+        if (!active) return;
+        const capabilityGaps = workspace.validation.capability_gaps;
+        setStageBDiagnostic({
+          runId: run.run_id,
+          status: "READY",
+          capabilityGaps,
+          message: capabilityGaps.length > 0
+            ? `读取到 ${capabilityGaps.length} 项机制能力 GAP。它们保持为未验证状态，不会被当作错误设计删除。`
+            : "此 Stage B 工件没有报告机制能力 GAP；执行验证仍未运行。",
+        });
+      }).catch(() => {
+        if (!active) return;
+        setStageBDiagnostic({
+          runId: run.run_id,
+          status: "UNAVAILABLE",
+          capabilityGaps: [],
+          message: "暂时无法读取加密 Stage B 诊断；系统不会推断是否存在机制 GAP。",
+        });
       });
     });
+    return () => {
+      active = false;
+      window.cancelAnimationFrame(frame);
+    };
   }, [diagnosisOpen, hasArtifact, run.current_stage, run.error, run.run_id, stageBRepairSupported, stageBResponseContract]);
+  const providerCallAudits = run.audits.filter(
+    (audit) => asSafeText(audit.stage) !== "provider_transport_budget",
+  );
   const authoringPanel = <details
     className="combat-authoring-container"
     open={authoringOpen}
@@ -5589,12 +8004,15 @@ function GenerationRunPanel({
     <AuthoringDraftPanel
       key={run.run_id}
       run={run}
+      generationBlocked={statusUnconfirmed}
       repairRequest={repairRequest}
       focusTarget={diagnosticTarget?.target.source === "authoring" ? diagnosticTarget.target : null}
       onRepairEvent={handleRepairEvent}
       onDraftStatus={reportCurrentDiagnostic}
       providerReady={providerReady}
       guidedCompletionRequest={guidedCompletionRequest}
+      mechanicRecoveryRequest={mechanicRecoveryRequest}
+      onMechanicRecoveryRequestHandled={onMechanicRecoveryRequestHandled}
       guidedCancelSignal={guidedCancelSignal}
       onStartNumericGeneration={onStartNumericGeneration}
       onWorkflowSnapshot={onWorkflowSnapshot}
@@ -5603,26 +8021,166 @@ function GenerationRunPanel({
     />
   </details>;
   return (
-    <section className="field-card full combat-generation-run" aria-label={authoringWorkspace ? "角色设计工作台" : "AI 创作任务状态"} data-testid="combat-generation-run">
+    <section
+      className="field-card full combat-generation-run"
+      aria-label={authoringWorkspace ? "角色设计工作台" : "AI 创作任务状态"}
+      data-testid="combat-generation-run"
+      data-persisted-status={run.persisted_status ?? run.status}
+      data-effective-status={run.effective_status ?? run.status}
+      data-status-evidence-source={run.status_evidence?.source ?? "LEGACY_RESPONSE"}
+    >
+      {failureSummary && <section
+        className="combat-generation-failure-summary"
+        role="status"
+        aria-label={failureSummary.title}
+        data-testid="generation-failure-summary"
+        data-failure-category={failureSummary.category}
+        data-run-id={run.run_id}
+      >
+        <header>
+          <div>
+            <p className="section-label">{failureSummary.title}</p>
+            <h3>{failureSummary.stage_label}</h3>
+          </div>
+          <button
+            className="button-secondary"
+            type="button"
+            data-testid="copy-failure-diagnostic"
+            onClick={() => void copyFailureSummary()}
+          >
+            复制安全诊断摘要
+          </button>
+        </header>
+        <p className="combat-generation-failure-reason">{failureSummary.reason}</p>
+        {failureSummary.affected_fields.length > 0 && <section aria-label="首轮响应问题">
+          <h4>首轮响应问题</h4>
+          <ul>
+            {failureSummary.affected_fields.map((item, index) => <li key={"initial:" + item.field_path + ":" + index}>
+              <strong>{item.label}</strong><span>{item.reason}</span>
+            </li>)}
+          </ul>
+        </section>}
+        <section aria-label="生成影响与下一步">
+          <p><strong>自动修复：</strong>{failureSummary.repair.text}</p>
+          {failureSummary.repair.remaining_issues.length > 0 && <ul aria-label="自动修复后仍未解决的问题">
+            {failureSummary.repair.remaining_issues.map((item, index) => <li key={"repair:" + item.field_path + ":" + index}>
+              <strong>{item.label}</strong><span>{item.reason}</span>
+            </li>)}
+          </ul>}
+          <p><strong>影响范围：</strong>{failureSummary.impact.text}</p>
+          <p><strong>建议操作：</strong>{failureSummary.next_action.text}</p>
+        </section>
+        <p className="combat-generation-failure-copy-status" aria-live="polite">
+          {failureCopyState === "COPIED" ? "安全诊断摘要已复制。" : failureCopyState === "FAILED" ? "复制失败；可展开技术详情手动查看。" : ""}
+        </p>
+        <details className="combat-generation-failure-technical">
+          <summary>查看技术详情</summary>
+          <dl>
+            <dt>Run ID</dt><dd>{failureSummary.diagnostics.run_id}</dd>
+            <dt>Provider / Model</dt><dd>{failureSummary.diagnostics.provider} / {failureSummary.diagnostics.model}</dd>
+            <dt>失败阶段 / 契约</dt><dd>{failureSummary.diagnostics.stage} · {failureSummary.diagnostics.response_contract ?? "未知"}</dd>
+            <dt>错误码 / 原因码</dt><dd>{failureSummary.diagnostics.error_code ?? "未知"} · {failureSummary.diagnostics.reason_code ?? "未知"}</dd>
+            <dt>最后完成阶段</dt><dd>{failureSummary.impact.last_successful_stage_label ?? "未记录"}</dd>
+            <dt>Artifact 状态</dt><dd>{failureSummary.diagnostics.artifact_status ?? "未记录"}</dd>
+            <dt>Provider 调用</dt>
+            <dd>
+              {failureSummary.provider_usage.calls === null ? "调用次数未知" : failureSummary.provider_usage.calls + " 次"}
+              {failureSummary.provider_usage.transport_attempts === null
+                ? " · 传输尝试未知"
+                : " · 传输尝试 " + failureSummary.provider_usage.transport_attempts}
+              {failureSummary.provider_usage.transport_retries === null
+                ? " · 传输重试未知"
+                : " · 传输重试 " + failureSummary.provider_usage.transport_retries}
+            </dd>
+            <dt>Token 用量 / 费用</dt>
+            <dd>
+              {failureSummary.provider_usage.total_tokens === null
+                ? "Token 用量未知"
+                : failureSummary.provider_usage.total_tokens + " tokens" + (failureSummary.provider_usage.usage_complete ? "" : "（部分调用未返回用量）")}
+              · 费用未记录
+            </dd>
+            <dt>状态证据</dt>
+            <dd>
+              {String(failureSummary.diagnostics.status_evidence.source ?? "UNKNOWN")} · {String(failureSummary.diagnostics.status_evidence.confidence ?? "UNKNOWN")}
+            </dd>
+            {failureSummary.diagnostics.diagnostic_reference && <>
+              <dt>诊断编号</dt><dd>{failureSummary.diagnostics.diagnostic_reference}</dd>
+            </>}
+          </dl>
+          {failureSummary.diagnostics.field_errors.length > 0 && <ul aria-label="首轮字段诊断详情">
+            {failureSummary.diagnostics.field_errors.map((item, index) => <li key={"detail-initial:" + item.field_path + ":" + index}>
+              <strong>{item.field_path}</strong> · {item.rule_code} · {item.reason}
+            </li>)}
+          </ul>}
+          {failureSummary.diagnostics.repair_field_errors.length > 0 && <ul aria-label="自动修复字段诊断详情">
+            {failureSummary.diagnostics.repair_field_errors.map((item, index) => <li key={"detail-repair:" + item.field_path + ":" + index}>
+              <strong>{item.field_path}</strong> · {item.rule_code} · {item.reason}
+            </li>)}
+          </ul>}
+        </details>
+      </section>}
       <details className="combat-run-history" ref={historyDetailsRef} open={historyOnly || !authoringWorkspace}>
       <summary>{historyOnly ? "历史任务与技术诊断" : "高级信息 · 历史任务与技术诊断"}</summary>
       <div className="combat-generation-run-heading">
         <div>
           <p className="section-label">AI 创作任务 · {runHeadingStatus}</p>
-          <strong>{authoringWorkspace
-            ? active ? "正在生成战斗技能" : "技能设计任务记录"
-            : generationStageLabel(run.current_stage)}</strong>
-          {run.status === "FAILED" && run.resume_available && <small>系统已保存进度；使用页面上方的继续操作恢复，不会重跑已成功内容。</small>}
+          <strong>{statusUnconfirmed
+            ? terminalFailureEvidence
+              ? `SQLite 仍保存为 ${run.persisted_status ?? "运行中"}；终态写入失败`
+              : run.status === "INTERRUPTED_UNKNOWN"
+                ? "执行结果未知；系统未自动恢复或重试"
+                : "当前状态无法确认；系统未自动重试"
+            : authoringWorkspace
+              ? run.stop_after_stage === "skill_mechanics" ? "Stage B 技能机制验收" : v6UnifiedRun ? active ? "正在生成完整技能候选" : "完整技能候选记录" : active ? "正在生成战斗技能" : "技能设计任务记录"
+              : generationStageLabel(run.current_stage, run.generation_contract)}</strong>
+          {run.status === "FAILED" && run.resume_available && !failureBlocksResume && <small>系统已保存进度；继续操作需要你明确确认，可能产生新的 Provider 用量。</small>}
         </div>
         <div className="combat-proposal-actions">
-          {active && <button className="button-secondary" disabled={busy} onClick={onRefresh}>查询任务状态</button>}
+          {(active || statusUnconfirmed) && <button className="button-secondary" disabled={busy} onClick={onRefresh}>
+            {active ? "查询任务状态" : "重新读取状态证据"}
+          </button>}
           {run.error && !historyOnly && <button className="button-secondary" type="button" onClick={() => setDiagnosisOpen(true)}>
             问题诊断与修复{stageFieldErrors.length > 0 ? ` · ${stageFieldErrors.length}` : ""}
           </button>}
         </div>
       </div>
+      {statusUnconfirmed && <p
+        className="combat-run-retained-work"
+        role="status"
+        data-testid="generation-status-unconfirmed"
+      >
+        {terminalFailureEvidence
+          ? `任务状态未确认：数据库原始状态仍为 ${run.persisted_status}，修订 ${terminalFailureEvidence.persisted_revision}；${terminalFailureEvidence.stage} 执行后终态写入失败。有效状态为 INTERRUPTED_UNKNOWN，系统没有重试。`
+          : run.status === "INTERRUPTED_UNKNOWN"
+            ? `任务状态未确认：数据库已记录为 ${run.persisted_status ?? run.status}，当前执行结果或 Provider 调用结果未知；系统没有自动恢复或重试。`
+            : run.status_evidence?.diagnostic_status === "MISSING"
+              ? `任务状态未确认：SQLite 仍记录为 ${run.persisted_status ?? "RUNNING"}，没有与此 Run 修订匹配的终态故障证据；只能确认数据库保存状态。最近更新时间为 ${run.updated_at || "未知"}，系统没有重试。`
+              : run.status_evidence?.diagnostic_status === "STALE"
+                ? `任务状态未确认：SQLite 仍记录为 ${run.persisted_status ?? "RUNNING"}，本地终态故障证据对应较旧的 Run 修订或阶段，不能应用到当前状态。系统没有重试。`
+                : `任务状态未确认：SQLite 仍记录为 ${run.persisted_status ?? "RUNNING"}，本地终态故障证据不可读取或无法验证。最近更新时间为 ${run.updated_at || "未知"}，系统没有重试。`}
+      </p>}
+      {terminalFailureEvidence && <dl
+        className="combat-generation-stage-audit"
+        data-testid="terminal-write-status-evidence"
+      >
+        <dt>有效状态</dt><dd>{run.effective_status ?? run.status}</dd>
+        <dt>执行 / 写入尝试</dt><dd>{terminalFailureEvidence.provider_attempt_id ?? terminalFailureEvidence.terminal_write_attempt_id}</dd>
+        <dt>终态写入结果</dt><dd>未写入 SQLite · {terminalFailureEvidence.terminal_write_exception_type ?? "写入错误类型未知"}</dd>
+        <dt>诊断编号</dt><dd>{terminalFailureEvidence.diagnostic_reference}</dd>
+      </dl>}
+      {statusUnconfirmed && !terminalFailureEvidence && run.status_evidence && <dl
+        className="combat-generation-stage-audit"
+        data-testid="terminal-write-status-evidence"
+      >
+        <dt>数据库状态</dt><dd>{run.persisted_status ?? run.status}</dd>
+        <dt>有效状态</dt><dd>{run.effective_status ?? run.status}</dd>
+        <dt>状态证据</dt><dd>{run.status_evidence.confidence} · {run.status_evidence.diagnostic_status}</dd>
+      </dl>}
       {run.status === "FAILED" && (run.core_proposal || run.skill_proposal || run.numeric_proposal || run.final_kit)
         && <p className="combat-run-retained-work">技能设计已保存，部分内容需要继续完善。你可以编辑现有草稿、继续补全，或展开任务详情查看诊断。</p>}
+      {run.status !== "SUCCEEDED" && run.final_kit && <p role="note" data-testid="partial-generation-result">
+        已保留一个未通过完整生成流程的编译候选，仅供检查；它不会进入完整方案采纳区，也不会覆盖当前草稿。
+      </p>}
       {run.status === "FAILED" && !(run.core_proposal || run.skill_proposal || run.numeric_proposal || run.final_kit)
         && <p className="combat-run-retained-work">本次生成未产出可用技能内容；当前草稿仍可编辑，失败原因收在任务详情中。</p>}
       {run.status === "FAILED" && currentDraftValidation && <p className="combat-run-retained-work" data-testid="current-draft-validation-state">
@@ -5631,13 +8189,21 @@ function GenerationRunPanel({
         {authoringWorkspace ? "历史任务失败保留在审计中，不代表当前作品失败。" : "Stage B 原失败记录保留在任务历史中。"}
       </p>}
       <ol className="combat-generation-stages">
-        {(run.pipeline_version >= 2
-          ? ["core_concept", "skill_mechanics", "numeric_constellations", "compile", "mechanism_validation", "human_review"]
-          : ["core_design", "numeric_detail", "compile", "mechanism_validation", "human_review"]
+        {(v6UnifiedRun
+          ? ["core_concept", "skill_mechanics", "initial_numeric_design", "numeric_constellations", "compile", "mechanism_validation", "human_review"]
+          : run.pipeline_version >= 5 && run.workflow_mode !== "product_workbench_vnext"
+          ? ["core_concept", "skill_mechanics", "initial_numeric_design", "numeric_constellations", "compile", "mechanism_validation", "human_review"]
+          : run.pipeline_version >= 2
+            ? ["core_concept", "skill_mechanics", "numeric_constellations", "compile", "mechanism_validation", "human_review"]
+            : ["core_design", "numeric_detail", "compile", "mechanism_validation", "human_review"]
         ).map((stage) => (
-          <li key={stage} data-status={run.stage_status[stage] ?? "NOT_STARTED"}>
-            <span>{generationStageLabel(stage)}</span>
-            <strong>{run.status === "FAILED" && run.stage_status[stage] === "FAILED"
+          <li key={stage} data-status={statusUnconfirmed && stage === run.current_stage
+            ? "UNCONFIRMED"
+            : run.stage_status[stage] ?? "NOT_STARTED"}>
+            <span>{generationStageLabel(stage, run.generation_contract)}</span>
+            <strong>{statusUnconfirmed && stage === run.current_stage
+              ? "状态未确认"
+              : run.status === "FAILED" && run.stage_status[stage] === "FAILED"
               ? currentDraftValidation?.status === "PASSED" && stage === "skill_mechanics"
                 ? "历史失败 · 当前草稿已通过"
                 : "历史失败"
@@ -5647,29 +8213,75 @@ function GenerationRunPanel({
       </ol>
       <details className="combat-run-technical" ref={technicalDetailsRef}>
       <summary>调用记录、失败诊断与技术详情</summary>
+      {run.provider_transport_budget && <section aria-label="该 Run 的 Provider 传输预算" data-testid="run-provider-transport-budget">
+        <strong>该 Run 传输额度：{run.provider_transport_budget.used} / {run.provider_transport_budget.limit} 次，剩余 {run.provider_transport_budget.remaining} 次</strong>
+        <p>逻辑调用 {run.provider_transport_budget.logical_calls} 次；累计预留 {run.provider_transport_budget.reservation_count} 次；当前未派发预留 {run.provider_transport_budget.reserved} 次；已进入传输 {run.provider_transport_budget.dispatched} 次；收到响应 {run.provider_transport_budget.responses_received} 次；状态未知 {run.provider_transport_budget.state_unknown} 次；预算阻断 {run.provider_transport_budget.blocked} 次。</p>
+        {!run.provider_transport_budget.legacy_detail_complete && <small>历史 Run 的旧审计不能逐条还原传输状态，预算按保守估算继续累计。</small>}
+      </section>}
       <div className="combat-generation-advanced-actions">
-        {run.status === "FAILED" && run.current_stage === "skill_mechanics" && run.resume_available && <button className="button-secondary" disabled={busy || !providerReady} onClick={onResume}>仅重试技能机制展开</button>}
-        {run.status === "FAILED" && hasArtifact && <button className="button-secondary" disabled={busy} onClick={onReplay}>离线重放此阶段（不调用模型）</button>}
-        {run.status === "FAILED" && run.pipeline_version >= 3 && run.current_stage === "skill_mechanics" && hasArtifact && stageBRepairSupported && <button className="button-secondary" disabled={busy} onClick={() => setRepairOpen((open) => !open)}>{repairOpen ? "关闭人工修复" : "检查并人工修复技能内容"}</button>}
-        {run.status === "FAILED" && run.pipeline_version >= 3 && run.current_stage === "numeric_constellations" && hasArtifact && <button className="button-secondary" disabled={busy} onClick={() => setNumericRepairOpen((open) => !open)}>{numericRepairOpen ? "关闭数值修复" : "检查并人工补充数值与命座"}</button>}
+        {run.authoring_name_recovery_available && <button className="button-secondary" disabled={busy || recoveringNameAttempts} onClick={() => void recoverSavedNameAttempt()}>
+          {recoveringNameAttempts ? "正在恢复已保存响应…" : "恢复已保存命名响应（不调用模型）"}
+        </button>}
+        {run.status === "FAILED" && run.current_stage === "skill_mechanics" && run.resume_available && !failureBlocksResume && <button className="button-secondary" disabled={busy || !providerReady || run.provider_transport_budget?.remaining === 0} onClick={onResume}>确认后继续 Stage B</button>}
+        {run.status === "FAILED" && hasArtifact && offlineReplaySupported && <button className="button-secondary" disabled={busy} onClick={onReplay}>离线重放此阶段（不调用模型）</button>}
+        {run.status === "FAILED" && !v6UnifiedRun && run.pipeline_version >= 3 && run.current_stage === "skill_mechanics" && hasArtifact && stageBRepairSupported && <button className="button-secondary" disabled={busy} onClick={() => setRepairOpen((open) => !open)}>{repairOpen ? "关闭人工修复" : "检查并人工修复技能内容"}</button>}
+        {run.status === "FAILED" && legacyNumericRecoverySupported && hasArtifact && <button className="button-secondary" disabled={busy} onClick={() => setNumericRepairOpen((open) => !open)}>{numericRepairOpen ? "关闭数值修复" : "检查并人工补充数值与命座"}</button>}
         {hasArtifact && <button className="button-secondary" disabled={busy} onClick={onDeleteArtifact}>删除加密诊断副本</button>}
       </div>
+      {nameRecoveryMessage && <p role="status">{nameRecoveryMessage}</p>}
       <div className="combat-generation-audits" aria-label="分阶段调用审计">
-        {run.audits.length === 0
+        {providerCallAudits.length === 0
           ? <small>Provider 尚无可确认的调用记录。</small>
-          : run.audits.map((audit, index) => {
+          : providerCallAudits.map((audit, index) => {
             const usage = asRecord(audit.usage);
             const input = asSafeNumber(usage?.input_tokens);
             const output = asSafeNumber(usage?.output_tokens);
             const status = asSafeNumber(audit.provider_http_status);
+            const providerCallStatus = asSafeText(audit.provider_call_status);
+            const attemptCount = asSafeNumber(audit.attempt_count);
+            const retryCount = asSafeNumber(audit.retry_count);
             const requestId = asSafeText(audit.provider_request_id);
-            return <small key={`${String(audit.stage)}:${index}`}>
-              {audit.attempt_kind === "AI_REPAIR" ? `自动纠错 · ${generationStageLabel(String(audit.stage))}` : generationStageLabel(String(audit.stage))}：{String(audit.outcome ?? "UNKNOWN")} · HTTP {status ?? "未知"} · 输入 {input ?? "未知"} / 输出 {output ?? "未知"} tokens · finish {String(audit.finish_reason ?? "未知")}{requestId ? ` · ${requestId}` : ""}
-            </small>;
+            const provider = asSafeText(audit.provider) ?? run.provider;
+            const model = asSafeText(audit.model) ?? run.model;
+            const isResumeFailureSnapshot = audit.attempt_kind === "RESUME_SOURCE_FAILURE";
+            const providerLabel = isResumeFailureSnapshot
+              ? "恢复前失败诊断快照 · 不计模型调用"
+              : providerCallStatus === "NOT_CALLED" || audit.final_status === "REUSED"
+              ? "复用已保存阶段 · 未调用模型"
+              : `${provider} / ${model}`;
+            const transportLabel = isResumeFailureSnapshot
+              ? "原失败原因和字段诊断已保留"
+              : providerCallStatus === "NOT_CALLED" || audit.final_status === "REUSED"
+              ? "没有 HTTP 请求"
+              : `HTTP 尝试 ${attemptCount ?? "未知"} 次 · 传输重试 ${retryCount ?? "未知"} 次`;
+            const previousFieldErrors = Array.isArray(audit.field_errors)
+              ? audit.field_errors.flatMap((item) => {
+                const field = asRecord(item);
+                const path = asSafeText(field?.field_path);
+                const message = presentCombatDiagnosticMessage(
+                  asSafeText(field?.message),
+                  asSafeText(field?.rule_code),
+                );
+                return path ? [{path, message}] : [];
+              })
+              : [];
+            return <div key={`${String(audit.stage)}:${index}`}>
+              <small>{providerLabel} · {audit.attempt_kind === "AI_REPAIR" ? `自动纠错 · ${generationStageLabel(String(audit.stage), run.generation_contract)}` : generationStageLabel(String(audit.stage), run.generation_contract)}：{String(audit.outcome ?? "UNKNOWN")} · {transportLabel} · HTTP 状态 {status ?? "未知"} · 输入 {input ?? "未知"} / 输出 {output ?? "未知"} tokens · finish {String(audit.finish_reason ?? "未知")}{requestId ? ` · ${requestId}` : ""}</small>
+              {isResumeFailureSnapshot && <details className="combat-generation-error-snapshot">
+                <summary>查看恢复前失败详情</summary>
+                {asSafeText(audit.message) && <p>{asSafeText(audit.message)}</p>}
+                {asSafeText(audit.automatic_repair_status) && <p>
+                  自动纠错：{generationStageStatusLabel(String(audit.automatic_repair_status))}
+                </p>}
+                {previousFieldErrors.map((item, fieldIndex) => <p key={`${item.path}:${fieldIndex}`}>
+                  <strong>{item.path}</strong> · {item.message ?? "字段未满足结构约束。"}
+                </p>)}
+              </details>}
+            </div>;
           })}
       </div>
       {run.error && <details className="combat-generation-error"><summary>查看阶段诊断</summary>
-        <strong>{run.error.code} · {generationStageLabel(run.error.stage)}</strong>
+        <strong>{run.error.code} · {generationStageLabel(run.error.stage, run.generation_contract)}</strong>
         <p>{run.error.message}</p>
         <small>原因：{run.error.reason_code} · 契约：{String(run.error.details.response_contract ?? "未知")}</small>
         {Boolean(run.error.details.automatic_repair_status) && <small>自动纠错：{generationStageStatusLabel(String(run.error.details.automatic_repair_status))}{run.error.details.automatic_repair_reason ? ` · ${String(run.error.details.automatic_repair_reason)}` : ""}</small>}
@@ -5694,19 +8306,21 @@ function GenerationRunPanel({
             </li>)}
           </ul>
         </details>}
-        {run.status === "FAILED" && run.resume_available && modelStages.has(run.current_stage)
+        {run.status === "FAILED" && run.resume_available && !failureBlocksResume && modelStages.has(run.current_stage)
           && <small>{run.pipeline_version >= 4
             ? "手动恢复只重新请求当前失败阶段，并可能产生新的 Provider 用量。技能阶段允许在一次自动纠错后明确重试一次；不会重跑已成功的核心构思，也不会再自动纠错。整次任务最多 6 次。"
             : "没有自动修改技能。恢复会重新请求当前失败阶段，最多一次，并可能产生新的 Provider 用量。"}</small>}
         {run.status === "FAILED" && artifactStatus === "AVAILABLE"
           && <small>失败阶段响应已在本机加密保存。普通离线重放有 14 天有效期；历史副本不会自动删除，可手动删除。</small>}
+        {run.status === "FAILED" && integratedNumericRecoveryUnavailable && artifactStatus === "AVAILABLE"
+          && <small>集成数值阶段的响应已保存为加密诊断副本；当前没有兼容的离线重放或人工修复入口。重新请求该阶段会产生新的模型调用。</small>}
         {run.status === "FAILED" && artifactStatus === "NOT_SAVED"
           && <small>本次失败没有可用的离线响应副本；重新恢复失败阶段会产生一次新的 Provider 调用。</small>}
         {run.status === "FAILED" && ["EXPIRED", "DELETED", "MISSING", "UNAVAILABLE", "STORE_FAILED"].includes(artifactStatus ?? "")
           && <small>诊断副本状态：{artifactStatus}。离线重放不可用；重新恢复可能再次请求当前阶段。</small>}
         {asSafeText(run.error.details.offline_replay_status) === "FAILED"
           && <small>离线重放未能无损修复；本次没有新增模型调用。可检查字段规则，或在确认用量后重新请求当前阶段。</small>}
-        {run.status === "FAILED" && run.resume_available && !modelStages.has(run.current_stage)
+        {run.status === "FAILED" && run.resume_available && !failureBlocksResume && !modelStages.has(run.current_stage)
           && <small>没有自动修改技能。恢复只重新运行确定性编译或校验，不调用模型。</small>}
         {run.status === "INTERRUPTED_UNKNOWN" && run.error.details.provider_call_status === "UNKNOWN"
           && <small>中断时 Provider 调用结果未知；恢复可能产生一次新的有界调用，请先核对审计。</small>}
@@ -5718,7 +8332,7 @@ function GenerationRunPanel({
         focusTarget={diagnosticTarget?.target.source === "stage_b" ? diagnosticTarget.target : null}
         onDiagnosticStatus={reportCurrentDiagnostic}
       />}
-      {numericRepairOpen && run.pipeline_version >= 3 && run.current_stage === "numeric_constellations" && <StageCRepairWorkspace
+      {numericRepairOpen && legacyNumericRecoverySupported && <StageCRepairWorkspace
         run={run}
         onApplied={onRepairApplied}
         focusTarget={diagnosticTarget?.target.source === "stage_c" ? diagnosticTarget.target : null}
@@ -5747,10 +8361,12 @@ function GenerationRunPanel({
       </div>
       </details>
       </details>
-      {!historyOnly && authoringPanel}
+      {!historyOnly && !v6UnifiedRun && authoringPanel}
       {!historyOnly && diagnosisOpen && <DiagnosisRepairCenter
         run={run}
         onClose={() => setDiagnosisOpen(false)}
+        selectedIssueId={focusedIssueId}
+        onIssueSelected={onIssueFocus}
         onLocate={locateDiagnostic}
         onManualRepair={openManualRepair}
         onAiRepair={requestAiRepair}
@@ -5769,6 +8385,585 @@ function modeLabel(mode: string): string {
   return mode;
 }
 
+function isMechanicDecisionIssue(issue: CurrentDraftValidation["issues"][number]): boolean {
+  return Boolean(issue.decision_status || issue.decision_id || issue.decision_constellation_id);
+}
+
+function validationIssueSkillSlot(issue: CurrentDraftValidation["issues"][number]): CombatSkillSlotV2 | null {
+  if (issue.decision_skill_slot && SLOTS.some((slot) => slot.id === issue.decision_skill_slot)) {
+    return issue.decision_skill_slot as CombatSkillSlotV2;
+  }
+  return skillSlotFromDiagnosticPath(issue.source_path ?? issue.field_path);
+}
+
+function skillSlotFromFieldPath(fieldPath: string | null | undefined): CombatSkillSlotV2 | null {
+  if (!fieldPath) return null;
+  return skillSlotFromDiagnosticPath(fieldPath);
+}
+
+function ProblemHandlingPanel({
+  validation,
+  validationLoadState,
+  validationLoadMessage,
+  onRetryValidation,
+  run,
+  numericTargets,
+  currentDraft,
+  focusedIssue,
+  restoreScrollY,
+  unresolvedMechanicSourceCount,
+  needsNumeric,
+  onSelectIssueGroup,
+  onScrollRestored,
+  onReviewIssue,
+  onGenerationIssue,
+  onReviewMechanics,
+  onDesignMissingNumbers,
+}: {
+  validation: CurrentDraftValidation | null;
+  validationLoadState: ProblemValidationLoadState;
+  validationLoadMessage: string | null;
+  onRetryValidation: () => void;
+  run: CombatDesignerGenerationRun | null;
+  numericTargets: AuthoringNumericTarget[];
+  currentDraft: AuthoringDraftRecord["draft"] | null;
+  focusedIssue: string | null;
+  restoreScrollY: number | null;
+  unresolvedMechanicSourceCount: number;
+  needsNumeric: boolean;
+  onSelectIssueGroup: (groupId: string) => void;
+  onScrollRestored: () => void;
+  onReviewIssue: (slot: CombatSkillSlotV2 | null, fieldPath: string | null) => void;
+  onGenerationIssue: (slot: CombatSkillSlotV2 | null, issueId: string) => void;
+  onReviewMechanics: () => void;
+  onDesignMissingNumbers: (slot: CombatSkillSlotV2 | null) => void;
+}) {
+  const detailContentRef = useRef<HTMLDivElement>(null);
+  const pagerRef = useRef<HTMLElement>(null);
+  const diagnosticModel = useMemo(
+    () => run ? buildRepairCenterModel(run, [], validation) : null,
+    [run, validation],
+  );
+  const currentDraftIssues = validation?.issues ?? [];
+  const currentDraftIssueGroups = groupCurrentDraftIssues(currentDraftIssues);
+  const runIssues = diagnosticModel?.issues.filter((issue) => issue.scope !== "CURRENT_DRAFT") ?? [];
+  const runIssueIds = new Set(runIssues.map((issue) => issue.id));
+  const currentDraftDiagnostics = new Map(
+    diagnosticModel?.issues
+      .filter((issue) => issue.scope === "CURRENT_DRAFT")
+      .flatMap((issue) => {
+        const fieldPath = asSafeText(issue.technicalDetails.field_path);
+        return fieldPath ? [[fieldPath, issue] as const] : [];
+      }) ?? [],
+  );
+
+  const issuePath = (issue: RepairDiagnostic): string | null =>
+    asSafeText(issue.target.fieldPath) ?? asSafeText(issue.technicalDetails.field_path);
+
+  const numericTargetForIssue = (issue: CurrentDraftValidation["issues"][number]) => {
+    const fieldTargetId = /^numeric\.values\.([a-z][a-z0-9_]{1,119})(?:\.|$)/.exec(issue.field_path)?.[1];
+    return numericTargets.find((target) => target.key === issue.target_id
+      || target.key === issue.authoring_id
+      || target.key === fieldTargetId
+      || (Boolean(target.saved_authoring_id && issue.authoring_id)
+        && target.saved_authoring_id === issue.authoring_id))
+    ?? null;
+  };
+
+  const numericLabelForIssue = (
+    issue: CurrentDraftValidation["issues"][number],
+    target: AuthoringNumericTarget | null,
+  ): string | null => {
+    if (target && currentDraft) return numericTargetReadableLabel(target, currentDraft);
+    if (issue.parameter_label) return issue.parameter_label;
+    const authoringId = issue.authoring_id
+      ?? /^numeric\.values\.([a-z][a-z0-9_]{1,119})(?:\.|$)/.exec(issue.field_path)?.[1];
+    return authoringId
+      ? currentDraft?.numeric?.values.find((item) => item.authoring_id === authoringId)?.label ?? null
+      : null;
+  };
+
+  const issueMessage = (
+    issue: CurrentDraftValidation["issues"][number],
+    target: AuthoringNumericTarget | null,
+    displayLabel: string | null,
+  ) => {
+    let message = presentCombatDiagnosticMessage(issue.message, issue.rule_code);
+    if (issue.rule_code === "NUMERIC_TARGET_DEFINITION_REQUIRED" && message.includes("Typed Skill IR")) {
+      const slot = validationIssueSkillSlot(issue);
+      const skillName = slot ? skillLabel(slot) : "当前";
+      message = `${skillName}技能只有可读说明，尚无可复核的结构化机制来源；系统没有从说明文字推断数值目标。先审核机制，再查看可用的数值候选。`;
+    }
+    if (issue.rule_code === "NUMERIC_MECHANIC_COVERAGE_REQUIRED") {
+      message = message
+        .replace(/\bdamage\b/gi, "伤害")
+        .replace(/\bresource_gain\b/gi, "资源获取")
+        .replace(/\bresource_spend\b/gi, "资源消耗")
+        .replace(/\bheal\b/gi, "治疗")
+        .replace(/\bshield\b/gi, "护盾");
+    }
+    const label = displayLabel ?? (target ? currentDraft ? numericTargetReadableLabel(target, currentDraft) : target.purpose : null);
+    if (!label) return message;
+    const authoringId = issue.authoring_id
+      ?? /^numeric\.values\.([a-z][a-z0-9_]{1,119})(?:\.|$)/.exec(issue.field_path)?.[1];
+    for (const identifier of [target?.key, target?.saved_authoring_id, authoringId, issue.target_id]) {
+      if (identifier) {
+        message = message.replaceAll(`（${identifier}）`, "").replaceAll(identifier, label);
+      }
+    }
+    return message;
+  };
+
+  const issueIsFocused = (issueId: string, fieldPath: string | null) =>
+    focusedIssue === issueId || Boolean(fieldPath && focusedIssue === fieldPath);
+  const currentDraftGroupDisplayTitle = (group: ReturnType<typeof groupCurrentDraftIssues>[number]) => {
+    const firstIssue = group.issues[0];
+    const decisionIssue = group.issues.find(isMechanicDecisionIssue);
+    if (decisionIssue) return group.title;
+    const target = numericTargetForIssue(firstIssue);
+    const numericLabel = numericLabelForIssue(firstIssue, target);
+    const slot = validationIssueSkillSlot(firstIssue)
+      ?? (target?.skill_slot && SLOTS.some((item) => item.id === target.skill_slot)
+        ? target.skill_slot as CombatSkillSlotV2
+        : null);
+    const authoringId = firstIssue.authoring_id
+      ?? /^numeric\.values\.([a-z][a-z0-9_]{1,119})(?:\.|$)/.exec(firstIssue.field_path)?.[1];
+    const isInternalLabel = Boolean(numericLabel && /^[a-z][a-z0-9_]{2,}$/.test(numericLabel));
+    const constellationId = firstIssue.decision_constellation_id
+      ?? target?.constellation_id
+      ?? /^c([1-6])_/i.exec(authoringId ?? "")?.[1]?.replace(/^/, "C");
+    const titleRule = group.title.split(" · ").at(-1) ?? group.title;
+
+    if (numericLabel && !isInternalLabel) {
+      const prefix = /^C[1-6]\s+命座/.test(numericLabel)
+        ? numericLabel
+        : constellationId ? `${constellationId} · ${numericLabel}`
+          : slot ? `${skillLabel(slot)} · ${numericLabel}` : numericLabel;
+      return `${prefix} · ${titleRule}`;
+    }
+    if (slot) return `${skillLabel(slot)} · ${titleRule}`;
+    const summary = issueMessage(firstIssue, target, numericLabel);
+    return summary.length > 92 ? `${summary.slice(0, 89)}…` : summary;
+  };
+
+  const groupedRunPages = diagnosticModel?.groups.flatMap((group) => {
+    const issues = diagnosticModel.issues.filter((issue) =>
+      group.issueIds.includes(issue.id) && runIssueIds.has(issue.id),
+    );
+    return issues.length > 0
+      ? [{id: `run:${group.id}`, title: group.title, count: issues.length, group, issues}]
+      : [];
+  }) ?? [];
+  const groupedRunIssueIds = new Set(groupedRunPages.flatMap((page) => page.issues.map((issue) => issue.id)));
+  const ungroupedRunPages = runIssues
+    .filter((issue) => !groupedRunIssueIds.has(issue.id))
+    .map((issue) => ({
+      id: `run-issue:${issue.id}`,
+      title: issue.title,
+      count: 1,
+      issue,
+    }));
+  const hasNumericDraftIssue = currentDraftIssues.some((issue) =>
+    issue.field_path.startsWith("numeric.") || issue.rule_code.startsWith("NUMERIC_"),
+  );
+  const problemPages = [
+    ...currentDraftIssueGroups.map((group) => ({
+      id: `draft:${group.id}`,
+      title: currentDraftGroupDisplayTitle(group),
+      count: group.issues.length,
+      section: "当前 Draft",
+    })),
+    ...groupedRunPages.map((page) => ({
+      id: page.id,
+      title: page.title,
+      count: page.count,
+      section: "生成任务",
+    })),
+    ...ungroupedRunPages.map((page) => ({
+      id: page.id,
+      title: page.title,
+      count: page.count,
+      section: "生成任务",
+    })),
+    ...(unresolvedMechanicSourceCount > 0
+      ? [{id: "workflow:mechanics", title: "待审核的机制来源", count: unresolvedMechanicSourceCount, section: "审核任务"}]
+      : []),
+    ...(needsNumeric && !hasNumericDraftIssue
+      ? [{id: "workflow:numeric", title: "待设计的技能数值", count: 1, section: "审核任务"}]
+      : []),
+  ];
+  const matchingDraftGroup = focusedIssue
+    ? currentDraftIssueGroups.find((group) => group.issues.some((issue) =>
+      issue.field_path === focusedIssue || issue.source_path === focusedIssue,
+    ))
+    : undefined;
+  const matchingRunGroup = focusedIssue
+    ? groupedRunPages.find((page) => page.issues.some((issue) =>
+      issue.id === focusedIssue || issuePath(issue) === focusedIssue,
+    ))
+    : undefined;
+  const matchingUngroupedRunPage = focusedIssue
+    ? ungroupedRunPages.find((page) =>
+      page.issue.id === focusedIssue || issuePath(page.issue) === focusedIssue,
+    )
+    : undefined;
+  const focusPage = focusedIssue
+    ? problemPages.find((page) => page.id === focusedIssue)
+      ?? problemPages.find((page) => page.id === `draft:${matchingDraftGroup?.id}`)
+      ?? problemPages.find((page) => page.id === matchingRunGroup?.id)
+      ?? problemPages.find((page) => page.id === matchingUngroupedRunPage?.id)
+    : null;
+  const pageSelectionReady = validationLoadState === "READY" || validationLoadState === "NOT_REQUIRED";
+  const selectedPageId = pageSelectionReady
+    ? focusPage?.id ?? problemPages[0]?.id ?? null
+    : null;
+  const selectedPageIndex = problemPages.findIndex((page) => page.id === selectedPageId);
+  const selectedPage = problemPages[selectedPageIndex] ?? null;
+  useLayoutEffect(() => {
+    const content = detailContentRef.current;
+    const pager = pagerRef.current;
+    if (!content) return;
+    if (!pageSelectionReady || !selectedPage || !pager) {
+      content.style.maxHeight = "";
+      return;
+    }
+
+    let measurementFrame: number | null = null;
+    let previousGeometry: {contentTop: number; pagerTop: number} | null = null;
+    let stableFrames = 0;
+    // One synchronous bound plus at most four paint-frame rechecks lets sticky
+    // positioning settle without leaving a continuous measurement loop.
+    const maxMeasurementFrames = 4;
+    let measurementFramesRemaining = 0;
+    const measureUntilStable = () => {
+      measurementFrame = null;
+      if (!content.isConnected || !pager.isConnected) return;
+
+      const contentTop = content.getBoundingClientRect().top;
+      const pagerBox = pager.getBoundingClientRect();
+      const pagerTop = getComputedStyle(pager).position === "sticky"
+        ? Math.min(pagerBox.top, window.innerHeight - pagerBox.height)
+        : pagerBox.top;
+      const availableHeight = Math.max(0, pagerTop - contentTop);
+      const maxHeight = `${availableHeight}px`;
+      const maxHeightChanged = content.style.maxHeight !== maxHeight;
+      if (maxHeightChanged) content.style.maxHeight = maxHeight;
+
+      const geometryStable = previousGeometry !== null
+        && Math.abs(previousGeometry.contentTop - contentTop) < 0.5
+        && Math.abs(previousGeometry.pagerTop - pagerTop) < 0.5
+        && !maxHeightChanged;
+      stableFrames = geometryStable ? stableFrames + 1 : 0;
+      previousGeometry = {contentTop, pagerTop};
+
+      // Sticky positioning can settle after the first layout pass. Continue
+      // for a few stable frames so the content bound uses the final pager top.
+      if (stableFrames < 2 && measurementFramesRemaining > 0) {
+        measurementFramesRemaining -= 1;
+        measurementFrame = window.requestAnimationFrame(measureUntilStable);
+      }
+    };
+    const scheduleMeasurement = () => {
+      if (measurementFrame !== null) return;
+      previousGeometry = null;
+      stableFrames = 0;
+      measurementFramesRemaining = maxMeasurementFrames;
+      measurementFrame = window.requestAnimationFrame(measureUntilStable);
+    };
+
+    const resizeObserver = new ResizeObserver(scheduleMeasurement);
+    resizeObserver.observe(content);
+    resizeObserver.observe(pager);
+    window.addEventListener("resize", scheduleMeasurement);
+    window.addEventListener("scroll", scheduleMeasurement, {passive: true});
+    // Set the first bound during layout so READY content cannot paint under the footer.
+    measurementFramesRemaining = maxMeasurementFrames;
+    measureUntilStable();
+
+    return () => {
+      if (measurementFrame !== null) window.cancelAnimationFrame(measurementFrame);
+      resizeObserver.disconnect();
+      window.removeEventListener("resize", scheduleMeasurement);
+      window.removeEventListener("scroll", scheduleMeasurement);
+      content.style.maxHeight = "";
+    };
+  }, [pageSelectionReady, selectedPageId]);
+  const selectedDraftGroup = currentDraftIssueGroups.find((group) => selectedPageId === `draft:${group.id}`);
+  const selectedDraftIssue = selectedDraftGroup?.issues[0] ?? null;
+  const selectedDraftSlot = selectedDraftIssue ? validationIssueSkillSlot(selectedDraftIssue) : null;
+  const selectedDraftPath = selectedDraftGroup?.issues.find(isMechanicDecisionIssue)?.source_path
+    ?? selectedDraftIssue?.source_path
+    ?? selectedDraftIssue?.field_path
+    ?? null;
+  const selectedDraftHasNumericIssue = Boolean(selectedDraftGroup?.issues.some((issue) =>
+    issue.field_path.startsWith("numeric.") || issue.rule_code.startsWith("NUMERIC_"),
+  ));
+  const selectedRunIssue = groupedRunPages.find((page) => page.id === selectedPageId)?.issues[0]
+    ?? ungroupedRunPages.find((page) => page.id === selectedPageId)?.issue
+    ?? null;
+  const selectedRunPath = selectedRunIssue ? issuePath(selectedRunIssue) : null;
+  const selectedRunSlot = selectedRunIssue
+    ? selectedRunIssue.target.slot ?? skillSlotFromFieldPath(selectedRunPath)
+    : null;
+  const selectedRunIsGenerationIssue = selectedRunIssue
+    ? selectedRunIssue.target.source === "stage_b" || selectedRunIssue.target.source === "stage_c" || selectedRunIssue.target.source === "task"
+    : false;
+  const selectPageOffset = (offset: number) => {
+    const nextPage = problemPages[selectedPageIndex + offset];
+    if (nextPage) onSelectIssueGroup(nextPage.id);
+  };
+
+  useEffect(() => {
+    const runDiagnosticsReady = Boolean(run && run.status !== "QUEUED" && run.status !== "RUNNING");
+    const requestedDraftId = new URLSearchParams(window.location.search).get("draft_id");
+    if (
+      restoreScrollY === null
+      || validationLoadState === "LOADING"
+      || (requestedDraftId !== null && (!currentDraft || !validation))
+      || (!currentDraft && !runDiagnosticsReady)
+    ) return;
+    let secondFrame: number | null = null;
+    let restoreTimer: number | null = null;
+    const firstFrame = window.requestAnimationFrame(() => {
+      secondFrame = window.requestAnimationFrame(() => {
+        restoreTimer = window.setTimeout(() => {
+          const maxScrollY = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+          window.scrollTo({top: Math.min(restoreScrollY, maxScrollY)});
+          onScrollRestored();
+        }, 50);
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(firstFrame);
+      if (secondFrame !== null) window.cancelAnimationFrame(secondFrame);
+      if (restoreTimer !== null) window.clearTimeout(restoreTimer);
+    };
+  }, [currentDraft, onScrollRestored, restoreScrollY, run, selectedPageId, validation, validationLoadState]);
+
+  return <section className="combat-problem-view" aria-label="问题处理" data-testid="combat-problem-view">
+    <header className="combat-module-section-heading">
+      <div>
+        <p className="section-label">Evaluation Layer · 当前诊断</p>
+        <h2>问题处理</h2>
+        <p>按根因逐组查看。未通过校验、已审核和 Runtime 已验证是不同状态。</p>
+      </div>
+    </header>
+
+    <div
+      className="combat-problem-workspace"
+      data-testid="combat-problem-workspace"
+      aria-busy={validationLoadState === "LOADING"}
+    >
+      <nav className="combat-problem-categories" aria-label="问题分类" data-testid="combat-problem-categories">
+        {validationLoadState === "LOADING" && <div className="combat-problem-loading-nav" aria-hidden="true">
+          <span className="combat-problem-loading-bar combat-problem-loading-bar-heading" />
+          {Array.from({length: 5}, (_, index) => <span className="combat-problem-loading-bar" key={index} />)}
+        </div>}
+        {validationLoadState === "FAILED" && <p className="combat-problem-load-nav-error" role="alert">Draft 诊断读取失败</p>}
+        {pageSelectionReady && (["当前 Draft", "生成任务", "审核任务"] as const).map((section) => {
+          const pages = problemPages.filter((page) => page.section === section);
+          if (pages.length === 0) return null;
+          return <section className="combat-problem-category-section" key={section}>
+            <h3>{section}<span>{pages.reduce((total, page) => total + page.count, 0)}</span></h3>
+            {pages.map((page) => <button
+              className="combat-problem-category"
+              type="button"
+              key={page.id}
+              data-testid="combat-problem-category"
+              data-group-id={page.id}
+              aria-current={page.id === selectedPageId ? "page" : undefined}
+              onClick={() => onSelectIssueGroup(page.id)}
+            >
+              <span>{page.title}</span><small>{page.count}</small>
+            </button>)}
+          </section>;
+        })}
+      </nav>
+
+      <main className="combat-problem-detail" data-testid="combat-problem-detail">
+        <div ref={detailContentRef} className="combat-problem-detail-content" data-testid="combat-problem-detail-content">
+        {validationLoadState === "LOADING" && <section
+          className="combat-problem-loading-state"
+          role="status"
+          aria-live="polite"
+          data-testid="combat-problem-loading"
+        >
+          <h3>正在读取当前 Draft 诊断</h3>
+          <p>问题分类和焦点会在这份草稿的校验结果到齐后显示。</p>
+          <span className="combat-problem-loading-bar combat-problem-loading-bar-wide" aria-hidden="true" />
+          <span className="combat-problem-loading-bar combat-problem-loading-bar-medium" aria-hidden="true" />
+          <span className="combat-problem-loading-bar combat-problem-loading-bar-short" aria-hidden="true" />
+        </section>}
+        {validationLoadState === "FAILED" && <section
+          className="combat-problem-load-error"
+          role="alert"
+          data-testid="combat-problem-load-error"
+        >
+          <h3>未能读取当前 Draft 诊断</h3>
+          <p>{validationLoadMessage ?? "当前校验结果不可用；问题分类尚未刷新。"}</p>
+          <button className="button-primary" type="button" onClick={onRetryValidation}>重试读取当前 Draft</button>
+        </section>}
+        {pageSelectionReady && <>
+        <p className="combat-problem-shared-guidance">
+          当前仅显示选中的问题组。原始校验内容保留在折叠详情中；没有已生成候选时，未知值会保持未知。AI 操作需由用户主动确认；草稿保存不代表定稿、Runtime 验证或 Canon 发布。
+        </p>
+        {currentDraftIssues.length > 0 && <section className="combat-problem-section" aria-label="当前草稿校验问题">
+      <header><h3>当前 Draft 校验 · revision {validation?.revision}</h3><span>{currentDraftIssues.length} 项 · {currentDraftIssueGroups.length} 组根因</span></header>
+      {currentDraftIssueGroups.filter((group) => selectedPageId === `draft:${group.id}`).map((group) => {
+        const firstIssue = group.issues[0];
+        const decisionIssue = group.issues.find(isMechanicDecisionIssue);
+        const target = numericTargetForIssue(decisionIssue ?? firstIssue);
+        const numericLabel = numericLabelForIssue(decisionIssue ?? firstIssue, target);
+        const slot = validationIssueSkillSlot(decisionIssue ?? firstIssue)
+          ?? (target?.skill_slot && SLOTS.some((item) => item.id === target.skill_slot)
+            ? target.skill_slot as CombatSkillSlotV2
+            : null);
+        const diagnostic = currentDraftDiagnostics.get(firstIssue.field_path);
+        const decisionScope = decisionIssue?.decision_constellation_id
+          ? `${decisionIssue.decision_constellation_id} 命座`
+          : target?.constellation_id
+            ? `${target.constellation_id} 命座`
+          : slot ? `${skillLabel(slot)}技能` : "关联机制";
+        const groupTitle = currentDraftGroupDisplayTitle(group);
+        const issueSummary = decisionIssue
+          ? decisionIssue.message
+          : [...new Set(group.issues.map((issue) => issueMessage(issue, target, numericLabelForIssue(issue, numericTargetForIssue(issue)))))].join("；");
+        const validationBasis = decisionIssue
+          ? null
+          : diagnostic?.possibleCause ?? "此项来自当前 Authoring Draft Validator；系统没有进一步的来源证据。";
+        const groupActionIssue = decisionIssue ?? firstIssue;
+        const groupActionPath = groupActionIssue.source_path ?? groupActionIssue.field_path;
+        const decisionConstellationId = decisionIssue?.decision_constellation_id ?? target?.constellation_id;
+        const primaryActionLabel = decisionIssue
+          ? decisionConstellationId
+            ? `查看 ${decisionConstellationId} 机制来源`
+            : slot ? `查看 ${skillLabel(slot)} 机制来源` : "查看关联机制来源"
+          : slot
+            ? `审核 ${skillLabel(slot)} 技能`
+            : target && currentDraft
+              ? `查看 ${numericTargetReadableLabel(target, currentDraft)} 数值目标`
+              : null;
+        const suggestedActions = decisionIssue
+          ? [`查看${decisionScope}效果与对应历史审核记录`, decisionIssue.decision_status === "SOURCE_MISMATCH"
+            ? "来源指纹已变化；旧决定不会自动沿用，需要人工重新审核"
+            : decisionIssue.decision_status === "REJECTED" || decisionIssue.decision_status === "SUPERSEDED"
+              ? "现有决定不能恢复为有效来源；请重新审核对应机制"
+              : "核对已批准决定、来源字段与当前机制是否匹配"]
+          : numericLabel
+            ? [`查看${numericLabel ?? "关联数值目标"}及所属机制`, "如没有可信数值依据，进入 V6 联合流程生成候选并审核；确认前不会写入 Draft"]
+          : target
+            ? [`查看${numericLabel ?? "关联数值目标"}及所属机制`, "如没有可信数值依据，进入 V6 联合流程生成候选并审核；确认前不会写入 Draft"]
+            : diagnostic?.suggestedActions ?? ["返回方案审核并定位对应技能或数值目标", "查看专业详情确认缺失信息后再决定修改"];
+        return <section className="combat-problem-group combat-current-draft-problem-group" key={group.id} data-testid="combat-current-draft-problem-group" data-group-id={group.id}>
+          <header>
+            <div>
+              <h4>{groupTitle} <span>{group.issues.length} 项</span></h4>
+              <p>{issueSummary}</p>
+              {validationBasis && <p>可能原因：{validationBasis}</p>}
+            </div>
+          </header>
+          <p className="combat-problem-repair-guidance"><strong>可执行操作：</strong>{suggestedActions.join("；")}</p>
+          {primaryActionLabel && <div className="combat-problem-primary-actions">
+            <button
+              className={decisionIssue ? "button-primary" : "button-secondary"}
+              type="button"
+              data-testid="combat-problem-primary-action"
+              onClick={() => onReviewIssue(slot, groupActionPath)}
+            >{primaryActionLabel}</button>
+          </div>}
+          <details>
+            <summary>查看 {group.issues.length} 条原始校验诊断</summary>
+            {group.issues.map((issue) => {
+              const issueSlot = validationIssueSkillSlot(issue);
+              const issuePath = issue.source_path ?? issue.field_path;
+              const focused = issueIsFocused(issue.field_path, issue.field_path);
+              return <article className="combat-problem-item" key={`${issue.field_path}:${issue.rule_code}`} data-focused={focused} data-issue-path={issue.field_path}>
+                <div>
+                  <strong>{issue.message}</strong>
+                  <small>{issue.rule_code} · {issue.field_path}</small>
+                </div>
+                <button className="button-secondary" type="button" onClick={() => onReviewIssue(issueSlot, issuePath)}>
+                  {isMechanicDecisionIssue(issue)
+                    ? `查看${issue.decision_constellation_id ?? (issueSlot ? skillLabel(issueSlot) : "关联")}机制来源`
+                    : "定位此项"}
+                </button>
+              </article>;
+            })}
+          </details>
+        </section>;
+      })}
+    </section>}
+
+    {groupedRunPages.filter((page) => page.id === selectedPageId).map(({id, group, issues}) => <section className="combat-problem-section" aria-label="生成任务诊断" key={id} data-testid="combat-selected-run-problem-group">
+      <header><h3>{group.title}</h3><span>{issues.length} 项 · 任务 {run?.status ?? "状态未知"}</span></header>
+      <p>{group.summary}</p>
+      {issues.map((issue) => {
+        const path = issuePath(issue);
+        const slot = issue.target.slot ?? skillSlotFromFieldPath(path);
+        const focused = issueIsFocused(issue.id, path);
+        const generationIssue = issue.target.source === "stage_b" || issue.target.source === "stage_c" || issue.target.source === "task";
+        return <article className="combat-problem-item" key={issue.id} data-focused={focused} data-issue-id={issue.id}>
+          <div>
+            <strong>{slot ? `${skillLabel(slot)} · ` : "任务诊断 · "}{issue.title}</strong>
+            <p>{issue.explanation}</p>
+            <p><strong>系统建议：</strong>{issue.suggestedActions.join("；")}</p>
+            <details>
+              <summary>查看原始诊断与来源证据</summary>
+              <p>可能原因：{issue.possibleCause}</p>
+              <p>对 Draft 的影响：{issue.draftImpact}</p>
+              <pre>{JSON.stringify({target: issue.target, technicalDetails: issue.technicalDetails}, null, 2)}</pre>
+            </details>
+          </div>
+          <button className="button-secondary" type="button" onClick={() => generationIssue
+            ? onGenerationIssue(slot, issue.id)
+            : onReviewIssue(slot, path)}>
+            {generationIssue ? "打开生成任务诊断" : "返回方案审核并定位"}
+          </button>
+        </article>;
+      })}
+    </section>)}
+
+    {ungroupedRunPages.filter((page) => page.id === selectedPageId).map(({id, issue}) => {
+      const path = issuePath(issue);
+      const slot = issue.target.slot ?? skillSlotFromFieldPath(path);
+      return <section className="combat-problem-section" aria-label="生成任务诊断" key={id} data-testid="combat-selected-run-problem-group">
+        <header><h3>{slot ? `${skillLabel(slot)} · ` : "任务诊断 · "}{issue.title}</h3><span>1 项</span></header>
+        <p>{issue.explanation}</p>
+        <p><strong>系统建议：</strong>{issue.suggestedActions.join("；")}</p>
+        <details><summary>查看原始诊断与来源证据</summary><pre>{JSON.stringify({target: issue.target, technicalDetails: issue.technicalDetails}, null, 2)}</pre></details>
+        <button className="button-secondary" type="button" onClick={() => onGenerationIssue(slot, issue.id)}>打开生成任务诊断</button>
+      </section>;
+    })}
+
+    {selectedPageId === "workflow:mechanics" && <section className="combat-problem-group" data-testid="combat-selected-workflow-problem">
+      <h3>还有 {unresolvedMechanicSourceCount} 个机制来源待审核</h3>
+      <p>来源信息需要结合当前技能文本和已保存证据审核。系统不会根据匿名序号或缺失字段自动推断正式机制。</p>
+    </section>}
+    {selectedPageId === "workflow:numeric" && <section className="combat-problem-group" data-testid="combat-selected-workflow-problem">
+      <h3>技能数值仍有待设计或校准内容</h3>
+      <p>当前没有可恢复的确定值；未知值保持未填写，不使用占位数字解除校验。</p>
+    </section>}
+        {!selectedPage && <p className="combat-problem-empty" role="status">当前没有待处理问题。Runtime 验证与 Canon 发布仍是独立状态。</p>}
+        </>}
+        </div>
+
+        {pageSelectionReady && selectedPage && <footer ref={pagerRef} className="combat-problem-pager" data-testid="combat-problem-pager" aria-label="问题组导航">
+          <button className="button-secondary" type="button" disabled={selectedPageIndex <= 0} onClick={() => selectPageOffset(-1)}>上一组</button>
+          <span aria-live="polite">第 {selectedPageIndex + 1} / {problemPages.length} 组 · {selectedPage.title}</span>
+          {selectedDraftIssue && <button className="button-secondary" type="button" onClick={() => onReviewIssue(selectedDraftSlot, selectedDraftPath)}>打开当前问题</button>}
+          {selectedDraftIssue && selectedDraftHasNumericIssue && <button className="button-primary" type="button" onClick={() => onDesignMissingNumbers(selectedDraftSlot)}>让 AI 设计缺失数值</button>}
+          {selectedRunIssue && <button className="button-secondary" type="button" onClick={() => selectedRunIsGenerationIssue
+            ? onGenerationIssue(selectedRunSlot, selectedRunIssue.id)
+            : onReviewIssue(selectedRunSlot, selectedRunPath)}>打开当前问题</button>}
+          {selectedPageId === "workflow:mechanics" && <button className="button-primary" type="button" onClick={onReviewMechanics}>审核机制来源</button>}
+          {selectedPageId === "workflow:numeric" && <button className="button-primary" type="button" onClick={() => onDesignMissingNumbers(null)}>让 AI 设计缺失数值</button>}
+          <button className="button-secondary" type="button" disabled={selectedPageIndex < 0 || selectedPageIndex >= problemPages.length - 1} onClick={() => selectPageOffset(1)}>下一组</button>
+        </footer>}
+      </main>
+      </div>
+  </section>;
+}
+
 function getNestedText(value: unknown): string {
   return JSON.stringify(value, null, 2);
 }
@@ -5781,96 +8976,127 @@ function creativeBriefStorageKey(characterId: string): string {
   return `combat-designer-creative-brief:${characterId}`;
 }
 
-const SESSION_STORAGE_CHANGE_EVENT = "combat-designer:session-storage-change";
-const CREATIVE_BRIEF_STORAGE_CHANGE_EVENT = "combat-designer:creative-brief-change";
-const CREATIVE_BRIEF_STORAGE_ERROR = Symbol("creative-brief-storage-error");
+const CREATIVE_BRIEF_STORAGE_READ_FAILED = "\u0000CREATIVE_BRIEF_STORAGE_READ_FAILED";
 
-function subscribeToSessionStorage(onChange: () => void): () => void {
-  window.addEventListener(SESSION_STORAGE_CHANGE_EVENT, onChange);
-  return () => window.removeEventListener(SESSION_STORAGE_CHANGE_EVENT, onChange);
-}
-
-function readSessionStorageItem(key: string | null): string | null {
+function readCreativeBriefStorageSnapshot(key: string | null): string | null {
   if (!key) return null;
   try {
-    return window.sessionStorage.getItem(key);
+    return window.localStorage.getItem(key);
   } catch {
-    return null;
+    return CREATIVE_BRIEF_STORAGE_READ_FAILED;
   }
 }
 
-function useSessionStorageItem(key: string | null): string | null {
-  const getSnapshot = useCallback(() => readSessionStorageItem(key), [key]);
-  return useSyncExternalStore(subscribeToSessionStorage, getSnapshot, () => null);
-}
-
-function subscribeToCreativeBriefStorage(onChange: () => void): () => void {
-  window.addEventListener("storage", onChange);
-  window.addEventListener(CREATIVE_BRIEF_STORAGE_CHANGE_EVENT, onChange);
-  return () => {
-    window.removeEventListener("storage", onChange);
-    window.removeEventListener(CREATIVE_BRIEF_STORAGE_CHANGE_EVENT, onChange);
+function subscribeToCreativeBriefStorage(key: string | null, onStoreChange: () => void): () => void {
+  if (!key) return () => {};
+  const handleStorage = (event: StorageEvent) => {
+    if (event.key === null || event.key === key) onStoreChange();
   };
+  window.addEventListener("storage", handleStorage);
+  return () => window.removeEventListener("storage", handleStorage);
 }
 
-function readCreativeBriefSnapshot(characterId: string): string | null | typeof CREATIVE_BRIEF_STORAGE_ERROR {
-  if (!characterId) return null;
+function authoringDraftCreativeBriefStorageKey(characterId: string, draftId: string): string {
+  return `${creativeBriefStorageKey(characterId)}:draft:${draftId}`;
+}
+
+const LEGACY_DRAFT_NAMES_KEY_PREFIX = "combat-designer-draft-names:";
+
+function legacyAuthoringDraftNamesSnapshot(characterId: string): string {
+  if (!characterId) return "{}";
   try {
-    return window.localStorage.getItem(creativeBriefStorageKey(characterId));
+    return window.localStorage.getItem(`${LEGACY_DRAFT_NAMES_KEY_PREFIX}${characterId}`) ?? "{}";
   } catch {
-    return CREATIVE_BRIEF_STORAGE_ERROR;
+    return "{}";
   }
 }
 
-function useCreativeBriefStorage(characterId: string): string | null | typeof CREATIVE_BRIEF_STORAGE_ERROR {
-  const getSnapshot = useCallback(() => readCreativeBriefSnapshot(characterId), [characterId]);
-  return useSyncExternalStore(subscribeToCreativeBriefStorage, getSnapshot, () => null);
+function parseLegacyAuthoringDraftNames(snapshot: string): Record<string, string> {
+  try {
+    const parsed = asRecord(JSON.parse(snapshot));
+    if (!parsed) return {};
+    return Object.fromEntries(Object.entries(parsed).filter((entry): entry is [string, string] =>
+      typeof entry[1] === "string" && entry[1].trim().length > 0));
+  } catch {
+    return {};
+  }
 }
 
-function replaceAuthoringDraftQuery(draftId: string | null, characterId?: string | null): void {
+function subscribeToLegacyAuthoringDraftNames(onStoreChange: () => void): () => void {
+  const handleStorage = (event: StorageEvent) => {
+    if (event.key === null || event.key.startsWith(LEGACY_DRAFT_NAMES_KEY_PREFIX)) onStoreChange();
+  };
+  window.addEventListener("storage", handleStorage);
+  return () => window.removeEventListener("storage", handleStorage);
+}
+
+function authoringDraftDisplayName(item: CombatAuthoringDraftListItem, legacyNames: Record<string, string>): string {
+  if (item.display_name?.trim()) return item.display_name.trim();
+  if (legacyNames[item.draft_id]?.trim()) return legacyNames[item.draft_id].trim();
+  const createdAt = new Date(item.created_at);
+  const date = Number.isNaN(createdAt.valueOf())
+    ? item.draft_id.slice(-6)
+    : createdAt.toLocaleString("zh-CN", {month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit"});
+  return `${item.character_name || "角色"} · 方案 · ${date}`;
+}
+
+function replaceCombatRunQuery(runId: string): void {
   const url = new URL(window.location.href);
-  if (draftId) url.searchParams.set("draft_id", draftId);
-  else url.searchParams.delete("draft_id");
-  if (characterId !== undefined) {
-    if (characterId) url.searchParams.set("character_id", characterId);
-    else url.searchParams.delete("character_id");
-  }
+  url.searchParams.set("run_id", runId);
   window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
 }
 
-const COMBAT_DESIGNER_LOCATION_CHANGE_EVENT = "combat-designer-location-change";
-
-function subscribeToCombatDesignerLocation(onChange: () => void): () => void {
-  window.addEventListener("popstate", onChange);
-  window.addEventListener(COMBAT_DESIGNER_LOCATION_CHANGE_EVENT, onChange);
-  return () => {
-    window.removeEventListener("popstate", onChange);
-    window.removeEventListener(COMBAT_DESIGNER_LOCATION_CHANGE_EVENT, onChange);
-  };
-}
-
-function getCombatDesignerLocationSearch(): string {
-  return window.location.search;
+function designFirstEditStorageKey(runId: string): string {
+  return `combat-designer-design-first-edit:${runId}`;
 }
 
 export function CombatDesigner() {
   const [roster, setRoster] = useState<CombatDesignerRosterResponse | null>(null);
+  const [rosterLoadStatus, setRosterLoadStatus] = useState<"loading" | "loaded" | "error">("loading");
+  const [rosterLoadError, setRosterLoadError] = useState<string | null>(null);
   const [drafts, setDrafts] = useState<CombatSkillKitDraftRecord[]>([]);
   const [authoringDrafts, setAuthoringDrafts] = useState<CombatAuthoringDraftListItem[]>([]);
   const [authoringDraftListStatus, setAuthoringDraftListStatus] = useState<"loading" | "loaded" | "error">("loading");
   const [authoringDraftListError, setAuthoringDraftListError] = useState<string | null>(null);
   const [selectedAuthoringDraftId, setSelectedAuthoringDraftId] = useState("");
+  const [renamingAuthoringDraftId, setRenamingAuthoringDraftId] = useState("");
+  const [authoringDraftNameInput, setAuthoringDraftNameInput] = useState("");
   const [draftLoadFailure, setDraftLoadFailure] = useState<DraftLoadFailure | null>(null);
   const [staleRememberedDraft, setStaleRememberedDraft] = useState<{
     characterId: string;
     selection: SavedDraftSelection;
   } | null>(null);
   const [directAuthoringDraft, setDirectAuthoringDraft] = useState<AuthoringDraftRecord | null>(null);
-  const directAuthoringDraftRef = useRef<AuthoringDraftRecord | null>(null);
-  useEffect(() => {
-    directAuthoringDraftRef.current = directAuthoringDraft;
-  }, [directAuthoringDraft]);
+  const [persistedV6Candidate, setPersistedV6Candidate] = useState<CombatDesignerGenerationRun | null>(null);
+  const [candidateDiscoveryError, setCandidateDiscoveryError] = useState<string | null>(null);
+  const [candidateLookup, setCandidateLookup] = useState<{key: string | null; status: CandidateLookupStatus}>({key: null, status: "idle"});
+  const [savedAuthoringEditorDirtyKey, setSavedAuthoringEditorDirtyKey] = useState<string | null>(null);
+  const [unsavedDialogOpen, setUnsavedDialogOpen] = useState(false);
+  const [unsavedDialogSaving, setUnsavedDialogSaving] = useState(false);
+  const [deleteDraftTarget, setDeleteDraftTarget] = useState<{draftId: string; characterId: string; revision: number; displayName: string} | null>(null);
   const [selectedCharacterId, setSelectedCharacterId] = useState("");
+  const legacyDraftNamesSnapshot = useSyncExternalStore(
+    subscribeToLegacyAuthoringDraftNames,
+    useCallback(() => legacyAuthoringDraftNamesSnapshot(selectedCharacterId), [selectedCharacterId]),
+    () => "{}",
+  );
+  const legacyAuthoringDraftNames = useMemo(
+    () => parseLegacyAuthoringDraftNames(legacyDraftNamesSnapshot),
+    [legacyDraftNamesSnapshot],
+  );
+  const [designFirstHistoryResult, setDesignFirstHistoryResult] = useState<{
+    characterId: string;
+    runs: Awaited<ReturnType<typeof apiClient.listCombatDesignFirstHistory>>["runs"];
+    status: "loaded" | "error";
+  } | null>(null);
+  const designFirstHistory = designFirstHistoryResult?.characterId === selectedCharacterId
+    ? designFirstHistoryResult.runs
+    : [];
+  const designFirstHistoryStatus = !selectedCharacterId
+    ? "idle"
+    : designFirstHistoryResult?.characterId === selectedCharacterId
+      ? designFirstHistoryResult.status
+      : "loading";
   const [characterContext, setCharacterContext] = useState<Record<string, unknown>>({});
   const [creativeContextStatus, setCreativeContextStatus] = useState<CharacterCreativeContextStatus | null>(null);
   const [kit, setKit] = useState<CombatSkillKitV2 | null>(null);
@@ -5878,22 +9104,62 @@ export function CombatDesigner() {
   const [draftRecord, setDraftRecord] = useState<CombatSkillKitDraftRecord | null>(null);
   const [activePanel, setActivePanel] = useState<Panel>("kit");
   const [activeSkill, setActiveSkill] = useState<CombatSkillSlotV2>("basic_attack");
-  const moduleLocationSearch = useSyncExternalStore(
-    subscribeToCombatDesignerLocation,
-    getCombatDesignerLocationSearch,
-    () => "",
-  );
-  const moduleRoute = useMemo(
-    () => parseCombatDesignerModuleRoute(moduleLocationSearch),
-    [moduleLocationSearch],
-  );
-  const [v6CandidateRun, setV6CandidateRun] = useState<CombatSkillKitGenerationRunV2 | null>(null);
-  const [v6CandidateState, setV6CandidateState] = useState<"idle" | "loading" | "loaded" | "error">("idle");
-  const [v6CandidateError, setV6CandidateError] = useState<string | null>(null);
-  const [v6CandidateBusy, setV6CandidateBusy] = useState(false);
-  const [v6RevisionBusy, setV6RevisionBusy] = useState(false);
-  const [savedAuthoringEditorDirty, setSavedAuthoringEditorDirty] = useState(false);
-  const [savedAuthoringEditorBusy, setSavedAuthoringEditorBusy] = useState(false);
+  const [moduleRoute, setModuleRoute] = useState<CombatDesignerModuleRoute>(() => parseCombatDesignerModuleRoute(""));
+  const [selectedV6RunId, setSelectedV6RunId] = useState<string | null>(null);
+  const [pendingProblemScrollY, setPendingProblemScrollY] = useState<number | null>(null);
+  const [legacyCombinedMode, setLegacyCombinedMode] = useState(false);
+  const moduleRouteRef = useRef(moduleRoute);
+  useLayoutEffect(() => {
+    moduleRouteRef.current = moduleRoute;
+  }, [moduleRoute]);
+  useEffect(() => {
+    if (!selectedCharacterId) return;
+
+    let active = true;
+    void apiClient.listCombatDesignFirstHistory(selectedCharacterId).then((runs) => {
+      if (!active) return;
+      setDesignFirstHistoryResult({characterId: selectedCharacterId, runs: runs.runs, status: "loaded"});
+    }).catch(() => {
+      if (!active) return;
+      setDesignFirstHistoryResult({characterId: selectedCharacterId, runs: [], status: "error"});
+    });
+    return () => { active = false; };
+  }, [selectedCharacterId]);
+  const replaceCombatContextQuery = useCallback((
+    characterId: string | null,
+    draftId: string | null,
+    runId?: string | null,
+  ) => {
+    const url = new URL(window.location.href);
+    const scopeChanged = url.searchParams.get("character_id") !== characterId
+      || url.searchParams.get("draft_id") !== draftId;
+    if (characterId) url.searchParams.set("character_id", characterId);
+    else url.searchParams.delete("character_id");
+    if (draftId) url.searchParams.set("draft_id", draftId);
+    else url.searchParams.delete("draft_id");
+    if (runId !== undefined) {
+      if (runId) url.searchParams.set("run_id", runId);
+      else url.searchParams.delete("run_id");
+    } else if (scopeChanged) {
+      url.searchParams.delete("run_id");
+    }
+    if (scopeChanged) url.searchParams.delete("intent");
+    window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+
+    if (scopeChanged) {
+      const nextRoute = parseCombatDesignerModuleRoute(url.search);
+      moduleRouteRef.current = nextRoute;
+      setModuleRoute(nextRoute);
+    }
+  }, []);
+  const autoReviewRunRef = useRef<string | null>(null);
+  const autoDesignFirstRestoreScopeRef = useRef("");
+  const autoDesignFirstRestoreRunRef = useRef("");
+  const historicalRunLoadOperationRef = useRef(0);
+  const activateV6Run = useCallback((runId: string) => {
+    setSelectedV6RunId(runId);
+    replaceCombatRunQuery(runId);
+  }, []);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -5902,24 +9168,31 @@ export function CombatDesigner() {
   const [evaluation, setEvaluation] = useState<CombatSkillKitEvaluation | null>(null);
   const [aiResult, setAiResult] = useState<CombatSkillKitAiResult | null>(null);
   const [pendingAiResult, setPendingAiResult] = useState<CombatSkillKitAiResult | null>(null);
+  const [pendingAiGenerationRunId, setPendingAiGenerationRunId] = useState<string | null>(null);
   const [legacyReviewKey, setLegacyReviewKey] = useState("legacy:restored");
-  const {
-    rootRef: legacyReviewRootRef,
-    start: startLegacyReview,
-    complete: completeLegacyReview,
-    fail: failLegacyReview,
-    cancel: cancelLegacyReview,
-    feedback: legacyReviewFeedback,
-  } = useAIReviewNavigation(kit?.character_id ?? "no-combat-character");
+  const legacyReviewNavigation = useAIReviewNavigation(kit?.character_id ?? "no-combat-character");
+  const {rootRef: legacyReviewRootRef, feedback: legacyReviewFeedback} = legacyReviewNavigation;
   const [pendingAiScope, setPendingAiScope] = useState<string | null>(null);
   const [pendingAiBaseKit, setPendingAiBaseKit] = useState<CombatSkillKitV2 | null>(null);
-  const [generationRun, setGenerationRun] = useState<CombatSkillKitGenerationRunV2 | null>(null);
+  const [pendingAiBaseKitSource, setPendingAiBaseKitSource] = useState<GenerationReviewBaselineSource | null>(null);
+  const [compareOpen, setCompareOpen] = useState(false);
+  const [generationRun, setGenerationRun] = useState<CombatDesignerGenerationRun | null>(null);
+  const [designFirstSourceRunId, setDesignFirstSourceRunId] = useState("");
+  const [designFirstMarkdown, setDesignFirstMarkdown] = useState("");
+  const [designFirstSourceMode, setDesignFirstSourceMode] = useState(false);
+  const [designFirstRejectionFeedback, setDesignFirstRejectionFeedback] = useState("");
   const [authoringWorkflow, setAuthoringWorkflow] = useState<AuthoringWorkflowSnapshot | null>(null);
   const [guidedCompletionRequest, setGuidedCompletionRequest] = useState<GuidedCompletionRequest | null>(null);
+  const [mechanicRecoveryRequest, setMechanicRecoveryRequest] = useState<MechanicRecoveryRequest | null>(null);
   const [guidedProgress, setGuidedProgress] = useState<GuidedCompletionProgress | null>(null);
   const [guidedCancelSignal, setGuidedCancelSignal] = useState(0);
-  const [aiBriefOverride, setAiBriefOverride] = useState<{characterId: string; value: string} | null>(null);
+  const [aiBrief, setAiBrief] = useState("");
+  const [briefSaveState, setBriefSaveState] = useState<"saved" | "local" | "saving" | "failed">("saved");
+  const [briefSaveBaseline, setBriefSaveBaseline] = useState("");
+  const [briefStorageFailed, setBriefStorageFailed] = useState(false);
+  const [briefLengthError, setBriefLengthError] = useState<string | null>(null);
   const [aiScope, setAiScope] = useState("all");
+  const [authoringBridgeSlots, setAuthoringBridgeSlots] = useState<string[]>([]);
   const [continueScope, setContinueScope] = useState("");
   const [aiMode, setAiMode] = useState<AiCreationMode>("full");
   const [saveState, setSaveState] = useState<"idle" | "saving" | "failed" | "conflict">("idle");
@@ -5927,6 +9200,8 @@ export function CombatDesigner() {
   const [pdfExportOpen, setPdfExportOpen] = useState(false);
   const [providerSettings, setProviderSettings] = useState<LLMProviderSettingsResponse | null>(null);
   const [providerSettingsError, setProviderSettingsError] = useState<string | null>(null);
+  const [providerBudgetStatus, setProviderBudgetStatus] = useState<CombatProviderBudgetStatus | null>(null);
+  const [providerBudgetError, setProviderBudgetError] = useState<string | null>(null);
   const [eventsJson, setEventsJson] = useState("[]");
   const [teamRulesJson, setTeamRulesJson] = useState("{\n  \"support_meter_cap\": 100,\n  \"support_meter_cost\": null,\n  \"skill_levels\": {},\n  \"constellations\": {},\n  \"reaction_rule_version\": null,\n  \"allowed_reaction_rule_ids\": []\n}");
   const [initialMeter, setInitialMeter] = useState("0");
@@ -5937,38 +9212,43 @@ export function CombatDesigner() {
   const [invalidEditorIds, setInvalidEditorIds] = useState<Set<string>>(() => new Set());
   const kitRef = useRef<CombatSkillKitV2 | null>(null);
   const hasUnsavedWorkRef = useRef(false);
+  const unsavedDecisionResolverRef = useRef<((proceed: boolean) => void) | null>(null);
+  const unsavedDecisionPromiseRef = useRef<Promise<boolean> | null>(null);
+  const confirmDiscardUnsavedWork = useCallback((): Promise<boolean> => {
+    if (!hasUnsavedWorkRef.current) return Promise.resolve(true);
+    if (unsavedDecisionPromiseRef.current) return unsavedDecisionPromiseRef.current;
+    setUnsavedDialogOpen(true);
+    unsavedDecisionPromiseRef.current = new Promise((resolve) => {
+      unsavedDecisionResolverRef.current = resolve;
+    });
+    return unsavedDecisionPromiseRef.current;
+  }, []);
+  const savedAuthoringDraftCommandsRef = useRef<SavedAuthoringDraftCommands | null>(null);
   const kitEditRevisionRef = useRef(0);
   const selectedCharacterIdRef = useRef("");
   const mountedRef = useRef(true);
+  const rosterLoadOperationRef = useRef(0);
+  const mechanicRecoveryRequestSequence = useRef(0);
+  const rosterControllerRef = useRef<AbortController | null>(null);
   const generationPollsRef = useRef(new Set<string>());
   const authoringDraftLoadRef = useRef<string | null>(null);
   const draftLoadOperationRef = useRef(0);
   const draftAutoRestoreRef = useRef<string | null>(null);
+  const bridgeRecommendationRef = useRef<string | null>(null);
   const applyingPendingAiResultRef = useRef(false);
   const guidedCompletionStartingRef = useRef(false);
-  const guidedCompletionRequestSequence = useRef(0);
+  const guidedCompletionRequestIdRef = useRef(0);
   const creativeBriefSavePromiseRef = useRef<Promise<boolean> | null>(null);
-
-  const replaceModuleRoute = (route: CombatDesignerModuleRoute) => {
-    const url = new URL(window.location.href);
-    url.search = combatDesignerModuleSearch(url.search, route);
-    window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
-    window.dispatchEvent(new Event(COMBAT_DESIGNER_LOCATION_CHANGE_EVENT));
-  };
-
-  const navigateModuleView = (view: CombatDesignerModuleView, focus: string | null = null) => {
-    replaceModuleRoute({...moduleRoute, view, focus, skill: moduleRoute.skill ?? activeSkill});
-  };
-
-  const selectActiveSkill = (slot: CombatSkillSlotV2) => {
-    setActiveSkill(slot);
-    replaceModuleRoute({...moduleRoute, skill: slot});
-  };
-
-  const selectedActiveSkill = moduleRoute.skill ?? activeSkill;
+  const creativeBriefScopeRef = useRef("");
 
   const reportAuthoringWorkflow = useCallback((snapshot: AuthoringWorkflowSnapshot | null) => {
     setAuthoringWorkflow(snapshot);
+  }, []);
+  const clearProblemScrollRestore = useCallback(() => {
+    setPendingProblemScrollY(null);
+  }, []);
+  const handleMechanicRecoveryRequestHandled = useCallback((requestId: number) => {
+    setMechanicRecoveryRequest((current) => current?.id === requestId ? null : current);
   }, []);
   const reportGuidedProgress = useCallback((progress: GuidedCompletionProgress | null) => {
     setGuidedProgress(progress);
@@ -5978,116 +9258,454 @@ export function CombatDesigner() {
   useEffect(() => {
     if (guidedProgress?.status !== "RUNNING") guidedCompletionStartingRef.current = false;
   }, [guidedProgress?.status]);
-  const refreshGenerationRun = useCallback((run: CombatSkillKitGenerationRunV2) => {
+  const refreshGenerationRun = useCallback((run: CombatDesignerGenerationRun) => {
     setGenerationRun(run);
+  }, []);
+
+  const navigateToModule = useCallback((
+    view: CombatDesignerModuleView,
+    options: {
+      skill?: CombatSkillSlotV2 | null;
+      focus?: string | null;
+      from?: CombatDesignerModuleRoute["from"];
+      intent?: CombatDesignerModuleIntent | null;
+      replace?: boolean;
+      skipUnsavedConfirmation?: boolean;
+    } = {},
+  ) => {
+    const current = moduleRouteRef.current;
+    const next: CombatDesignerModuleRoute = {
+      view,
+      skill: options.skill === undefined ? current.skill : options.skill,
+      focus: options.focus === undefined
+        ? view === "review" || view === "repair" ? current.focus : null
+        : options.focus,
+      from: options.from === undefined ? current.from : options.from,
+      intent: options.intent === undefined
+        ? view === "generation" || view === "brief" ? current.intent : null
+        : options.intent,
+    };
+    const commitNavigation = () => {
+      const url = new URL(window.location.href);
+      const nextSearch = combatDesignerModuleSearch(url.search, next);
+      if (!options.replace) {
+        window.history.replaceState(
+          {...(window.history.state ?? {}), combatDesignerScrollY: window.scrollY},
+          "",
+        );
+      }
+      url.search = nextSearch;
+      const writeHistory = options.replace ? window.history.replaceState : window.history.pushState;
+      writeHistory.call(
+        window.history,
+        {...(window.history.state ?? {}), combatDesignerScrollY: window.scrollY},
+        "",
+        `${url.pathname}${url.search}${url.hash}`,
+      );
+      setLegacyCombinedMode(false);
+      moduleRouteRef.current = next;
+      setModuleRoute(next);
+
+      if (next.skill) setActiveSkill(next.skill);
+      if (view === "overview") setActivePanel("kit");
+      else if (view === "skill_editor") setActivePanel("skills");
+      else if (view === "growth") setActivePanel("growth");
+      else if (view === "logic") setActivePanel("logic");
+      else if (view === "simulation") setActivePanel("simulation");
+      else if (view === "evaluation") setActivePanel("evaluation");
+    };
+
+    if (!options.skipUnsavedConfirmation && view !== current.view && hasUnsavedWorkRef.current) {
+      void confirmDiscardUnsavedWork().then((proceed) => {
+        if (proceed) commitNavigation();
+      });
+      return;
+    }
+
+    commitNavigation();
+  }, [confirmDiscardUnsavedWork]);
+
+  const selectCombatSkill = useCallback((slot: CombatSkillSlotV2) => {
+    setActiveSkill(slot);
+    if (moduleRouteRef.current.view === "skill_editor") {
+      navigateToModule("skill_editor", {skill: slot, focus: null});
+    }
+  }, [navigateToModule]);
+
+  useEffect(() => {
+    const previousScrollRestoration = window.history.scrollRestoration;
+    // WHY: Nested module routes keep their scroll position in history.state and restore it after the React view is ready.
+    window.history.scrollRestoration = "manual";
+    return () => {
+      window.history.scrollRestoration = previousScrollRestoration;
+    };
+  }, []);
+
+  useEffect(() => {
+    const syncModuleRoute = () => {
+      const route = parseCombatDesignerModuleRoute(window.location.search);
+      const params = new URLSearchParams(window.location.search);
+      setSelectedV6RunId(params.get("run_id"));
+      const hasModuleRoute = params.has("view") || params.get("from") === "studio";
+      const normalizedSearch = hasModuleRoute
+        ? combatDesignerModuleSearch(window.location.search, route)
+        : window.location.search.replace(/^\?/, "");
+      if (normalizedSearch !== window.location.search.replace(/^\?/, "")) {
+        window.history.replaceState(window.history.state, "", `${window.location.pathname}?${normalizedSearch}${window.location.hash}`);
+      }
+      // A missing legacy view parameter opens the shared product workspace at its overview.
+      setLegacyCombinedMode(false);
+      moduleRouteRef.current = route;
+      setModuleRoute(route);
+      if (route.skill) setActiveSkill(route.skill);
+      if (route.view === "overview") setActivePanel("kit");
+      else if (route.view === "skill_editor") setActivePanel("skills");
+      else if (route.view === "growth") setActivePanel("growth");
+      else if (route.view === "logic") setActivePanel("logic");
+      else if (route.view === "simulation") setActivePanel("simulation");
+      else if (route.view === "evaluation") setActivePanel("evaluation");
+      const savedScrollY = window.history.state?.combatDesignerScrollY;
+      setPendingProblemScrollY(route.view === "repair" && typeof savedScrollY === "number" && Number.isFinite(savedScrollY)
+        ? savedScrollY
+        : null);
+    };
+
+    syncModuleRoute();
+    window.addEventListener("popstate", syncModuleRoute);
+    return () => window.removeEventListener("popstate", syncModuleRoute);
   }, []);
 
   const hasEdits = Boolean(kit && baselineKit && JSON.stringify(kit) !== JSON.stringify(baselineKit));
   const hasInvalidEditor = invalidEditorIds.size > 0;
-  const providerReady = providerSettings?.configuration_status === "ready";
-  const generationActive = Boolean(
-    generationRun
-    && generationRun.character_id === selectedCharacterId
-    && (generationRun.status === "QUEUED" || generationRun.status === "RUNNING"),
-  );
-  const rosterItems = roster?.characters ?? [];
+  const providerReady = providerSettings?.configuration_status === "ready"
+    && providerBudgetStatus?.guard_enabled === true
+    && providerBudgetStatus.ready === true;
+  const providerReadinessMessage = providerSettingsError
+    ?? providerBudgetError
+    ?? (!providerSettings
+      ? "正在读取模型配置…"
+      : !providerBudgetStatus
+        ? "正在验证 Provider 传输预算保护…"
+        : providerBudgetStatus.configuration_error
+          ? "技能生成路由未就绪：" + providerBudgetStatus.configuration_error
+          : !providerBudgetStatus.guard_enabled
+            ? "Provider 传输预算保护不可用，已禁用生成入口。"
+            : !providerBudgetStatus.ready
+              ? "技能生成 Provider 配置尚未就绪。"
+              : providerSettings.configuration_status !== "ready"
+                ? "模型凭据尚未配置。"
+                : null);
   const currentGenerationRun = generationRun?.character_id === selectedCharacterId ? generationRun : null;
-  const productWorkflowRun = Boolean(currentGenerationRun
-    && (currentGenerationRun.workflow_mode === "product_workbench_vnext" || currentGenerationRun.pipeline_version >= 4));
-  const currentWorkflowHasWrites = Boolean(currentGenerationRun && authoringWorkflow?.runId === currentGenerationRun.run_id && (authoringWorkflow.dirty || authoringWorkflow.busy));
-  const v6WritesDisabled = busy || generationActive || hasEdits || hasInvalidEditor || savedAuthoringEditorDirty || savedAuthoringEditorBusy || currentWorkflowHasWrites || v6CandidateBusy || v6RevisionBusy;
-  const activeV6CandidateScope = directAuthoringDraft?.character_id === selectedCharacterId && directAuthoringDraft.source_fingerprint
-    ? JSON.stringify([selectedCharacterId, directAuthoringDraft.draft_id, directAuthoringDraft.source_fingerprint])
+  const currentDesignFirstRun = currentGenerationRun?.generation_mode === "design_first" ? currentGenerationRun : null;
+  const currentDesignFirstProposal = asRecord(currentDesignFirstRun?.skill_proposal);
+  const historyScopeDraftId = selectedAuthoringDraftId && authoringDrafts.some((item) =>
+    item.draft_id === selectedAuthoringDraftId && item.character_id === selectedCharacterId
+  ) ? selectedAuthoringDraftId : null;
+  const matchingPendingDesignFirstHistory = designFirstHistoryStatus === "loaded"
+    ? designFirstHistory.filter((item) => item.status === "SUCCEEDED"
+      && item.design_status === "PENDING_REVIEW"
+      && (item.source_draft_id ?? null) === historyScopeDraftId)
+    : [];
+  const designFirstReviewStatus = typeof currentDesignFirstProposal?.design_status === "string"
+    ? currentDesignFirstProposal.design_status
     : null;
-
-  useEffect(() => {
-    const draft = directAuthoringDraft;
-    const characterId = selectedCharacterId;
-    let current = true;
-    queueMicrotask(() => {
-      if (!current) return;
-      if (!activeV6CandidateScope || !draft) {
-        setV6CandidateRun(null);
-        setV6CandidateState("idle");
-        return;
-      }
-      setV6CandidateState("loading");
-      setV6CandidateError(null);
-      void apiClient.getLatestCombatSkillKitGenerationRun(characterId, {draftId: draft.draft_id, sourceFingerprint: draft.source_fingerprint})
-        .then((run) => {
-          if (!current || selectedCharacterIdRef.current !== characterId || directAuthoringDraftRef.current?.draft_id !== draft.draft_id || directAuthoringDraftRef.current.source_fingerprint !== draft.source_fingerprint) return;
-          const acceptedForDraft = run?.audits.some((audit) => audit.stage === "v6_candidate_acceptance" && audit.outcome === "SUCCEEDED" && asRecord(audit)?.draft_id === draft.draft_id);
-          const matches = run && run.character_id === characterId && run.source_fingerprint === draft.source_fingerprint
-            && (acceptedForDraft || (run.input_authoring_draft?.draft_id === draft.draft_id && run.input_authoring_draft.revision === draft.revision));
-          if (!matches) {setV6CandidateRun(null); setV6CandidateState("error"); setV6CandidateError("候选任务与当前角色、来源或 Draft 不匹配，已忽略。"); return;}
-          setV6CandidateRun(run); setV6CandidateState("loaded");
-        })
-        .catch((caught: unknown) => {if (current && selectedCharacterIdRef.current === characterId) {setV6CandidateRun(null); setV6CandidateState("error"); setV6CandidateError(safeMessage(caught, "无法读取当前 Draft 的 V6 候选。"));}});
-    });
-    return () => {current = false;};
-  }, [activeV6CandidateScope, selectedCharacterId, directAuthoringDraft]);
-
-  const latestV6Acceptance = v6CandidateRun?.audits.filter((audit) => audit.stage === "v6_candidate_acceptance" && audit.outcome === "SUCCEEDED").at(-1);
-  const acceptedDraftId = asRecord(latestV6Acceptance)?.draft_id;
-  const acceptedDraftRevision = asRecord(latestV6Acceptance)?.to_revision;
-  const v6CandidateIsStale = Boolean(v6CandidateRun && directAuthoringDraft && (v6CandidateRun.source_fingerprint !== directAuthoringDraft.source_fingerprint || (acceptedDraftId === directAuthoringDraft.draft_id ? acceptedDraftRevision !== directAuthoringDraft.revision : v6CandidateRun.input_authoring_draft?.draft_id !== directAuthoringDraft.draft_id || v6CandidateRun.input_authoring_draft.revision !== directAuthoringDraft.revision)));
-  const v6RunForCurrentDraft = v6CandidateRun && directAuthoringDraft && v6CandidateRun.status === "SUCCEEDED" && v6CandidateRun.character_id === directAuthoringDraft.character_id && v6CandidateRun.source_fingerprint === directAuthoringDraft.source_fingerprint && v6CandidateRun.audits.some((audit) => audit.stage === "v6_candidate_acceptance" && audit.outcome === "SUCCEEDED" && asRecord(audit)?.draft_id === directAuthoringDraft.draft_id) ? v6CandidateRun : null;
-
-  const storedCreativeBrief = useCreativeBriefStorage(selectedCharacterId);
-  const draftCreativeBrief = authoringWorkflow
-    && currentGenerationRun
-    && authoringWorkflow.runId === currentGenerationRun.run_id
+  const rejectedDesignFirstAudit = currentDesignFirstRun?.audits.slice().reverse().find((audit) =>
+    audit.stage === "design_first_review" && audit.outcome === "REJECTED"
+  );
+  const rejectedDesignFirstFeedback = typeof rejectedDesignFirstAudit?.user_feedback === "string"
+    ? rejectedDesignFirstAudit.user_feedback.trim()
+    : "";
+  const designFirstStatusLabel = designFirstReviewStatus === "CONFIRMED"
+    ? "策划方案已确认 · 机制尚未工程化"
+    : designFirstReviewStatus === "REJECTED"
+      ? "策划方案已拒绝 · Draft 未修改"
+      : designFirstReviewStatus === "PENDING_REVIEW"
+        ? "策划方案待审核 · 尚未工程化"
+        : currentDesignFirstRun?.status === "FAILED"
+          ? "策划生成失败"
+          : currentDesignFirstRun?.status === "CANCELLED"
+            ? "策划生成已取消"
+            : currentDesignFirstRun
+              ? "Stage A / 策划生成进行中"
+              : matchingPendingDesignFirstHistory.length === 1
+                ? "策划方案待审核 · 可恢复"
+                : matchingPendingDesignFirstHistory.length > 1
+                  ? `有 ${matchingPendingDesignFirstHistory.length} 份策划方案待审核`
+                  : "尚未生成策划方案";
+  const designFirstProposalDirty = Boolean(
+    currentDesignFirstRun
+    && designFirstReviewStatus === "PENDING_REVIEW"
+    && typeof currentDesignFirstProposal?.body === "string"
+    && designFirstMarkdown !== (
+      typeof currentDesignFirstProposal.reviewed_markdown === "string"
+        ? currentDesignFirstProposal.reviewed_markdown
+        : currentDesignFirstProposal.body
+    ),
+  );
+  const designFirstRunDraftSnapshot = currentDesignFirstRun?.input_authoring_draft ?? null;
+  const generationStatusUnconfirmed = currentGenerationRun
+    ? currentGenerationRun.status === "INTERRUPTED_UNKNOWN"
+      || currentGenerationRun.status_evidence?.confidence === "UNCONFIRMED"
+      || generationRunNeedsStatusCheck(
+        currentGenerationRun.status,
+        currentGenerationRun.updated_at,
+      )
+    : false;
+  const generationActive = Boolean(
+    currentGenerationRun
+    && !generationStatusUnconfirmed
+    && (currentGenerationRun.status === "QUEUED" || currentGenerationRun.status === "RUNNING"),
+  );
+  const generationBlocked = generationActive || generationStatusUnconfirmed;
+  const rosterItems = roster?.characters ?? [];
+  const directDraftForCharacter = selectedAuthoringDraftId
+    && directAuthoringDraft?.draft_id === selectedAuthoringDraftId
+    ? directAuthoringDraft
+    : null;
+  const savedAuthoringEditorKey = directDraftForCharacter
+    ? `${directDraftForCharacter.draft_id}:${directDraftForCharacter.revision}`
+    : null;
+  const savedAuthoringEditorDirty = savedAuthoringEditorDirtyKey !== null
+    && savedAuthoringEditorDirtyKey === savedAuthoringEditorKey;
+  const setSavedAuthoringEditorDirty = (dirty: boolean) => {
+    setSavedAuthoringEditorDirtyKey(dirty ? savedAuthoringEditorKey : null);
+  };
+  const designFirstDraftBindingMatches = !designFirstRunDraftSnapshot
+    || Boolean(
+      directDraftForCharacter
+      && directDraftForCharacter.draft_id === designFirstRunDraftSnapshot.draft_id
+      && directDraftForCharacter.revision === designFirstRunDraftSnapshot.revision,
+    );
+  const designFirstSourceVersionMatches = Boolean(
+    currentDesignFirstRun
+    && baselineKit
+    && currentDesignFirstRun.source_fingerprint === baselineKit.source_fingerprint,
+  );
+  const designFirstCanSaveAsNew = Boolean(
+    currentDesignFirstRun
+    && currentDesignFirstRun.character_id === selectedCharacterId
+    && designFirstSourceVersionMatches,
+  );
+  const designFirstCanSaveToCurrentDraft = Boolean(
+    directDraftForCharacter
+    && currentDesignFirstRun
+    && directDraftForCharacter.character_id === currentDesignFirstRun.character_id
+    && directDraftForCharacter.source_fingerprint === currentDesignFirstRun.source_fingerprint
+    && designFirstSourceVersionMatches
+    && designFirstDraftBindingMatches,
+  );
+  const workflowDraftForRun = currentGenerationRun
+    && authoringWorkflow?.runId === currentGenerationRun.run_id
     && authoringWorkflow.hasDraft
-    ? authoringWorkflow.creativeBrief
+    ? authoringWorkflow
+    : null;
+  const activeCreativeBriefDraftId = directDraftForCharacter?.draft_id
+    ?? workflowDraftForRun?.draftId
+    ?? null;
+  const savedCreativeBrief = directDraftForCharacter?.draft.creative_brief
+    ?? workflowDraftForRun?.creativeBrief
+    ?? currentGenerationRun?.brief
+    ?? "";
+  const savedPlan = directDraftForCharacter?.draft.design_first_plan ?? null;
+  const savedPlanEditKey = directDraftForCharacter && savedPlan
+    ? `${directDraftForCharacter.draft_id}:${directDraftForCharacter.revision}:${savedPlan.source_run_id}`
     : "";
-  const fallbackCreativeBrief = selectedCharacterId
-    ? draftCreativeBrief || currentGenerationRun?.brief || ""
-    : "";
-  const aiBrief = aiBriefOverride?.characterId === selectedCharacterId
-    ? aiBriefOverride.value
-    : typeof storedCreativeBrief === "string"
-      ? storedCreativeBrief
-      : fallbackCreativeBrief;
-  const setAiBrief = (value: string) => setAiBriefOverride({characterId: selectedCharacterId, value});
-  const creativeBriefStorageUnavailable = storedCreativeBrief === CREATIVE_BRIEF_STORAGE_ERROR;
-  const missingSkillSlots = kit
-    ? SLOTS.filter(({id}) => {
-      const status = kit.skills[id].status;
-      return id === "r" ? status !== "DEFINED" && status !== "NO_SKILL" : status !== "DEFINED";
-    })
+  const [savedPlanEditState, setSavedPlanEditState] = useState<{
+    key: string;
+    markdown: string;
+    editing: boolean;
+    conflict: boolean;
+    notice: string;
+  } | null>(null);
+  const currentSavedPlanEditState = savedPlanEditState?.key === savedPlanEditKey ? savedPlanEditState : null;
+  const savedDesignFirstMarkdown = currentSavedPlanEditState?.markdown ?? savedPlan?.reviewed_markdown ?? "";
+  const savedDesignFirstPlanEditing = currentSavedPlanEditState?.editing ?? false;
+  const savedDesignFirstPlanConflict = currentSavedPlanEditState?.conflict ?? false;
+  const savedDesignFirstPlanNotice = currentSavedPlanEditState?.notice ?? "";
+  const updateSavedPlanEdit = (updates: Partial<Omit<NonNullable<typeof savedPlanEditState>, "key">>) => {
+    setSavedPlanEditState((current) => {
+      const base = current?.key === savedPlanEditKey
+        ? current
+        : {
+          key: savedPlanEditKey,
+          markdown: savedPlan?.reviewed_markdown ?? "",
+          editing: false,
+          conflict: false,
+          notice: "",
+        };
+      return {...base, ...updates};
+    });
+  };
+  const savedDesignFirstPlanDirty = Boolean(
+    savedDesignFirstPlanEditing
+    && savedPlan
+    && savedDesignFirstMarkdown !== savedPlan.reviewed_markdown,
+  );
+  const creativeBriefScopeKey = `${selectedCharacterId}|${activeCreativeBriefDraftId ?? ""}|${currentGenerationRun?.run_id ?? ""}`;
+  const creativeBriefKey = selectedCharacterId
+    ? activeCreativeBriefDraftId
+      ? authoringDraftCreativeBriefStorageKey(selectedCharacterId, activeCreativeBriefDraftId)
+      : creativeBriefStorageKey(selectedCharacterId)
+    : null;
+  const subscribeToCurrentCreativeBrief = useCallback(
+    (onStoreChange: () => void) => subscribeToCreativeBriefStorage(creativeBriefKey, onStoreChange),
+    [creativeBriefKey],
+  );
+  const readCurrentCreativeBrief = useCallback(
+    () => readCreativeBriefStorageSnapshot(creativeBriefKey),
+    [creativeBriefKey],
+  );
+  const storedCreativeBriefSnapshot = useSyncExternalStore(
+    subscribeToCurrentCreativeBrief,
+    readCurrentCreativeBrief,
+    () => null,
+  );
+  const storedCreativeBrief = storedCreativeBriefSnapshot === CREATIVE_BRIEF_STORAGE_READ_FAILED
+    ? null
+    : storedCreativeBriefSnapshot;
+  const draftCreativeBrief = directDraftForCharacter?.draft.creative_brief
+    ?? workflowDraftForRun?.creativeBrief
+    ?? null;
+  const restoredCreativeBrief = storedCreativeBrief ?? draftCreativeBrief ?? currentGenerationRun?.brief ?? "";
+  const briefHydrationKey = JSON.stringify([
+    selectedCharacterId,
+    currentGenerationRun?.run_id,
+    currentGenerationRun?.brief,
+    creativeBriefScopeKey,
+    activeCreativeBriefDraftId,
+    selectedAuthoringDraftId,
+    directDraftForCharacter?.draft_id,
+    directDraftForCharacter?.draft.creative_brief,
+    savedCreativeBrief,
+    workflowDraftForRun?.runId,
+    workflowDraftForRun?.hasDraft,
+    workflowDraftForRun?.creativeBrief,
+    workflowDraftForRun?.draftId,
+  ]);
+  const [hydratedBriefStateKey, setHydratedBriefStateKey] = useState(briefHydrationKey);
+  const [hydratedBriefScopeKey, setHydratedBriefScopeKey] = useState(creativeBriefScopeKey);
+  if (hydratedBriefStateKey !== briefHydrationKey) {
+    setHydratedBriefStateKey(briefHydrationKey);
+    setAiBrief(restoredCreativeBrief);
+    setBriefLengthError(null);
+    setBriefSaveState(restoredCreativeBrief === savedCreativeBrief ? "saved" : "local");
+    setBriefStorageFailed(false);
+  }
+  if (hydratedBriefScopeKey !== creativeBriefScopeKey) {
+    setHydratedBriefScopeKey(creativeBriefScopeKey);
+    setBriefSaveBaseline(restoredCreativeBrief);
+  }
+  useLayoutEffect(() => {
+    creativeBriefScopeRef.current = creativeBriefScopeKey;
+  }, [creativeBriefScopeKey]);
+  useEffect(() => {
+    if (storedCreativeBriefSnapshot !== CREATIVE_BRIEF_STORAGE_READ_FAILED) return;
+    const frame = window.requestAnimationFrame(() => {
+      setNotice("无法读取本机保存的设计要求；系统会尝试从已保存创作草稿恢复。 ");
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [storedCreativeBriefSnapshot]);
+  const creativeBriefDirty = !loading && Boolean(selectedCharacterId) && aiBrief !== savedCreativeBrief;
+  const creativeBriefHasUnsavedChanges = hasUnsavedCreativeBrief({
+    loading,
+    characterId: selectedCharacterId,
+    brief: aiBrief,
+    baseline: briefSaveBaseline,
+  });
+  const creativeBriefHasDraftTarget = Boolean(
+    directDraftForCharacter
+    || (currentGenerationRun && workflowDraftForRun?.runId === currentGenerationRun.run_id && workflowDraftForRun.hasDraft),
+  );
+  const productWorkflowRun = currentGenerationRun?.workflow_mode === "product_workbench_vnext"
+    && !currentDesignFirstRun;
+  const directDraftHasAuthoringRun = Boolean(
+    directAuthoringDraft
+    && currentGenerationRun
+    && currentGenerationRun.run_id === directAuthoringDraft.draft.run_id
+    && currentGenerationRun.generation_contract !== V6_UNIFIED_GENERATION_CONTRACT,
+  );
+  const hasExistingDraftForSelectedCharacter = Boolean(selectedAuthoringDraftId || draftRecord)
+    || authoringDrafts.some((item) => item.character_id === selectedCharacterId)
+    || drafts.some((item) => item.character_id === selectedCharacterId);
+
+  const missingSkillSlots = directDraftForCharacter
+    ? (() => {
+      const missing = new Set(
+        directDraftForCharacter.completion_plan?.missing_skill_slots
+          ?? directDraftForCharacter.missing_slots,
+      );
+      return SLOTS.filter(({id}) => missing.has(id));
+    })()
+    : kit
+      ? SLOTS.filter(({id}) => {
+        const status = kit.skills[id].status;
+        return id === "r" ? status !== "DEFINED" && status !== "NO_SKILL" : status !== "DEFINED";
+      })
+      : [];
+  const recommendedBridgeSlots = useMemo(
+    () => directDraftForCharacter ? recommendedAuthoringBridgeSlots(directDraftForCharacter) : [],
+    [directDraftForCharacter?.draft_id, directDraftForCharacter?.revision],
+  );
+  const bridgeRecommendationKey = directDraftForCharacter
+    ? `${directDraftForCharacter.draft_id}:${directDraftForCharacter.revision}`
+    : null;
+  useEffect(() => {
+    if (!bridgeRecommendationKey || bridgeRecommendationRef.current === bridgeRecommendationKey) return;
+    bridgeRecommendationRef.current = bridgeRecommendationKey;
+    setAuthoringBridgeSlots(recommendedBridgeSlots);
+  }, [bridgeRecommendationKey, recommendedBridgeSlots]);
+  const bridgeNumericGaps = directDraftForCharacter
+    ? missingNumericCatalogTargets(directDraftForCharacter)
     : [];
-  const hasAnyDefinedKitSkill = Boolean(kit && SLOTS.some(({id}) => id !== "r" && kit.skills[id].status === "DEFINED"));
-  const missingKitNumericTargets = kit
-    ? [
-      ...SLOTS.filter(({id}) => id !== "r" && kit.skills[id].status === "DEFINED")
-        .filter(({id}) => {
-          const curves = Object.values(kit.skills[id].level_scaling);
-          return curves.length === 0 || curves.some((curve) => !Array.isArray(curve) || curve.length !== 15);
-        })
-        .map(({label}) => `${label}成长曲线`),
-      ...Array.from({length: 6}, (_, index) => `C${index + 1}`)
-        .filter((id) => !kit.constellations.some((item) => item.id === id))
-        .map((id) => `${id}命座`),
-    ]
-    : [];
+  const bridgeDependencyNotes = authoringBridgeDependencyNotes(directDraftForCharacter, authoringBridgeSlots);
+  const hasAnyDefinedKitSkill = directDraftForCharacter
+    ? Object.values(directDraftForCharacter.draft.skills).some((skill) => Boolean(skill?.name?.trim()))
+    : Boolean(kit && SLOTS.some(({id}) => id !== "r" && kit.skills[id].status === "DEFINED"));
+  const missingKitNumericTargets = directDraftForCharacter
+    ? []
+    : kit
+      ? [
+        ...SLOTS.filter(({id}) => id !== "r" && kit.skills[id].status === "DEFINED")
+          .filter(({id}) => {
+            const curves = Object.values(kit.skills[id].level_scaling);
+            return curves.length === 0 || curves.some((curve) => !Array.isArray(curve) || curve.length !== 15);
+          })
+          .map(({label}) => `${label}成长曲线`),
+        ...Array.from({length: 6}, (_, index) => `C${index + 1}`)
+          .filter((id) => !kit.constellations.some((item) => item.id === id))
+          .map((id) => `${id}命座`),
+      ]
+      : [];
   const selectedContinueScope = missingSkillSlots.some(({id}) => `skills.${id}` === continueScope)
     ? continueScope
     : missingSkillSlots[0] ? `skills.${missingSkillSlots[0].id}` : "";
   const requestedAiScope = aiMode === "full" ? "all" : aiMode === "continue" ? selectedContinueScope : aiScope;
+  const draftHasUnsavedChanges = hasEdits
+    || hasInvalidEditor
+    || authoringWorkflow?.dirty === true
+    || savedAuthoringEditorDirty;
   const saveStateLabel = saveState === "saving"
     ? "正在保存"
     : saveState === "conflict"
       ? "修订冲突"
       : saveState === "failed"
         ? "保存失败"
-        : hasEdits
-          ? "有未保存修改"
-          : draftRecord?.review_state === "VALIDATED"
-            ? `审核记录已保存 · 修订 ${draftRecord.revision}`
+        : briefSaveState === "saving"
+          ? "设计要求正在保存"
+        : draftHasUnsavedChanges
+          ? "Draft 有未保存修改"
+        : briefStorageFailed
+          ? "本机暂存失败 · 未写入 Draft"
+        : creativeBriefDirty
+          ? "本机暂存 · 未写入 Draft"
           : authoringWorkflow && !authoringWorkflow.loading
-            ? `创作草稿已保存 · 修订 ${authoringWorkflow.draftRevision ?? "未知"}`
+            ? `Authoring Draft r${authoringWorkflow.draftRevision ?? "?"} 已保存`
+          : directAuthoringDraft
+            ? `Authoring Draft r${directAuthoringDraft.revision} 已保存`
           : draftRecord
-            ? `已保存 · 修订 ${draftRecord.revision}`
+            ? draftRecord.canon_publication_status === "RUNTIME_KIT_WRITTEN"
+              ? `SkillKit Draft r${draftRecord.revision} · 已写入 Canon`
+              : `SkillKit Draft r${draftRecord.revision} 已保存 · ${skillKitReviewStateLabel(draftRecord.review_state)}`
             : authoringDraftListError && kit?.source_world === "local_canon"
               ? "草稿列表读取失败 · 当前仅显示正式 Canon"
             : kit
@@ -6110,19 +9728,27 @@ export function CombatDesigner() {
     missingKitNumericTargets,
     generation: currentGenerationRun
       ? productWorkflowRun
+        && currentGenerationRun.generation_contract !== V6_UNIFIED_GENERATION_CONTRACT
         ? ["QUEUED", "RUNNING"].includes(currentGenerationRun.status)
           ? {status: currentGenerationRun.status, resumeAvailable: false}
           : null
         : {status: currentGenerationRun.status, resumeAvailable: currentGenerationRun.resume_available}
       : null,
     authoring: currentGenerationRun
-      ? authoringWorkflow
+      ? currentGenerationRun.generation_contract === V6_UNIFIED_GENERATION_CONTRACT
+        ? null
+        : authoringWorkflow
         ? {
         loading: authoringWorkflow.loading,
         missingCoreConcept: authoringWorkflow.missingCoreConcept,
         missingSkills: authoringWorkflow.missingSkills.map((slot) => SLOTS.find((item) => item.id === slot)?.label ?? slot),
         needsConstellations: authoringWorkflow.needsConstellations,
         needsNumeric: authoringWorkflow.needsNumeric,
+        unresolvedMechanicSourceCount: authoringWorkflow.unresolvedMechanicSourceCount,
+        hasPendingStageBMechanicCandidate: authoringWorkflow.hasPendingStageBMechanicCandidate,
+        hasPendingMechanicRecoveryProposal: authoringWorkflow.hasPendingMechanicRecoveryProposal,
+        dirty: authoringWorkflow.dirty,
+        busy: authoringWorkflow.busy,
         draftRevision: authoringWorkflow.draftRevision,
         finalized: authoringWorkflow.finalized,
       }
@@ -6131,8 +9757,12 @@ export function CombatDesigner() {
   });
 
   useEffect(() => {
-    hasUnsavedWorkRef.current = hasEdits || hasInvalidEditor;
-  }, [hasEdits, hasInvalidEditor]);
+    hasUnsavedWorkRef.current = draftHasUnsavedChanges
+      || (creativeBriefDirty && creativeBriefHasDraftTarget)
+      || savedDesignFirstPlanDirty
+      || designFirstProposalDirty
+      || briefStorageFailed;
+  }, [draftHasUnsavedChanges, creativeBriefDirty, creativeBriefHasDraftTarget, savedDesignFirstPlanDirty, designFirstProposalDirty, briefStorageFailed]);
 
   useEffect(() => {
     const protectUnsavedWork = (event: BeforeUnloadEvent) => {
@@ -6144,14 +9774,76 @@ export function CombatDesigner() {
     return () => window.removeEventListener("beforeunload", protectUnsavedWork);
   }, []);
 
-  const confirmDiscardUnsavedWork = useCallback(() => !hasUnsavedWorkRef.current
-    || window.confirm("当前草稿有未保存修改。切换后这些修改将丢失，仍要继续吗？"), []);
+  const finishUnsavedDecision = (proceed: boolean) => {
+    setUnsavedDialogOpen(false);
+    const resolve = unsavedDecisionResolverRef.current;
+    unsavedDecisionResolverRef.current = null;
+    unsavedDecisionPromiseRef.current = null;
+    resolve?.(proceed);
+  };
+
+  useEffect(() => {
+    const protectWorksNavigation = (event: MouseEvent) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const link = target.closest<HTMLAnchorElement>('a[href="/saved-characters"]');
+      if (!link || !hasUnsavedWorkRef.current) return;
+      event.preventDefault();
+      event.stopPropagation();
+      void confirmDiscardUnsavedWork().then((proceed) => {
+        if (proceed) window.location.assign(link.href);
+      });
+    };
+    document.addEventListener("click", protectWorksNavigation, true);
+    return () => document.removeEventListener("click", protectWorksNavigation, true);
+  }, [confirmDiscardUnsavedWork]);
 
   const replaceKit = (next: CombatSkillKitV2) => {
     kitEditRevisionRef.current += 1;
     kitRef.current = next;
     setKit(next);
     setSaveState("idle");
+  };
+
+  const discardCurrentUnsavedWork = () => {
+    savedAuthoringDraftCommandsRef.current?.discard();
+    setSavedAuthoringEditorDirty(false);
+    setSavedPlanEditState(null);
+    if (hasEdits && baselineKit) {
+      replaceKit(baselineKit);
+      setInvalidEditorIds(new Set());
+      setEvaluation(null);
+      setSimulation(null);
+      setWritebackPreview(null);
+      setWritebackConfirmed(false);
+    }
+    setAiBrief(savedCreativeBrief);
+    setBriefSaveBaseline(savedCreativeBrief);
+    setBriefSaveState("saved");
+    setBriefStorageFailed(false);
+    if (selectedCharacterId) {
+      const storageKey = activeCreativeBriefDraftId
+        ? authoringDraftCreativeBriefStorageKey(selectedCharacterId, activeCreativeBriefDraftId)
+        : creativeBriefStorageKey(selectedCharacterId);
+      try {
+        window.localStorage.setItem(storageKey, savedCreativeBrief);
+      } catch {
+        setBriefStorageFailed(true);
+      }
+    }
+    if (currentDesignFirstRun) {
+      const proposal = asRecord(currentDesignFirstRun.skill_proposal);
+      setDesignFirstMarkdown(typeof proposal?.reviewed_markdown === "string"
+        ? proposal.reviewed_markdown
+        : typeof proposal?.body === "string" ? proposal.body : "");
+      try {
+        window.localStorage.removeItem(designFirstEditStorageKey(currentDesignFirstRun.run_id));
+      } catch {
+        setError("页面已恢复模型原始方案，但本机暂存副本未能清理。 ");
+      }
+    }
+    setDesignFirstSourceMode(false);
+    setError(null);
   };
 
   const refreshDrafts = useCallback(async () => {
@@ -6170,7 +9862,64 @@ export function CombatDesigner() {
     }
   }, []);
 
+  const syncSavedAuthoringDraft = (saved: AuthoringDraftRecord): boolean => {
+    setAuthoringDrafts((current) => current.map((item) => item.draft_id === saved.draft_id
+      && item.character_id === saved.character_id
+      ? {
+        ...item,
+        revision: saved.revision,
+        updated_at: saved.updated_at ?? item.updated_at,
+        display_name: saved.draft.display_name,
+        run_id: saved.draft.run_id || null,
+        creative_status: saved.creative_status,
+        design_content_status: saved.draft.design_first_plan
+          ? "PLAN_SAVED"
+          : Object.keys(saved.draft.skills).length || saved.draft.core_concept || saved.draft.mechanism_notes.length
+            ? "STRUCTURED"
+            : "EMPTY",
+      }
+      : item));
+
+    const params = new URLSearchParams(window.location.search);
+    const selectionMatches = selectedCharacterIdRef.current === saved.character_id
+      && params.get("character_id") === saved.character_id
+      && params.get("draft_id") === saved.draft_id;
+    if (!selectionMatches) return false;
+
+    setSelectedAuthoringDraftId(saved.draft_id);
+    setDirectAuthoringDraft(saved);
+    return true;
+  };
+
+  const loadRoster = useCallback(async (): Promise<CombatDesignerRosterResponse | null> => {
+    const operationId = ++rosterLoadOperationRef.current;
+    rosterControllerRef.current?.abort();
+    const controller = new AbortController();
+    rosterControllerRef.current = controller;
+    setRosterLoadStatus("loading");
+    setRosterLoadError(null);
+    const timeout = window.setTimeout(() => controller.abort(), COMBAT_ROSTER_TIMEOUT_MS);
+    try {
+      const response = await apiClient.listCombatDesignerCharacters(controller.signal);
+      if (!mountedRef.current || rosterLoadOperationRef.current !== operationId) return null;
+      setRoster(response);
+      setRosterLoadStatus("loaded");
+      return response;
+    } catch (caught) {
+      if (!mountedRef.current || rosterLoadOperationRef.current !== operationId) return null;
+      setRosterLoadStatus("error");
+      setRosterLoadError(controller.signal.aborted
+        ? `角色列表读取超过 ${COMBAT_ROSTER_TIMEOUT_MS / 1000} 秒；已保留上次成功加载的角色。可以重试，显式角色链接仍可单独验证。`
+        : safeMessage(caught, "角色列表读取失败；已保留上次成功加载的角色。请重试。"));
+      return null;
+    } finally {
+      window.clearTimeout(timeout);
+      if (rosterControllerRef.current === controller) rosterControllerRef.current = null;
+    }
+  }, []);
+
   const retryDraftList = useCallback(async () => {
+    setDraftLoadFailure(null);
     setError(null);
     setNotice(null);
     try {
@@ -6203,10 +9952,10 @@ export function CombatDesigner() {
     runId: string,
     expectedCharacterId: string,
     shouldContinue: () => boolean,
-  ): Promise<CombatSkillKitGenerationRunV2> => {
+  ): Promise<CombatDesignerGenerationRun> => {
     const deadline = Date.now() + 10 * 60 * 1000;
     let delayMs = 900;
-    let latest: CombatSkillKitGenerationRunV2 | null = null;
+    let latest: CombatDesignerGenerationRun | null = null;
     while (Date.now() < deadline && shouldContinue()) {
       latest = await apiClient.getCombatSkillKitGenerationRun(runId);
       if (
@@ -6225,15 +9974,65 @@ export function CombatDesigner() {
   }, []);
 
   const acceptGenerationRun = useCallback((
-    run: CombatSkillKitGenerationRunV2,
+    run: CombatDesignerGenerationRun,
     expectedCharacterId: string,
     expectedFingerprint: string,
     expectedEditRevision: number,
+    requestSnapshot?: CombatSkillKitV2 | null,
   ) => {
     setGenerationRun(run);
+    // A terminal Run restored after reload has no live request owner left to
+    // release the page-level busy lock used by the original submit path.
+    setBusy(false);
+    if (run.generation_mode === "design_first") {
+      const proposal = asRecord(run.skill_proposal);
+      const markdown = typeof proposal?.reviewed_markdown === "string"
+        ? proposal.reviewed_markdown
+        : typeof proposal?.body === "string" ? proposal.body : "";
+      let restoredEdit: string | null = null;
+      try {
+        restoredEdit = window.localStorage.getItem(designFirstEditStorageKey(run.run_id));
+      } catch {
+        setNotice("无法读取本机暂存的策划修改；已恢复模型原始方案。 ");
+      }
+      setDesignFirstMarkdown(restoredEdit ?? markdown);
+      setDesignFirstSourceMode(false);
+      setAiResult(null);
+      setPendingAiResult(null);
+      setPendingAiGenerationRunId(null);
+      setError(null);
+      setAiFailure(null);
+      if (run.status === "SUCCEEDED") {
+        if (moduleRouteRef.current.view === "generation") {
+          // WHY: A submitted Design-first brief is already preserved on the Run. Keep any unrelated editor state in memory, but do not block the result review on a stale dirty ref.
+          navigateToModule("review", {focus: null, skipUnsavedConfirmation: true});
+        }
+        setNotice(run.source_fingerprint !== expectedFingerprint
+          ? "已恢复该角色的历史策划方案；来源版本已变化，仅供只读查看，不能写入当前 Draft。"
+          : proposal?.design_status === "CONFIRMED"
+            ? "策划方案已确认并保存到 Authoring Draft；机制尚未工程化，Runtime 未编译或验证。"
+            : proposal?.design_status === "REJECTED"
+              ? "策划方案已拒绝；原始内容和 Run 审计仍保留，Draft 未修改。"
+              : "完整策划方案已生成，待人工审核；尚未写入 Draft，也未进行 Runtime 编译。 ");
+      } else if (run.status === "FAILED") {
+        setNotice(null);
+        setError(run.error?.message ?? "Design-first 策划生成失败；现有 Draft 未修改。 ");
+      } else if (run.status === "CANCELLED") {
+        setNotice("策划任务已取消；已完成的 Stage A 保留，现有 Draft 未修改。 ");
+      }
+      return;
+    }
     const result = generationResult(run);
     if (result) {
+      const shouldOpenReview = autoReviewRunRef.current === run.run_id
+        && run.status === "SUCCEEDED"
+        && run.generation_contract === V6_UNIFIED_GENERATION_CONTRACT;
+      if (autoReviewRunRef.current === run.run_id) autoReviewRunRef.current = null;
       setAiResult(result);
+      setPendingAiGenerationRunId(run.run_id);
+      const baseline = resolveGenerationReviewBaseline(run, requestSnapshot);
+      setPendingAiBaseKit(baseline?.kit ?? null);
+      setPendingAiBaseKitSource(baseline?.source ?? null);
       const current = kitRef.current;
       if (
         selectedCharacterIdRef.current !== expectedCharacterId
@@ -6246,16 +10045,31 @@ export function CombatDesigner() {
       }
       setPendingAiResult(result);
       setPendingAiScope("all");
+      if (shouldOpenReview) {
+        navigateToModule("review", {focus: null});
+      }
       const executionStatus = run.stage_status.mechanism_validation;
       const executionNotice = executionStatus === "MECHANISM_VERIFIED"
         ? "完整技能组已有匹配当前版本的机制验证证据，仍待人工审核。"
         : "完整技能组结构已生成；机制验证尚未通过，请声明预期行为并运行推演。";
-       setNotice(kitEditRevisionRef.current !== expectedEditRevision
-         ? `提案已完成；生成期间草稿有修改。${executionNotice}接受后会按完整范围替换并保存当前工作草稿。`
-         : `${executionNotice}接受后会替换并保存整个工作草稿。`);
+       if (run.generation_contract === V6_UNIFIED_GENERATION_CONTRACT) {
+         setNotice(kitEditRevisionRef.current !== expectedEditRevision
+           ? `完整候选已生成；生成期间作品有修改，候选需要重新审核。${executionNotice}当前作品没有被改写。`
+           : `${executionNotice}完整候选保存在生成记录中，当前作品没有被改写。`);
+       } else {
+         setNotice(kitEditRevisionRef.current !== expectedEditRevision
+           ? `提案已完成；生成期间草稿有修改。${executionNotice}接受后会按完整范围替换并保存当前工作草稿。`
+           : `${executionNotice}接受后会替换并保存整个工作草稿。`);
+       }
       return;
     }
-    if (run.status === "FAILED" || run.status === "INTERRUPTED_UNKNOWN") {
+    if (run.status === "INTERRUPTED_UNKNOWN") {
+      setError(null);
+      setAiFailure(null);
+      setNotice(run.status_evidence?.source === "TERMINAL_WRITE_DIAGNOSTIC"
+        ? `任务状态未确认：SQLite 仍保存为 ${run.persisted_status ?? "RUNNING"}，终态写入失败；系统没有自动恢复或重试。`
+        : "任务状态未确认：Provider 调用结果未知；系统没有自动恢复或重试。请核对任务审计。 ");
+    } else if (run.status === "FAILED") {
       if (["skill_mechanics", "numeric_constellations", "compile", "mechanism_validation"].includes(run.current_stage)) {
         setError(null);
       } else {
@@ -6266,43 +10080,63 @@ export function CombatDesigner() {
     } else if (run.status === "CANCELLED") {
       setNotice("后续生成阶段已取消；已完成内容仍保留，当前草稿未修改。 ");
     }
-  }, []);
+  }, [navigateToModule]);
 
   useEffect(() => {
     mountedRef.current = true;
-    return () => { mountedRef.current = false; };
+    return () => {
+      mountedRef.current = false;
+      rosterLoadOperationRef.current += 1;
+      rosterControllerRef.current?.abort();
+    };
   }, []);
 
-  const loadCharacter = useCallback(async (characterId: string) => {
-    if (!confirmDiscardUnsavedWork()) return;
+  const loadCharacter = useCallback(async (
+    characterId: string,
+    options: {preserveRequestedDraft?: boolean} = {},
+  ) => {
+    if (!(await confirmDiscardUnsavedWork())) return;
+    const previousCharacterId = selectedCharacterIdRef.current;
     draftLoadOperationRef.current += 1;
     authoringDraftLoadRef.current = null;
     selectedCharacterIdRef.current = characterId;
-    kitEditRevisionRef.current += 1;
     setBusy(true);
     setError(null);
     setNotice(null);
-    setDraftLoadFailure(null);
-    setDraftRecord(null);
-    setDirectAuthoringDraft(null);
-    setSelectedAuthoringDraftId("");
-    setKit(null);
-    kitRef.current = null;
-    setBaselineKit(null);
-    setSaveState("idle");
-    setPendingAiResult(null);
-    setPendingAiScope(null);
-    setPendingAiBaseKit(null);
-    setGenerationRun(null);
-    setAuthoringWorkflow(null);
-    setGuidedCompletionRequest(null);
-    setGuidedProgress(null);
-    setGuidedCancelSignal(0);
-    setCharacterContext({});
-    setCreativeContextStatus(null);
+    let loaded = false;
+    const resetCurrentDesign = () => {
+      historicalRunLoadOperationRef.current += 1;
+      kitEditRevisionRef.current += 1;
+      setDraftLoadFailure(null);
+      setDraftRecord(null);
+      setPersistedV6Candidate(null);
+      setCandidateDiscoveryError(null);
+      setDirectAuthoringDraft(null);
+      setSelectedAuthoringDraftId("");
+      setKit(null);
+      kitRef.current = null;
+      setBaselineKit(null);
+      setSaveState("idle");
+      setPendingAiResult(null);
+      setPendingAiGenerationRunId(null);
+      setPendingAiScope(null);
+      setPendingAiBaseKit(null);
+      setPendingAiBaseKitSource(null);
+      setGenerationRun(null);
+      setDesignFirstSourceRunId("");
+      setDesignFirstMarkdown("");
+      setSelectedV6RunId(null);
+      setAuthoringWorkflow(null);
+      setGuidedCompletionRequest(null);
+      setGuidedProgress(null);
+      setGuidedCancelSignal(0);
+      setCharacterContext({});
+      setCreativeContextStatus(null);
+    };
     try {
       const response = await apiClient.getCombatDesignerCharacter(characterId);
       if (selectedCharacterIdRef.current !== characterId) return;
+      resetCurrentDesign();
       setSelectedCharacterId(characterId);
       rememberSelectedCharacter(characterId);
       replaceKit(response.kit);
@@ -6316,7 +10150,12 @@ export function CombatDesigner() {
       setWritebackConfirmed(false);
       setAiResult(null);
       setTeamCharacterIds([characterId]);
+      const requestedDraftId = options.preserveRequestedDraft
+        ? new URLSearchParams(window.location.search).get("draft_id")
+        : null;
+      replaceCombatContextQuery(characterId, requestedDraftId);
       setNotice(`已读取 ${response.display_name} · Canon ${response.source_fingerprint.slice(0, 12)}`);
+      loaded = true;
     } catch (caught) {
       if (selectedCharacterIdRef.current !== characterId) return;
       try {
@@ -6324,6 +10163,7 @@ export function CombatDesigner() {
         if (!saved) throw caught;
         const record = await apiClient.getCombatSkillKitDraft(saved.draft_id);
         if (selectedCharacterIdRef.current !== characterId) return;
+        resetCurrentDesign();
         setSelectedCharacterId(characterId);
         rememberSelectedCharacter(characterId);
         replaceKit(record.kit);
@@ -6337,7 +10177,14 @@ export function CombatDesigner() {
         setWritebackConfirmed(false);
         setAiResult(null);
         setTeamCharacterIds([characterId]);
+        const requestedDraftId = options.preserveRequestedDraft
+          ? new URLSearchParams(window.location.search).get("draft_id")
+          : null;
+        // A local character's SkillKit Draft is only its role-data fallback;
+        // keep an explicit Authoring Draft URL as the workspace target.
+        replaceCombatContextQuery(characterId, requestedDraftId ?? record.draft_id);
         setNotice(`已重新打开本地新角色草稿 · 修订 ${record.revision}`);
+        loaded = true;
       } catch {
         setError(safeMessage(caught, "无法读取角色战斗资料或本地草稿。"));
       }
@@ -6345,43 +10192,90 @@ export function CombatDesigner() {
       // Publish the role only after its Canon read settles, so the draft-ID
       // restore effect cannot race a late Canon response into the editor.
       if (selectedCharacterIdRef.current === characterId) {
-        setSelectedCharacterId(characterId);
+        if (loaded) {
+          setSelectedCharacterId(characterId);
+        } else {
+          selectedCharacterIdRef.current = previousCharacterId;
+        }
+        setLoading(false);
         setBusy(false);
       }
     }
-  }, []);
+  }, [replaceCombatContextQuery]);
 
   useEffect(() => {
     let active = true;
-    void apiClient.getLLMProviderSettings()
-      .then((settings) => {
-        if (active) setProviderSettings(settings);
-      })
-      .catch((caught: unknown) => {
-        if (active) setProviderSettingsError(safeMessage(caught, "无法读取真实模型配置。"));
-      });
+    void apiClient.getLLMProviderSettings().then((settings) => {
+      if (active) setProviderSettings(settings);
+    }).catch((caught: unknown) => {
+      if (active) setProviderSettingsError(safeMessage(caught, "无法读取真实模型配置。"));
+    });
+    void apiClient.getCombatProviderBudgetStatus().then((status) => {
+      if (active) setProviderBudgetStatus(status);
+    }).catch((caught: unknown) => {
+      if (active) setProviderBudgetError(safeMessage(caught, "无法验证 Provider 传输预算保护。生成入口已禁用。"));
+    });
     return () => { active = false; };
   }, []);
 
   useEffect(() => {
-    if (!selectedCharacterId || !baselineKit) return;
+    if (!selectedCharacterId || !baselineKit || loading) return;
     // A failed list read does not prove that no saved work exists. Restoring a
     // task at that point can race the independent draft recovery after retry.
     if (authoringDraftListStatus !== "loaded") return;
     const requestedDraftId = new URLSearchParams(window.location.search).get("draft_id");
-    if (
-      requestedDraftId
-      || selectedAuthoringDraftId
-      || authoringDrafts.some((item) => item.character_id === selectedCharacterId)
-    ) return;
-    let active = true;
+    const requestedRunId = new URLSearchParams(window.location.search).get("run_id");
     const characterId = selectedCharacterId;
     const fingerprint = baselineKit.source_fingerprint;
     const revisionAtRestore = kitEditRevisionRef.current;
+    const requestedAuthoringDraft = requestedDraftId
+      ? authoringDrafts.some((item) => item.draft_id === requestedDraftId)
+      : false;
+    const requestedSkillKitDraft = requestedDraftId
+      ? drafts.some((item) => item.draft_id === requestedDraftId)
+      : false;
+    // The Run and URL-selected Draft restore independently. Let the explicit
+    // Draft finish loading first so its reset cannot unmount candidate review.
+    if (
+      (requestedAuthoringDraft && directAuthoringDraft?.draft_id !== requestedDraftId)
+      || (requestedSkillKitDraft && draftRecord?.draft_id !== requestedDraftId)
+    ) return;
     const key = `combat-skillkit-generation:${characterId}`;
-    const savedRunId = sessionStorage.getItem(key);
+    const sessionRunId = sessionStorage.getItem(key);
+    const savedRunId = requestedRunId ?? sessionRunId;
+    const explicitRunSelection = requestedRunId !== null;
+    const sessionRunSelection = requestedRunId === null && sessionRunId !== null;
+    const existingRunMatchesSelection = Boolean(savedRunId
+      && generationRun?.character_id === characterId
+      && generationRun.run_id === savedRunId
+      && (!explicitRunSelection || generationRun.generation_contract === V6_UNIFIED_GENERATION_CONTRACT
+        && (generationRun.generation_mode === "design_first"
+          ? designFirstRunCanBeViewedForCharacter(generationRun, characterId)
+          : v6ReviewRunMatchesScope(
+            generationRun,
+            characterId,
+            directAuthoringDraft?.draft_id ?? null,
+            baselineKit?.source_fingerprint ?? null,
+          )))
+      && (explicitRunSelection || generationRun?.generation_mode !== "design_first"
+        || v6ReviewRunMatchesScope(
+          generationRun,
+          characterId,
+          directAuthoringDraft?.draft_id ?? null,
+          baselineKit?.source_fingerprint ?? null,
+        )));
+    if (existingRunMatchesSelection) return;
+    const isCurrentCharacter = () => mountedRef.current && selectedCharacterIdRef.current === characterId;
+    const isCurrentRestoreRequest = () => isCurrentCharacter() && (explicitRunSelection
+      ? new URLSearchParams(window.location.search).get("run_id") === savedRunId
+      : sessionStorage.getItem(key) === savedRunId);
+    // A page reload should restore this tab's explicitly submitted legacy full
+    // proposal alongside the independently restored draft. The Run stays read
+    // only until the user accepts it; an explicit draft URL is never replaced.
+    // When a draft already exists, do not guess a different Run via `/latest`.
+    if (!savedRunId && (requestedDraftId || hasExistingDraftForSelectedCharacter)) return;
     const restore = async () => {
-      let record: CombatSkillKitGenerationRunV2 | null = null;
+      let record: CombatDesignerGenerationRun | null = null;
       if (savedRunId) {
         try {
           record = await apiClient.getCombatSkillKitGenerationRun(savedRunId);
@@ -6389,8 +10283,11 @@ export function CombatDesigner() {
           record = null;
         }
       }
-      const matchesCurrentCharacterVersion = async (candidate: CombatSkillKitGenerationRunV2 | null) => {
+      const matchesCurrentCharacterVersion = async (candidate: CombatDesignerGenerationRun | null) => {
         if (!candidate || candidate.character_id !== characterId) return false;
+        if (candidate.generation_mode === "design_first") {
+          return designFirstRunCanBeViewedForCharacter(candidate, characterId);
+        }
         if (candidate.source_fingerprint === fingerprint) return true;
         if (candidate.pipeline_version < 4) return false;
 
@@ -6420,33 +10317,95 @@ export function CombatDesigner() {
         );
       };
       let sourceMatches = await matchesCurrentCharacterVersion(record);
-      if (!record || !sourceMatches) {
+      if ((!record || !sourceMatches) && !requestedDraftId && !hasExistingDraftForSelectedCharacter && !savedRunId) {
         record = await apiClient.getLatestCombatSkillKitGenerationRun(characterId);
         sourceMatches = await matchesCurrentCharacterVersion(record);
       }
-      if (!active || !record) {
-        if (active && savedRunId) {
-          sessionStorage.removeItem(key);
-          setNotice("已跳过失效任务缓存；当前没有可恢复的生成任务，没有发起新请求。");
+      if (!isCurrentRestoreRequest() || !record) {
+        if (isCurrentRestoreRequest() && savedRunId) {
+          if (explicitRunSelection) {
+            const message = "链接指定的生成 Run 无法读取；未切换到其他候选，也没有发起新请求。";
+            setCandidateDiscoveryError(message);
+            setNotice(message);
+          } else {
+            sessionStorage.removeItem(key);
+            setNotice("已跳过失效任务缓存；当前没有可恢复的生成任务，没有发起新请求。");
+          }
         }
         return;
       }
+      if (explicitRunSelection && record.character_id !== characterId) {
+        const message = "链接指定的历史方案属于其他角色；没有加载其内容或发起新的模型请求。";
+        setCandidateDiscoveryError(message);
+        setNotice(message);
+        return;
+      }
+      if (explicitRunSelection && record.generation_contract === V6_UNIFIED_GENERATION_CONTRACT
+        && (record.generation_mode === "design_first"
+          ? !designFirstRunCanBeViewedForCharacter(record, characterId)
+          : !v6ReviewRunMatchesScope(record, characterId, directAuthoringDraft?.draft_id ?? null, baselineKit?.source_fingerprint ?? null))) {
+        const message = "链接指定的方案不属于当前角色、草稿或角色版本；没有加载其他方案，也没有重新生成。";
+        setCandidateDiscoveryError(message);
+        setNotice(message);
+        return;
+      }
+      if (explicitRunSelection && record.generation_contract !== V6_UNIFIED_GENERATION_CONTRACT
+        && record.workflow_mode !== "legacy_full") {
+        const message = "链接指定的 Run 与当前审核契约不兼容；未切换到其他候选。";
+        setCandidateDiscoveryError(message);
+        setNotice(message);
+        return;
+      }
+      if (
+        !explicitRunSelection
+        && record.generation_mode === "design_first"
+        && (!sessionRunSelection || !v6ReviewRunMatchesScope(
+          record,
+          characterId,
+          directAuthoringDraft?.draft_id ?? null,
+          baselineKit?.source_fingerprint ?? null,
+        ))
+      ) {
+        if (sessionRunSelection) sessionStorage.removeItem(key);
+        if (generationRun?.run_id === record.run_id) setGenerationRun(null);
+        setNotice("历史策划方案仍保留在角色历史列表中；请选择要查看的方案，当前 Draft 不会自动切换。");
+        return;
+      }
       if (!sourceMatches) {
-        if (savedRunId) sessionStorage.removeItem(key);
-        setNotice("最近的生成任务基于不同的角色版本；当前草稿没有被覆盖，也没有发起新请求。");
+        if (!isCurrentRestoreRequest()) return;
+        if (!explicitRunSelection && savedRunId) sessionStorage.removeItem(key);
+        const message = explicitRunSelection
+          ? "链接指定的 Run 基于不同的角色版本；未切换到其他候选，也没有发起新请求。"
+          : "最近的生成任务基于不同的角色版本；当前草稿没有被覆盖，也没有发起新请求。";
+        if (explicitRunSelection) setCandidateDiscoveryError(message);
+        setNotice(message);
+        return;
+      }
+      if (!isCurrentRestoreRequest()) return;
+      if (
+        (requestedDraftId || hasExistingDraftForSelectedCharacter)
+        && record.workflow_mode !== "legacy_full"
+        && record.generation_contract !== V6_UNIFIED_GENERATION_CONTRACT
+      ) {
+        if (explicitRunSelection) {
+          const message = "链接指定的 Run 不符合当前 V6 候选契约；没有切换到其他候选。";
+          setCandidateDiscoveryError(message);
+          setNotice(message);
+        }
         return;
       }
       sessionStorage.setItem(key, record.run_id);
       setGenerationRun(record);
+      const isCurrentRestoredRun = () => isCurrentCharacter() && sessionStorage.getItem(key) === record.run_id;
       if (record.status === "QUEUED" || record.status === "RUNNING") {
         if (generationPollsRef.current.has(record.run_id)) return;
         generationPollsRef.current.add(record.run_id);
         const latest = await pollGenerationRun(
           record.run_id,
           characterId,
-          () => active && mountedRef.current && selectedCharacterIdRef.current === characterId,
+          isCurrentRestoredRun,
         );
-        if (active && latest.status !== "QUEUED" && latest.status !== "RUNNING") {
+        if (isCurrentRestoredRun() && latest.status !== "QUEUED" && latest.status !== "RUNNING") {
           acceptGenerationRun(latest, characterId, fingerprint, revisionAtRestore);
         }
         generationPollsRef.current.delete(record.run_id);
@@ -6455,65 +10414,122 @@ export function CombatDesigner() {
       }
     };
     void restore().catch((caught: unknown) => {
-      if (active) setNotice(safeMessage(caught, "未能恢复上次生成任务状态；没有重新提交模型请求。"));
+      if (isCurrentRestoreRequest()) {
+        const message = safeMessage(caught, explicitRunSelection
+          ? "无法恢复链接指定的 Run；没有切换到其他候选或重新提交模型请求。"
+          : "未能恢复上次生成任务状态；没有重新提交模型请求。");
+        if (explicitRunSelection) setCandidateDiscoveryError(message);
+        setNotice(message);
+      }
+    });
+  }, [selectedCharacterId, baselineKit?.source_fingerprint, pollGenerationRun, acceptGenerationRun, authoringDraftListStatus, authoringDrafts, drafts, directAuthoringDraft?.draft_id, draftRecord?.draft_id, hasExistingDraftForSelectedCharacter, loading, generationRun?.run_id, generationRun?.character_id, generationRun?.generation_contract]);
+
+  useEffect(() => {
+    let active = true;
+    const frame = window.requestAnimationFrame(() => {
+    if (!selectedCharacterId) {
+      setCandidateLookup({key: null, status: "idle"});
+      return;
+    }
+    const params = new URLSearchParams(window.location.search);
+    const requestedId = params.get("draft_id");
+    const characterId = selectedCharacterId;
+    const boundDraftId = directAuthoringDraft?.character_id === characterId ? directAuthoringDraft.draft_id : null;
+    const lookupKey = candidateLookupKey(characterId, boundDraftId, baselineKit?.source_fingerprint ?? null, requestedId);
+    if (!baselineKit || loading || authoringDraftListStatus === "loading") {
+      setCandidateLookup({key: lookupKey, status: "loading"});
+      return;
+    }
+    if (authoringDraftListStatus === "error") {
+      setCandidateLookup({key: lookupKey, status: "failed"});
+      setCandidateDiscoveryError("已保存作品列表读取失败；暂时无法确认候选归属。请重试加载。");
+      return;
+    }
+    if (requestedId && directAuthoringDraft?.draft_id !== requestedId && draftRecord?.draft_id !== requestedId) {
+      setCandidateLookup({key: lookupKey, status: "loading"});
+      return;
+    }
+    // A role with several saved works must be opened on a concrete work before
+    // discovering bound candidates. Unbound Runs cannot be attached by guesswork.
+    if (!boundDraftId && authoringDrafts.some((draft) => draft.character_id === characterId)) {
+      setCandidateLookup({key: lookupKey, status: "needs_draft"});
+      setPersistedV6Candidate(null);
+      return;
+    }
+    setCandidateLookup({key: lookupKey, status: "loading"});
+    setCandidateDiscoveryError(null);
+    void apiClient.getLatestCombatSkillKitGenerationRun(characterId, {
+      draftId: boundDraftId, sourceFingerprint: baselineKit.source_fingerprint,
+    }).then((candidate) => {
+      if (!active || selectedCharacterIdRef.current !== characterId) return;
+      setPersistedV6Candidate(candidate?.character_id === characterId
+        && candidate.generation_contract === V6_UNIFIED_GENERATION_CONTRACT ? candidate : null);
+      setCandidateLookup({key: lookupKey, status: "loaded"});
+    }).catch((caught: unknown) => {
+      if (active) {
+        setCandidateDiscoveryError(safeMessage(caught, "待审核候选读取失败；请刷新重试，没有发起模型调用。"));
+        setCandidateLookup({key: lookupKey, status: "failed"});
+      }
+    });
     });
     return () => {
       active = false;
+      window.cancelAnimationFrame(frame);
     };
-  }, [selectedCharacterId, baselineKit?.source_fingerprint, pollGenerationRun, acceptGenerationRun, authoringDraftListStatus, authoringDrafts, selectedAuthoringDraftId]);
+  }, [selectedCharacterId, baselineKit?.source_fingerprint, authoringDraftListStatus, authoringDrafts, directAuthoringDraft?.draft_id, directAuthoringDraft?.revision, draftRecord?.draft_id, generationRun?.revision, loading]);
 
   useEffect(() => {
     let activeRequest = true;
-    const requestedId = new URLSearchParams(window.location.search).get("character_id");
-    const rememberedId = requestedId ? null : readRememberedCharacterId();
-    const requestedLocalCandidate = requestedId?.startsWith("combat_candidate_") ?? false;
+    queueMicrotask(() => {
+    if (!activeRequest) return;
+    const params = new URLSearchParams(window.location.search);
+    const requestedId = params.get("character_id");
+    const requestedDraftId = params.get("draft_id");
+    const rememberedId = requestedId || requestedDraftId ? null : readRememberedCharacterId();
     const rememberedLocalCandidate = rememberedId?.startsWith("combat_candidate_") ?? false;
-    const rosterController = new AbortController();
-    // Bound the independent Canon read so a recoverable local draft is not blocked by a slow roster.
-    const rosterTimeout = window.setTimeout(() => rosterController.abort(), 12000);
-    Promise.allSettled([
-      requestedLocalCandidate
-        ? Promise.resolve({schema_version: "combat-designer-roster/2.0" as const, characters: []})
-        : apiClient.listCombatDesignerCharacters(rosterController.signal),
-      apiClient.listCombatSkillKitDrafts(),
-    ]).then(
-      ([rosterResult, draftsResult]) => {
-        if (!activeRequest) return;
-        window.clearTimeout(rosterTimeout);
-        const loadedRoster = rosterResult.status === "fulfilled"
-          ? rosterResult.value
-          : {schema_version: "combat-designer-roster/2.0" as const, characters: []};
-        const loadedDrafts = draftsResult.status === "fulfilled"
-          ? draftsResult.value
-          : {drafts: [], authoring_drafts: []};
-        setRoster(loadedRoster);
-        setDrafts(loadedDrafts.drafts);
-        if (draftsResult.status === "fulfilled") {
-          setAuthoringDrafts(loadedDrafts.authoring_drafts ?? []);
-          setAuthoringDraftListStatus("loaded");
-          setAuthoringDraftListError(null);
-        } else {
-          setAuthoringDrafts([]);
-          setAuthoringDraftListStatus("error");
-          setAuthoringDraftListError(safeMessage(draftsResult.reason, "已保存草稿列表读取失败。"));
+    const rosterPromise = loadRoster();
+    const draftsPromise = refreshDrafts();
+
+    // A URL identity is authoritative. Verify it through the detail endpoint
+    // immediately; the potentially slow roster request only fills the picker.
+    if (requestedId) void loadCharacter(requestedId, {preserveRequestedDraft: Boolean(requestedDraftId)});
+    else if (rememberedId && !rememberedLocalCandidate) void loadCharacter(rememberedId);
+
+    void Promise.allSettled([rosterPromise, draftsPromise]).then(([rosterResult, draftsResult]) => {
+      if (!activeRequest) return;
+      setLoading(false);
+
+      const loadedRoster = rosterResult.status === "fulfilled" ? rosterResult.value : null;
+      const loadedDrafts = draftsResult.status === "fulfilled" ? draftsResult.value : null;
+      if (requestedId || requestedDraftId) return;
+
+      if (rememberedId) {
+        if (loadedDrafts) {
+          const staleSelection = missingRememberedDraftSelection(
+            rememberedId,
+            loadedDrafts.drafts,
+            loadedDrafts.authoring_drafts ?? [],
+          );
+          setStaleRememberedDraft(staleSelection ? {characterId: rememberedId, selection: staleSelection} : null);
         }
-        const localDraftId = requestedLocalCandidate
-          ? loadedDrafts.drafts.find((item) => item.character_id === requestedId)?.character_id
-          : null;
-        const rememberedDraftId = rememberedLocalCandidate
-          ? loadedDrafts.drafts.find((item) => item.character_id === rememberedId)?.character_id
-          : null;
-        const rosterCharacterIds = new Set(loadedRoster.characters.map((item) => item.character_id));
-        const firstId = requestedLocalCandidate
-          ? localDraftId
-          : requestedId && rosterCharacterIds.has(requestedId)
-            ? requestedId
-            : rememberedLocalCandidate
-              ? rememberedDraftId ?? loadedRoster.characters[0]?.character_id ?? loadedDrafts.drafts[0]?.character_id
-              : rememberedId && rosterCharacterIds.has(rememberedId)
-                ? rememberedId
-                : loadedRoster.characters[0]?.character_id ?? loadedDrafts.drafts[0]?.character_id;
-        if (firstId && draftsResult.status === "fulfilled" && !new URLSearchParams(window.location.search).get("draft_id")) {
+        if (rememberedLocalCandidate) {
+          const localDraftExists = loadedDrafts?.drafts.some((item) => item.character_id === rememberedId);
+          if (localDraftExists) void loadCharacter(rememberedId);
+          else if (draftsResult.status === "rejected") {
+            setError("上次选择的本地角色草稿列表读取失败；没有切换到其他角色。请重试读取草稿列表。");
+          } else {
+            setError("上次记住的本地角色草稿已不存在；没有切换到其他角色。请从角色列表重新选择。");
+          }
+        }
+        return;
+      }
+
+      // Do not choose another role when the roster failed. A successful list
+      // may still provide the existing empty-state default for first visits.
+      const firstId = loadedRoster?.characters[0]?.character_id
+        ?? (loadedRoster ? loadedDrafts?.drafts[0]?.character_id : undefined);
+      if (firstId) {
+        if (loadedDrafts) {
           const staleSelection = missingRememberedDraftSelection(
             firstId,
             loadedDrafts.drafts,
@@ -6521,68 +10537,35 @@ export function CombatDesigner() {
           );
           setStaleRememberedDraft(staleSelection ? {characterId: firstId, selection: staleSelection} : null);
         }
-        if (firstId) {
-          void loadCharacter(firstId).then(() => {
-            if (!activeRequest) return;
-            if (rosterResult.status === "rejected" && firstId.startsWith("combat_candidate_")) {
-              setNotice("世界观角色列表暂不可用；已从本地草稿恢复当前作品。");
-            } else if (draftsResult.status === "rejected") {
-              setNotice("角色已读取；本地草稿列表暂不可用。");
-            }
-          });
-        } else if (requestedId?.startsWith("combat_candidate_")) {
-          setError(draftsResult.status === "rejected"
-            ? "本地草稿列表读取失败；没有改选其他角色。请检查连接后重试。"
-            : "没有找到这个本地角色草稿；没有改选其他角色。");
-        } else if (rosterResult.status === "rejected" && draftsResult.status === "rejected") {
-          setError("无法读取世界观角色或本地草稿列表。请检查连接后重试。");
-        } else if (rosterResult.status === "rejected") {
-          setError("世界观角色列表暂不可用；没有自动切换到其他角色。");
-        }
-        setLoading(false);
-      },
-    ).catch((caught: unknown) => {
-      if (!activeRequest) return;
-      setError(safeMessage(caught, "无法读取角色与草稿列表。"));
-      setLoading(false);
+        void loadCharacter(firstId);
+      }
+    });
+
     });
     return () => {
       activeRequest = false;
-      window.clearTimeout(rosterTimeout);
-      rosterController.abort();
     };
-  }, [loadCharacter]);
+  }, [loadCharacter, loadRoster, refreshDrafts]);
 
-  const openDraft = useCallback(async (draftId: string) => {
-    if (!confirmDiscardUnsavedWork()) return;
+  const openDraft = useCallback(async (
+    draftId: string,
+    expectedCharacterId?: string | null,
+  ) => {
+    if (!(await confirmDiscardUnsavedWork())) return;
     const operationId = ++draftLoadOperationRef.current;
-    const expectedCharacterId = selectedCharacterIdRef.current || null;
+    const expectedCharacter = expectedCharacterId === undefined
+      ? selectedCharacterIdRef.current || null
+      : expectedCharacterId;
+    setSelectedV6RunId(null);
     const isCurrentOperation = () => draftLoadOperationRef.current === operationId;
-    setDraftLoadFailure({kind: "skillkit", draftId, characterId: expectedCharacterId});
-    kitEditRevisionRef.current += 1;
+    setDraftLoadFailure({kind: "skillkit", draftId, characterId: expectedCharacter, status: "loading"});
     setBusy(true);
     setError(null);
-    setPendingAiResult(null);
-    setPendingAiScope(null);
-    setPendingAiBaseKit(null);
-    setGenerationRun(null);
-    setAuthoringWorkflow(null);
-    setDirectAuthoringDraft(null);
-    setSelectedAuthoringDraftId("");
-    setKit(null);
-    kitRef.current = null;
-    setBaselineKit(null);
-    replaceAuthoringDraftQuery(null);
-    authoringDraftLoadRef.current = null;
-    setGuidedCompletionRequest(null);
-    setGuidedProgress(null);
-    setGuidedCancelSignal(0);
-    setCharacterContext({});
-    setCreativeContextStatus(null);
+    setNotice(null);
     try {
       const record = await apiClient.getCombatSkillKitDraft(draftId);
       if (!isCurrentOperation()) return;
-      if (expectedCharacterId && record.character_id !== expectedCharacterId) {
+      if (expectedCharacter && record.character_id !== expectedCharacter) {
         throw new Error("所选草稿与当前角色不匹配；已阻止读取其他角色的草稿。");
       }
       let characterContext: Record<string, unknown> = {};
@@ -6598,6 +10581,24 @@ export function CombatDesigner() {
         }
       }
       if (!isCurrentOperation()) return;
+      kitEditRevisionRef.current += 1;
+      setPendingAiResult(null);
+      setPendingAiGenerationRunId(null);
+      setPendingAiScope(null);
+      setPendingAiBaseKit(null);
+      setPendingAiBaseKitSource(null);
+      setGenerationRun(null);
+      setDesignFirstSourceRunId("");
+      setDesignFirstMarkdown("");
+      setAuthoringWorkflow(null);
+      setDirectAuthoringDraft(null);
+      setSelectedAuthoringDraftId("");
+      setGuidedCompletionRequest(null);
+      setGuidedProgress(null);
+      setGuidedCancelSignal(0);
+      setCharacterContext({});
+      setCreativeContextStatus(null);
+      authoringDraftLoadRef.current = null;
       setDraftRecord(record);
       setInvalidEditorIds(new Set());
       selectedCharacterIdRef.current = record.character_id;
@@ -6611,50 +10612,50 @@ export function CombatDesigner() {
       setAiResult(null);
       setWritebackPreview(null);
       setWritebackConfirmed(false);
+      replaceCombatContextQuery(record.character_id, record.draft_id);
       setStaleRememberedDraft(null);
       rememberLastSavedDraft(record.character_id, {kind: "skillkit", draftId: record.draft_id});
       setDraftLoadFailure(null);
-      setNotice(profileStatusNotice ?? `已打开草稿 · 修订 ${record.revision} · ${record.review_state}`);
+      setNotice(profileStatusNotice ?? `已打开技能组草稿 · ${skillKitReviewStateLabel(record.review_state)}`);
     } catch (caught) {
       if (isCurrentOperation()) {
-        setError(safeSavedDraftLoadMessage(caught, "无法打开战斗技能组草稿。"));
+        const message = safeSavedDraftLoadMessage(caught, "无法打开战斗技能组草稿。");
+        setDraftLoadFailure((current) => current?.draftId === draftId
+          ? {...current, status: "failed", message}
+          : current);
+        setError(message);
       }
     } finally {
-      if (isCurrentOperation()) setBusy(false);
+      if (isCurrentOperation()) {
+        setLoading(false);
+        setBusy(false);
+      }
     }
-  }, [confirmDiscardUnsavedWork]);
+  }, [confirmDiscardUnsavedWork, replaceCombatContextQuery]);
 
   const openAuthoringDraft = useCallback(async (
     draftId: string,
     expectedCharacterId?: string | null,
+    skipUnsavedConfirmation = false,
   ) => {
-    if (!confirmDiscardUnsavedWork()) return;
+    if (!skipUnsavedConfirmation && !(await confirmDiscardUnsavedWork())) return;
     const operationId = ++draftLoadOperationRef.current;
     const expectedCharacter = expectedCharacterId === undefined
       ? selectedCharacterIdRef.current || null
       : expectedCharacterId;
     const isCurrentOperation = () => draftLoadOperationRef.current === operationId;
-    setDraftLoadFailure({kind: "authoring", draftId, characterId: expectedCharacter});
+    const currentUrl = new URL(window.location.href);
+    const draftScopeChanged = currentUrl.searchParams.get("character_id") !== expectedCharacter
+      || currentUrl.searchParams.get("draft_id") !== draftId;
+    if (draftScopeChanged) setSelectedV6RunId(null);
+    // Move URL ownership before the request so a pending restore effect cannot
+    // re-open an older, slower draft after the user selected a newer one.
+    if (expectedCharacter) replaceCombatContextQuery(expectedCharacter, draftId);
+    setDraftLoadFailure({kind: "authoring", draftId, characterId: expectedCharacter, status: "loading"});
     authoringDraftLoadRef.current = draftId;
-    replaceAuthoringDraftQuery(draftId);
-    kitEditRevisionRef.current += 1;
     setBusy(true);
     setError(null);
     setNotice(null);
-    setDraftRecord(null);
-    setGenerationRun(null);
-    setAuthoringWorkflow(null);
-    setDirectAuthoringDraft(null);
-    setSelectedAuthoringDraftId("");
-    setKit(null);
-    kitRef.current = null;
-    setBaselineKit(null);
-    setEvaluation(null);
-    setPendingAiResult(null);
-    setPendingAiScope(null);
-    setPendingAiBaseKit(null);
-    setGuidedCompletionRequest(null);
-    setGuidedProgress(null);
     try {
       const response = await fetch(
         `/api/combat-designer/authoring-drafts/${encodeURIComponent(draftId)}`,
@@ -6669,6 +10670,11 @@ export function CombatDesigner() {
       };
       if (record.draft_id !== draftId || !record.character_id || !record.draft) {
         throw new Error("草稿读取接口返回的角色或草稿 ID 不匹配。");
+      }
+      if (!record.validation
+        || record.validation.revision !== record.revision
+        || !Array.isArray(record.validation.issues)) {
+        throw new Error("草稿校验结果与当前修订不匹配；没有显示过期诊断。");
       }
       if (expectedCharacter && record.character_id !== expectedCharacter) {
         throw new Error("所选草稿与当前角色不匹配；已阻止读取其他角色的草稿。");
@@ -6686,12 +10692,44 @@ export function CombatDesigner() {
       }
       if (!isCurrentOperation()) return;
 
+      const candidate = record.linked_generation_run;
+      const linkedRun = candidate
+        && candidate.character_id === record.character_id
+        && candidate.run_id === record.draft.run_id
+        ? candidate
+        : null;
+      const generatedLocalKit = record.character_id.startsWith("combat_candidate_")
+        && linkedRun?.status === "SUCCEEDED"
+        && linkedRun.final_kit?.character_id === record.character_id
+        ? linkedRun.final_kit
+        : null;
+
       selectedCharacterIdRef.current = record.character_id;
+      kitEditRevisionRef.current += 1;
+      setDraftRecord(null);
+      setGenerationRun(null);
+      setDesignFirstSourceRunId("");
+      setDesignFirstMarkdown("");
+      setAuthoringWorkflow(null);
+      setEvaluation(null);
+      setPendingAiResult(null);
+      setPendingAiGenerationRunId(null);
+      setPendingAiScope(null);
+      setPendingAiBaseKit(null);
+      setPendingAiBaseKitSource(null);
+      setGuidedCompletionRequest(null);
+      setGuidedProgress(null);
+      setGuidedCancelSignal(0);
       setSelectedCharacterId(record.character_id);
       rememberSelectedCharacter(record.character_id);
       if (characterResponse) {
         replaceKit(characterResponse.kit);
         setBaselineKit(characterResponse.kit);
+      } else if (generatedLocalKit) {
+        // Local new-character Authoring Drafts have no Canon character endpoint.
+        // The linked successful Generation Run is the persisted source for their SkillKit.
+        replaceKit(generatedLocalKit);
+        setBaselineKit(generatedLocalKit);
       } else {
         setKit(null);
         kitRef.current = null;
@@ -6710,63 +10748,221 @@ export function CombatDesigner() {
       setWritebackPreview(null);
       setWritebackConfirmed(false);
       setAiResult(null);
+      replaceCombatContextQuery(record.character_id, draftId);
       setTeamCharacterIds([record.character_id]);
-      const candidate = record.linked_generation_run;
-      let linkedRun: CombatSkillKitGenerationRunV2 | null = null;
-      if (
-        candidate
-        && candidate.character_id === record.character_id
-        && candidate.run_id === record.draft.run_id
-      ) {
-        try {
-          // The embedded run is a compact history projection. Hydrate its full
-          // review proposal so pending mechanic decisions remain independently reviewable.
-          const fullRun = await apiClient.getCombatSkillKitGenerationRun(candidate.run_id);
-          if (fullRun.character_id === record.character_id && fullRun.run_id === record.draft.run_id) {
-            linkedRun = fullRun;
-          }
-        } catch {
-          // Keep the saved draft editable if optional history hydration fails.
-          linkedRun = candidate;
-        }
+      const rememberedRunId = sessionStorage.getItem(`combat-skillkit-generation:${record.character_id}`);
+      // A newer candidate may target this Draft while its original Run remains
+      // linked. Wait for the existing restore path to verify the tab's Run;
+      // briefly showing the original Run would reset an in-progress review.
+      if (!rememberedRunId || rememberedRunId === linkedRun?.run_id) {
+        setGenerationRun(linkedRun);
       }
-      setGenerationRun(linkedRun);
       const draftNotice = linkedRun
-        ? `已打开原创作草稿 · 修订 ${record.revision} · ${record.draft_id}`
-        : `已按草稿 ID 恢复内容 · 修订 ${record.revision}；历史任务不可用，仍可继续手动编辑并保存。`;
+        ? "已打开已保存的 Combat 创作草稿。"
+        : "已恢复已保存的 Combat 创作草稿；历史任务不可用，仍可继续手动编辑并保存。";
       setNotice(contextUnavailable
         ? `${draftNotice} 当前人物参考资料暂不可用；原草稿仍可继续编辑。`
         : draftNotice);
     } catch (caught) {
       if (isCurrentOperation()) {
-        setDraftRecord(null);
-        setDirectAuthoringDraft(null);
-        setSelectedAuthoringDraftId("");
-        setKit(null);
-        kitRef.current = null;
-        setBaselineKit(null);
-        setGenerationRun(null);
-        setAuthoringWorkflow(null);
-        setError(safeAuthoringDraftLoadMessage(caught));
+        const message = safeAuthoringDraftLoadMessage(caught);
+        setDraftLoadFailure((current) => current?.draftId === draftId
+          ? {...current, status: "failed", message}
+          : current);
+        setError(message);
       }
     } finally {
-      if (isCurrentOperation()) setBusy(false);
+      if (isCurrentOperation()) {
+        setLoading(false);
+        setBusy(false);
+      }
     }
-  }, [confirmDiscardUnsavedWork]);
+  }, [confirmDiscardUnsavedWork, replaceCombatContextQuery]);
+
+  const storeAuthoringDraftName = async (draftId: string, rawName: string): Promise<boolean> => {
+    const name = rawName.trim();
+    if (!name || name.length > 80) {
+      setError("草稿名称需要为 1–80 个字符。 ");
+      return false;
+    }
+    const current = directDraftForCharacter;
+    if (!current || current.draft_id !== draftId || savedAuthoringEditorDirty || creativeBriefDirty) {
+      setError("请先保存当前修改，再重命名方案；草稿内容没有变化。 ");
+      return false;
+    }
+    const characterId = current.character_id;
+    try {
+      const saved = await apiClient.renameCombatAuthoringDraft(draftId, current.revision, name);
+      syncSavedAuthoringDraft(saved);
+      await refreshDrafts();
+      if (selectedCharacterIdRef.current === characterId
+        && new URLSearchParams(window.location.search).get("draft_id") === draftId) {
+        setError(null);
+      }
+      return true;
+    } catch {
+      if (selectedCharacterIdRef.current === characterId
+        && new URLSearchParams(window.location.search).get("draft_id") === draftId) {
+        setError("草稿名称未能保存；原名称和设计内容保持不变。请重新载入后重试。 ");
+      }
+      return false;
+    }
+  };
+
+  const createBlankAuthoringDraft = async () => {
+    if (!selectedCharacterId || busy || generationActive || !(await confirmDiscardUnsavedWork())) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const created = await apiClient.createCombatAuthoringDraft(selectedCharacterId);
+      await refreshDrafts();
+      await openAuthoringDraft(created.draft_id, selectedCharacterId, true);
+    } catch (caught) {
+      setError(safeMessage(caught, "新建空白草稿失败；没有调用 AI。 "));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const copyCurrentAuthoringDraft = async () => {
+    const current = directDraftForCharacter;
+    if (!current || busy || generationActive || !(await confirmDiscardUnsavedWork())) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const sourceName = current.draft.display_name?.trim()
+        || legacyAuthoringDraftNames[current.draft_id]?.trim()
+        || current.draft.skills.basic_attack?.name.trim()
+        || `${current.draft.character_name || "角色"} · 方案`;
+      const copyName = `${sourceName} · 副本`.slice(0, 80);
+      const created = await apiClient.copyCombatAuthoringDraft(current.draft_id, current.revision, copyName);
+      await refreshDrafts();
+      await openAuthoringDraft(created.draft_id, current.character_id, true);
+    } catch (caught) {
+      setError(safeMessage(caught, "复制草稿失败；原草稿保持不变。 "));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const deleteCurrentAuthoringDraft = async () => {
+    const current = directDraftForCharacter;
+    if (!current || busy || generationActive || !(await confirmDiscardUnsavedWork())) return;
+    const characterId = current.character_id ?? selectedCharacterId;
+    if (!characterId) return;
+    const displayName = current.draft.display_name?.trim()
+      || legacyAuthoringDraftNames[current.draft_id]?.trim()
+      || current.draft.skills.basic_attack?.name.trim()
+      || `${current.draft.character_name || "角色"} · 方案`;
+    setDeleteDraftTarget({
+      draftId: current.draft_id,
+      characterId,
+      revision: current.revision,
+      displayName,
+    });
+  };
+
+  const confirmDeleteAuthoringDraft = async () => {
+    const target = deleteDraftTarget;
+    if (!target || busy || generationActive) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await apiClient.deleteCombatAuthoringDraft(target.draftId, target.revision);
+      setRenamingAuthoringDraftId("");
+      const refreshed = await refreshDrafts();
+      const remaining = (refreshed.authoring_drafts ?? [])
+        .filter((item) => item.character_id === target.characterId)
+        .sort((left, right) => right.updated_at.localeCompare(left.updated_at));
+      if (remaining.length > 0) {
+        await openAuthoringDraft(remaining[0].draft_id, target.characterId, true);
+      } else {
+        setSelectedAuthoringDraftId("");
+        setDirectAuthoringDraft(null);
+        setDraftRecord(null);
+        setAuthoringWorkflow(null);
+        setGenerationRun(null);
+        setSelectedV6RunId(null);
+        setDesignFirstSourceRunId("");
+        setDesignFirstMarkdown("");
+        replaceCombatContextQuery(target.characterId, null);
+        setNotice("草稿已删除；历史生成记录保留。当前角色没有草稿，可以新建空白方案。 ");
+      }
+    } catch (caught) {
+      setError(safeMessage(caught, "删除草稿失败；请重新载入后再试。 "));
+    } finally {
+      setBusy(false);
+      setDeleteDraftTarget(null);
+    }
+  };
 
   useEffect(() => {
-    if (!selectedCharacterId) return;
-    const requestedDraftId = new URLSearchParams(window.location.search).get("draft_id");
-    if (!requestedDraftId || selectedAuthoringDraftId === requestedDraftId) return;
+    let active = true;
+    queueMicrotask(() => {
+    if (!active) return;
+    const params = new URLSearchParams(window.location.search);
+    const requestedDraftId = params.get("draft_id");
+    if (!requestedDraftId) return;
+    // The selected role must finish loading before the URL draft restoration
+    // starts; otherwise the role-load reset can race a failed detail read and
+    // cause the same draft to be fetched again.
+    if (loading) return;
+    if (draftLoadFailure?.draftId === requestedDraftId) return;
+    if (selectedAuthoringDraftId === requestedDraftId || draftRecord?.draft_id === requestedDraftId) return;
+    if (authoringDraftListStatus === "loading") return;
     if (authoringDraftLoadRef.current === requestedDraftId) return;
+
+    const requestedCharacterId = params.get("character_id");
+    const authoringDraft = authoringDrafts.find((item) => item.draft_id === requestedDraftId);
+    const skillKitDraft = drafts.find((item) => item.draft_id === requestedDraftId);
+    if (authoringDraft && requestedCharacterId && authoringDraft.character_id !== requestedCharacterId) {
+      const message = "链接中的角色 ID 与草稿所属角色不一致，已阻止打开其他角色的草稿。可返回当前角色草稿列表后重新选择。";
+      setDraftLoadFailure({kind: "authoring", draftId: requestedDraftId, characterId: requestedCharacterId, status: "failed", message});
+      setError(message);
+      setLoading(false);
+      return;
+    }
+    if (skillKitDraft && requestedCharacterId && skillKitDraft.character_id !== requestedCharacterId) {
+      const message = "链接中的角色 ID 与草稿所属角色不一致，已阻止打开其他角色的草稿。可返回当前角色草稿列表后重新选择。";
+      setDraftLoadFailure({kind: "skillkit", draftId: requestedDraftId, characterId: requestedCharacterId, status: "failed", message});
+      setError(message);
+      setLoading(false);
+      return;
+    }
+    if (!authoringDraft && !skillKitDraft && authoringDraftListStatus === "loaded") {
+      const message = "链接指定的草稿不在已保存列表中；没有打开其他角色或创建新草稿。请重新加载草稿列表后再试。";
+      setDraftLoadFailure({kind: "authoring", draftId: requestedDraftId, characterId: requestedCharacterId, status: "failed", message});
+      setError(message);
+      setLoading(false);
+      return;
+    }
+
     authoringDraftLoadRef.current = requestedDraftId;
-    const requestedCharacterId = new URLSearchParams(window.location.search).get("character_id");
-    void openAuthoringDraft(requestedDraftId, requestedCharacterId).finally(() => {
+    const expectedCharacter = requestedCharacterId
+      ?? authoringDraft?.character_id
+      ?? skillKitDraft?.character_id
+      ?? null;
+    const restore = authoringDraft || (!skillKitDraft && authoringDraftListStatus === "error")
+      ? openAuthoringDraft(requestedDraftId, expectedCharacter)
+      : openDraft(requestedDraftId, expectedCharacter);
+    void restore.finally(() => {
       if (authoringDraftLoadRef.current === requestedDraftId) {
         authoringDraftLoadRef.current = null;
       }
     });
-  }, [openAuthoringDraft, selectedAuthoringDraftId, selectedCharacterId]);
+    });
+    return () => { active = false; };
+  }, [
+    authoringDraftListStatus,
+    authoringDrafts,
+    draftLoadFailure,
+    draftRecord,
+    drafts,
+    loading,
+    openAuthoringDraft,
+    openDraft,
+    selectedAuthoringDraftId,
+  ]);
 
   const updateKit = (transform: (current: CombatSkillKitV2) => CombatSkillKitV2) => {
     const current = kitRef.current;
@@ -6781,7 +10977,11 @@ export function CombatDesigner() {
   };
 
   const saveDraft = async () => {
-    if (!kit) return;
+    if (!kit) return false;
+    if (hasInvalidEditor) {
+      setError("当前技能结构文本有格式错误；修正后才能保存。 ");
+      return false;
+    }
     setSaveState("saving");
     setBusy(true);
     setError(null);
@@ -6793,10 +10993,12 @@ export function CombatDesigner() {
       replaceKit(saved.kit);
       setBaselineKit(saved.kit);
       await refreshDrafts();
-      setNotice(`草稿已保存 · 修订 ${saved.revision}；尚未写入正式世界观。`);
+      setNotice("草稿已保存；尚未写入正式世界观。");
+      return true;
     } catch (caught) {
-      setSaveState(caught instanceof ApiClientError && caught.message.includes("COMBAT_SKILLKIT_CONFLICT") ? "conflict" : "failed");
+      setSaveState(caught instanceof ApiClientError && caught.payload.error.code === "COMBAT_SKILLKIT_CONFLICT" ? "conflict" : "failed");
       setError(safeMessage(caught, "战斗技能组草稿保存失败。"));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -6808,21 +11010,16 @@ export function CombatDesigner() {
     setBusy(true);
     setError(null);
     try {
-      const result = await apiClient.evaluateCombatSkillKit(kit, draftRecord?.draft_id, draftRecord?.revision);
+      const result = await apiClient.evaluateCombatSkillKit(kit);
       if (kitEditRevisionRef.current !== requestedRevision || kitRef.current?.character_id !== kit.character_id) {
         setNotice("检查期间技能已修改；旧版本检查结论未应用。 ");
         return;
       }
-      // Evaluation is a preview. Keep derived validation metadata out of the
-      // editable Kit so a read-only check cannot create unsaved draft changes.
       setEvaluation(result);
-      if (result.draft) {
-        setDraftRecord(result.draft);
-        setBaselineKit(result.draft.kit);
-      }
       setWritebackPreview(null);
-      if (result.draft) await refreshDrafts();
-      setNotice(result.status === "PASS" ? "结构与机制检查通过；仍需人工确认。" : "发现待处理或待确认项，草稿仍可编辑。 ");
+      setNotice(result.status === "PASS"
+        ? "设计检查完成；结果仅供预览，草稿内容和修订未改变。"
+        : "检查发现待处理项；草稿仍可保存，检查本身没有写入或改变修订。 ");
     } catch (caught) {
       setError(safeMessage(caught, "设计评估未完成。"));
     } finally {
@@ -6831,17 +11028,12 @@ export function CombatDesigner() {
   };
 
   const persistReview = async () => {
-    const requestedDraft = draftRecord;
-    if (!requestedDraft || !evaluation || hasEdits || hasInvalidEditor) return;
-    const requestedCharacterId = requestedDraft.character_id;
+    if (!draftRecord || hasEdits || hasInvalidEditor) return;
     setBusy(true);
     setError(null);
     try {
-      const result = await apiClient.persistCombatSkillKitDraftReview(
-        requestedDraft.draft_id,
-        requestedDraft.revision,
-      );
-      if (kitRef.current?.character_id !== requestedCharacterId) {
+      const result = await apiClient.persistCombatSkillKitDraftReview(draftRecord.draft_id, draftRecord.revision);
+      if (kitRef.current?.character_id !== draftRecord.character_id) {
         setNotice("审核记录已保存到原角色草稿；当前角色未切换。 ");
         return;
       }
@@ -6863,46 +11055,144 @@ export function CombatDesigner() {
     }
   };
 
-  const persistCreativeBriefToAuthoringDraft = async (brief: string): Promise<boolean> => {
-    const run = currentGenerationRun;
-    if (!run || authoringWorkflow?.runId !== run.run_id || !authoringWorkflow.hasDraft) return true;
-    if (authoringWorkflow.creativeBrief === brief) return true;
+  const locateEvaluationFinding = (finding: EvaluationFinding) => {
+    const target = evaluationEditTarget(finding.field_path);
+    if (!target) {
+      setNotice("当前能力没有这项问题的安全字段级编辑入口；请查看技术详情确认位置，不会跳到无关文本框。 ");
+      return;
+    }
 
-    const url = `/api/combat-designer/ai/generation-runs/${encodeURIComponent(run.run_id)}/authoring-draft`;
+    if (!legacyCombinedMode) navigateToModule(moduleViewForPanel(target.panel), {skill: target.slot ?? moduleRoute.skill, focus: null});
+    setActivePanel(target.panel);
+    if (target.slot) setActiveSkill(target.slot);
+    window.requestAnimationFrame(() => {
+      const elements = Array.from(document.querySelectorAll<HTMLElement>("[data-diagnostic-path], [data-editor-id]"));
+      const element = elements.find((item) =>
+        item.dataset.diagnosticPath === target.diagnosticPath
+        || item.dataset.editorId === target.diagnosticPath,
+      );
+      if (!element) {
+        setNotice(`${target.label}目前没有可直接编辑的控件；请查看技术详情中的字段位置。`);
+        return;
+      }
+      const details = element.closest("details");
+      if (details instanceof HTMLDetailsElement) details.open = true;
+      element.scrollIntoView({behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "center"});
+      element.classList.add("combat-diagnostic-highlight");
+      window.setTimeout(() => element.classList.remove("combat-diagnostic-highlight"), 2200);
+      const editable = element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement || element instanceof HTMLSelectElement
+        ? element
+        : element.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>("input, textarea, select");
+      editable?.focus();
+      setNotice(`已定位到 ${target.label}。修改后保存草稿，再重新运行设计检查。`);
+    });
+  };
+
+  const persistCreativeBriefToAuthoringDraft = async (brief: string): Promise<boolean> => {
+    if (brief.length > 12000) {
+      const message = `设计要求最多 12000 字，当前为 ${brief.length} 字；请缩短后再保存。`;
+      setBriefLengthError(message);
+      return false;
+    }
+    const run = currentGenerationRun;
+    const linkedWorkflowDraft = run
+      && authoringWorkflow?.runId === run.run_id
+      && authoringWorkflow.hasDraft
+      ? workflowDraftForRun
+      : null;
+    const directDraft = directDraftForCharacter;
+    const draftId = linkedWorkflowDraft?.draftId ?? directDraft?.draft_id ?? null;
+    const targetCharacterId = directDraft?.character_id ?? selectedCharacterIdRef.current;
+    const targetIsStillSelected = () => {
+      const params = new URLSearchParams(window.location.search);
+      return Boolean(targetCharacterId && draftId)
+        && selectedCharacterIdRef.current === targetCharacterId
+        && params.get("character_id") === targetCharacterId
+        && params.get("draft_id") === draftId;
+    };
+    const clearPendingBrief = (characterId: string, targetDraftId: string) => {
+      try {
+        window.localStorage.removeItem(authoringDraftCreativeBriefStorageKey(characterId, targetDraftId));
+      } catch {
+        setNotice("设计要求已保存；浏览器未能清理本机暂存，已保存草稿仍是当前依据。 ");
+      }
+    };
+
+    if (!linkedWorkflowDraft && !directDraft) return true;
+    const savedBrief = directDraft?.draft.creative_brief
+      ?? linkedWorkflowDraft?.creativeBrief
+      ?? "";
+    if (savedBrief === brief) {
+      if (draftId && selectedCharacterId) clearPendingBrief(selectedCharacterId, draftId);
+      setBriefSaveBaseline(brief);
+      return true;
+    }
+
     try {
+      const url = linkedWorkflowDraft && run
+        ? `/api/combat-designer/ai/generation-runs/${encodeURIComponent(run.run_id)}/authoring-draft`
+        : `/api/combat-designer/authoring-drafts/${encodeURIComponent(draftId!)}`;
       const currentResponse = await fetch(url);
       if (!currentResponse.ok) throw new Error("authoring draft read failed");
       const current = await currentResponse.json() as AuthoringDraftRecord | null;
-      if (!current) throw new Error("authoring draft missing");
-      if ((current.draft.creative_brief ?? "") === brief) return true;
+      if (!current || current.draft_id !== draftId || current.character_id !== targetCharacterId) {
+        throw new Error("authoring draft identity changed");
+      }
+      if ((current.draft.creative_brief ?? "") === brief) {
+        const selectionMatches = syncSavedAuthoringDraft(current);
+        clearPendingBrief(current.character_id ?? selectedCharacterId, current.draft_id);
+        if (selectionMatches) setBriefSaveBaseline(brief);
+        return true;
+      }
 
       const baseDraft = current.draft;
+      const updatePayload = linkedWorkflowDraft
+        ? {expected_revision: current.revision, base_draft: baseDraft, draft: {...baseDraft, creative_brief: brief}}
+        : {expected_revision: current.revision, draft: {...baseDraft, creative_brief: brief}};
       const updatedResponse = await fetch(url, {
         method: "PUT",
         headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({
-          expected_revision: current.revision,
-          base_draft: baseDraft,
-          draft: {...baseDraft, creative_brief: brief},
-        }),
+        body: JSON.stringify(updatePayload),
       });
       if (!updatedResponse.ok) throw new Error("authoring draft update failed");
       const updated = await updatedResponse.json() as AuthoringDraftRecord;
-      if (selectedCharacterIdRef.current === run.character_id) {
+      if (updated.draft_id !== draftId || updated.character_id !== targetCharacterId) {
+        throw new Error("authoring draft update response identity changed");
+      }
+      const selectionMatches = syncSavedAuthoringDraft(updated);
+      clearPendingBrief(updated.character_id ?? selectedCharacterId, updated.draft_id);
+      if (run && selectionMatches && run.character_id === targetCharacterId) {
         setAuthoringWorkflow((snapshot) => snapshot?.runId === run.run_id
+          && snapshot.draftId === updated.draft_id
           ? {...snapshot, draftRevision: updated.revision, creativeBrief: brief, finalized: false}
           : snapshot);
+      }
+      if (selectionMatches) {
+        setBriefSaveBaseline(brief);
         setError(null);
-        setNotice("角色战斗设计要求已保存到当前创作草稿。 ");
+        setNotice("设计要求已通过当前 Authoring Draft 修订保存；Canon 状态未改变。 ");
       }
       return true;
     } catch {
-      setError("角色战斗设计要求未能保存到 Authoring Draft；文本仍保留在本机，且没有开始新一轮生成。请检查连接后重试。");
+      if (targetIsStillSelected()) {
+        setError("设计要求未能保存到 Authoring Draft；本机暂存仍保留，草稿没有被覆盖。请刷新前先确认连接或当前修订。");
+      }
       return false;
     }
   };
 
-  const saveCreativeBriefOnBlur = (brief: string) => {
+  const saveCreativeBrief = async (brief: string): Promise<boolean> => {
+    if (!creativeBriefHasDraftTarget || !creativeBriefDirty || busy) return false;
+    const targetCharacterId = selectedCharacterIdRef.current;
+    const targetDraftId = activeCreativeBriefDraftId;
+    const targetIsStillSelected = () => {
+      const params = new URLSearchParams(window.location.search);
+      return Boolean(targetCharacterId && targetDraftId)
+        && selectedCharacterIdRef.current === targetCharacterId
+        && params.get("character_id") === targetCharacterId
+        && params.get("draft_id") === targetDraftId;
+    };
+    setBriefSaveState("saving");
     const previousSave = creativeBriefSavePromiseRef.current;
     const save = previousSave
       ? previousSave.then(
@@ -6911,45 +11201,94 @@ export function CombatDesigner() {
       )
       : persistCreativeBriefToAuthoringDraft(brief);
     creativeBriefSavePromiseRef.current = save;
-    void save.finally(() => {
+    try {
+      const saved = await save;
+      if (creativeBriefSavePromiseRef.current === save && targetIsStillSelected()) {
+        setBriefSaveState(saved ? "saved" : "failed");
+      }
+      return saved;
+    } finally {
       if (creativeBriefSavePromiseRef.current === save) creativeBriefSavePromiseRef.current = null;
-    });
+    }
   };
 
-  const requestAiDesign = async (scopeOverride?: string, authorized = false, productFlow = false) => {
+  const requestAiDesign = async (
+    scopeOverride?: string,
+    authorized = false,
+    productFlow = false,
+    authoringBridgeSkillSlots?: string[],
+  ) => {
+    if (generationBlocked) {
+      setNotice("任务状态未确认；没有发起新的模型调用。请先检查任务记录。");
+      return;
+    }
     if (!kit || !aiBrief.trim()) return;
     const requestedScope = scopeOverride ?? requestedAiScope;
+    if (authoringBridgeSkillSlots && (
+      !productFlow
+      || requestedScope !== "all"
+      || authoringBridgeSkillSlots.length === 0
+      || !activeCreativeBriefDraftId
+    )) {
+      setError("历史草稿补全需要明确选择技能，并绑定当前 V6 Authoring Draft。没有启动模型任务。");
+      return;
+    }
     let requestKit = kit;
     if (!requestedScope) {
       setError("当前没有待补全的必备技能；可在局部修改中选择其他设计内容。R 未配置是合法状态。");
       return;
     }
     if (!providerReady) {
-      setError("当前没有可用的真实模型配置。请先在“模型 / API 设置”中保存有效服务商、模型和凭据。");
+      setError(providerReadinessMessage ?? "真实模型路由或传输预算保护尚未就绪，没有启动模型任务。");
       return;
     }
     let maxCalls = requestedScope.startsWith("skills.") ? 2 : 1;
     let workDescription = `只处理${scopeLabel(requestedScope)}`;
     if (requestedScope === "all") {
-      maxCalls = productFlow ? 4 : 6;
+      maxCalls = 6;
       workDescription = productFlow
-        ? "生成角色核心玩法与五项战斗技能"
+        ? "生成完整技能、初始数值、C1–C6 与数值校准候选"
         : "完成整套角色技能、数值与六命座";
+      if (authoringBridgeSkillSlots) {
+        const allowedLabels = authoringBridgeSkillSlots.map((slotId) =>
+          SLOTS.find((slot) => slot.id === slotId)?.label ?? slotId,
+        );
+        workDescription = `基于当前 Draft 补全 ${allowedLabels.join("、")} 的机制与数值候选`;
+      }
     }
     let budgetExplanation = "";
     if (requestedScope === "all") {
       budgetExplanation = productFlow
-        ? "核心玩法与技能各含一次提案及一次有界纠错"
+        ? "Stage A、Stage B/C 与自动修复共用 Run 级 Provider 传输预算"
         : "三项创作步骤各最多一次自动纠错";
+      if (authoringBridgeSkillSlots) {
+        budgetExplanation = "复用 Draft 中可验证的 Stage A 概念；未获授权的技能不可采纳";
+      }
     } else if (requestedScope.startsWith("skills.")) {
       budgetExplanation = "一次提案及一次有界自动纠错";
     }
-    const consentMessage = `本次将${workDescription}，最多调用模型 ${maxCalls} 次${budgetExplanation ? `（${budgetExplanation}）` : ""}。实际费用按 Provider 输入和输出用量结算，金额无法提前准确估算。继续吗？`;
+    const v6TransportLimit = providerBudgetStatus?.max_transport_attempts ?? 6;
+    const consentMessage = productFlow && requestedScope === "all"
+      ? "本次将" + workDescription
+        + "。Provider " + (providerBudgetStatus?.provider ?? "deepseek_official")
+        + " / Model " + (providerBudgetStatus?.model ?? "deepseek-flash")
+        + "。本次新 Run 最多发送 " + v6TransportLimit
+        + " 次请求，Stage B 自动 Repair 最多 1 次并计入该总额；单次逻辑请求最多 3 次传输尝试。"
+        + "SDK 自动重试关闭，应用重试也占用同一预算。Stage A 输出上限 3,072 tokens，其余生成阶段各 8,192 tokens。"
+        + "输出上限不是总 Token 或费用上限，输入、重试和部分失败请求也可能计费，实际金额未知。未经本次确认不会发送请求。继续吗？"
+      : "本次将" + workDescription + "，最多调用模型 " + maxCalls + " 次"
+        + (budgetExplanation ? "（" + budgetExplanation + "）" : "")
+        + "。实际费用按 Provider 输入和输出用量结算，金额无法提前准确估算。继续吗？";
     if (!authorized && !window.confirm(consentMessage)) return;
     const pendingBriefSave = creativeBriefSavePromiseRef.current;
     if (pendingBriefSave) {
       if (!(await pendingBriefSave)) return;
-    } else if (!(await persistCreativeBriefToAuthoringDraft(aiBrief))) return;
+    } else {
+      if (creativeBriefDirty && creativeBriefHasDraftTarget) setBriefSaveState("saving");
+      const briefSaved = await persistCreativeBriefToAuthoringDraft(aiBrief);
+      setBriefSaveState(briefSaved ? creativeBriefHasDraftTarget ? "saved" : "local" : "failed");
+      if (!briefSaved) return;
+    }
     if (requestedScope === "all" && hasEdits) {
       if (hasInvalidEditor) {
         setError("当前草稿存在格式错误；修正后才能保存并开始完整创作。没有发送模型请求。");
@@ -6985,23 +11324,68 @@ export function CombatDesigner() {
     const requestedCharacterId = requestKit.character_id;
     const requestedFingerprint = requestKit.source_fingerprint;
     const requestedEditRevision = kitEditRevisionRef.current;
-    const reviewOperation = requestedScope !== "all" ? startLegacyReview("legacy-design", "正在生成局部修改建议，已有内容和方案保留。") : null;
+    const generationRequestSnapshot = requestedScope === "all" ? cloneGenerationReviewKit(requestKit) : null;
+    const reviewOperation = requestedScope !== "all" ? legacyReviewNavigation.start("legacy-design", "正在生成局部修改建议，已有内容和方案保留。") : null;
     if (requestedScope !== "all" && !reviewOperation) return;
     if (requestedScope === "all") {
       setPendingAiScope(requestedScope);
-      setPendingAiBaseKit(structuredClone(requestKit));
+      setPendingAiGenerationRunId(null);
+      setPendingAiBaseKit(generationRequestSnapshot);
+      setPendingAiBaseKitSource(generationRequestSnapshot ? "REQUEST_SNAPSHOT" : null);
       setPendingAiResult(null);
     }
+    setCompareOpen(false);
     setBusy(true);
     setError(null);
     setAiFailure(null);
     setAiResult(null);
     try {
+      let authoringDraftBinding: {authoring_draft_id?: string; authoring_draft_revision?: number} = {};
+      if (requestedScope === "all" && activeCreativeBriefDraftId) {
+        const draftResponse = await fetch(
+          `/api/combat-designer/authoring-drafts/${encodeURIComponent(activeCreativeBriefDraftId)}`,
+          {cache: "no-store"},
+        );
+        if (!draftResponse.ok) {
+          setPendingAiScope(null);
+          setPendingAiBaseKit(null);
+          setPendingAiBaseKitSource(null);
+          setError("无法核对当前创作草稿修订；没有开始新的模型任务。请重新载入草稿后重试。");
+          return;
+        }
+        const selectedDraft = await draftResponse.json() as AuthoringDraftRecord & {character_id: string};
+        if (
+          selectedDraft.draft_id !== activeCreativeBriefDraftId
+          || selectedDraft.character_id !== requestKit.character_id
+          || (selectedDraft.draft.creative_brief ?? "") !== aiBrief
+        ) {
+          setPendingAiScope(null);
+          setPendingAiBaseKit(null);
+          setPendingAiBaseKitSource(null);
+          setError("当前创作草稿或设计要求已变化；没有开始新的模型任务。请重新载入后确认输入。");
+          return;
+        }
+        setDirectAuthoringDraft(selectedDraft);
+        setSelectedAuthoringDraftId(selectedDraft.draft_id);
+        authoringDraftBinding = {
+          authoring_draft_id: selectedDraft.draft_id,
+          authoring_draft_revision: selectedDraft.revision,
+        };
+      }
       const request = {
         character_id: requestKit.character_id,
         brief: aiBrief,
         scope,
-        ...(requestedScope === "all" && productFlow ? {workflow_mode: "product_workbench_vnext" as const} : {}),
+        ...authoringDraftBinding,
+        ...(authoringBridgeSkillSlots
+          ? {authoring_bridge: {allowed_skill_slots: authoringBridgeSkillSlots}}
+          : {}),
+        ...(requestedScope === "all" && productFlow
+          ? {
+            workflow_mode: "product_workbench_vnext" as const,
+            generation_contract: V6_UNIFIED_GENERATION_CONTRACT,
+          }
+          : {}),
         current_kit: requestKit.source_world === "new_character" ? requestKit : undefined,
         character_context: requestKit.source_world === "new_character" ? characterContext : undefined,
       };
@@ -7015,12 +11399,14 @@ export function CombatDesigner() {
           && currentKit.source_fingerprint === requestedFingerprint
         ) {
           setPendingAiResult(result);
+          setPendingAiGenerationRunId(null);
           setPendingAiScope(requestedScope);
           setPendingAiBaseKit(structuredClone(requestKit));
+          setPendingAiBaseKitSource("REQUEST_SNAPSHOT");
           if (reviewOperation) {
             const key = `legacy:${reviewOperation.id}`;
             setLegacyReviewKey(key);
-            completeLegacyReview(reviewOperation, key);
+            legacyReviewNavigation.complete(reviewOperation, key);
           }
           setNotice(kitEditRevisionRef.current !== requestedEditRevision
             ? `AI 提案已返回。接受后会替换${scopeLabel(requestedScope)}，并保留其它当前修改。`
@@ -7032,10 +11418,19 @@ export function CombatDesigner() {
       }
 
       const accepted = await apiClient.startCombatSkillKitGeneration(request);
+      autoReviewRunRef.current = productFlow ? accepted.run_id : null;
       sessionStorage.removeItem(`combat-skillkit-generation:${requestedCharacterId}:dismissed`);
       sessionStorage.setItem(`combat-skillkit-generation:${requestedCharacterId}`, accepted.run_id);
+      if (accepted.generation_contract === V6_UNIFIED_GENERATION_CONTRACT) {
+        activateV6Run(accepted.run_id);
+      }
+      if (generationRequestSnapshot) {
+        persistGenerationReviewBaseline(accepted.run_id, generationRequestSnapshot);
+      }
       setGenerationRun(accepted);
-      setNotice("任务已接受：AI 会完成角色设计并检查草稿；已完成内容会保留，可随时停止后续步骤。");
+      setNotice(productFlow
+        ? "完整设计候选已开始生成；结果保存在任务记录中，不会自动写入当前作品。"
+        : "任务已接受：AI 会完成角色设计并检查草稿；已完成内容会保留，可随时停止后续步骤。");
       const completed = await pollGenerationRun(
         accepted.run_id,
         requestedCharacterId,
@@ -7045,9 +11440,15 @@ export function CombatDesigner() {
         setNotice("任务仍在运行；本页已暂停轮询。可继续查询或取消，不要重复提交。 ");
         return;
       }
-      acceptGenerationRun(completed, requestedCharacterId, requestedFingerprint, requestedEditRevision);
+      acceptGenerationRun(
+        completed,
+        requestedCharacterId,
+        requestedFingerprint,
+        requestedEditRevision,
+        generationRequestSnapshot,
+      );
     } catch (caught) {
-      if (reviewOperation) failLegacyReview(reviewOperation, safeMessage(caught, "局部修改失败，原方案保留。"));
+      if (reviewOperation) legacyReviewNavigation.fail(reviewOperation, safeMessage(caught, "局部修改失败，原方案保留。"));
       if (caught instanceof ApiClientError) {
         setAiFailure(caught);
         setError(caught.message);
@@ -7060,44 +11461,424 @@ export function CombatDesigner() {
     }
   };
 
-  const startV6CandidateGeneration = async () => {
-    const draft = directAuthoringDraft;
-    if (!draft || draft.character_id !== selectedCharacterId || !providerReady || v6WritesDisabled) return;
-    const brief = draft.draft.creative_brief?.trim() ?? "";
-    if (!brief) {setError("当前已保存 Draft 没有设计要求；请先保存后再启动 V6。"); return;}
-    if (!window.confirm("V6 将基于已保存 Draft 的设计要求和修订启动模型生成；Provider 用量可能产生费用。继续吗？")) return;
-    setBusy(true); setError(null);
-    let accepted: CombatSkillKitGenerationRunV2 | null = null;
-    try {
-      const response = await fetch(`/api/combat-designer/authoring-drafts/${encodeURIComponent(draft.draft_id)}`, {cache: "no-store"});
-      if (!response.ok) throw new Error(`重新读取已保存 Draft 失败（HTTP ${response.status}）。`);
-      const saved = await response.json() as AuthoringDraftRecord;
-      if (saved.character_id !== draft.character_id || saved.draft_id !== draft.draft_id || saved.source_fingerprint !== draft.source_fingerprint || saved.revision !== draft.revision || (saved.draft.creative_brief?.trim() ?? "") !== brief) {
-        setNotice("已保存 Draft 在启动前发生变化；本次未调用模型，正在重新读取。");
-        await openAuthoringDraft(draft.draft_id, draft.character_id);
+  const requestDesignFirst = async () => {
+    if (generationBlocked || generationStatusUnconfirmed) {
+      setNotice("任务状态未确认；没有发起新的模型调用。请先检查已有任务记录。 ");
+      return;
+    }
+    const requestKit = kitRef.current ?? kit;
+    if (!requestKit || !aiBrief.trim()) {
+      setError("需要当前角色和非空设计要求；没有创建 Draft 或发起模型请求。 ");
+      return;
+    }
+    if (!providerReady) {
+      setError(providerReadinessMessage ?? "模型配置或预算守卫未就绪；没有发起模型请求。 ");
+      return;
+    }
+    if (busy || generationActive) {
+      setNotice("当前已有保存或生成任务；请等待任务结束后再启动 Design-first。 ");
+      return;
+    }
+    if (currentDesignFirstRun && designFirstReviewStatus === "PENDING_REVIEW") {
+      setNotice("当前已有策划方案待审核；请先确认或拒绝该方案，再启动新的生成。 ");
+      return;
+    }
+
+    const sourceRunId = designFirstSourceRunId.trim();
+    let draftForRequest = directDraftForCharacter;
+    let draftCanBeBound = Boolean(draftForRequest);
+    if (selectedAuthoringDraftId && !draftForRequest) {
+      setError("已选择 Authoring Draft，但当前修订尚未加载；没有把请求降级为无草稿生成。请重新打开这份草稿后重试。");
+      return;
+    }
+    if (draftForRequest) {
+      const requestedDraftId = draftForRequest.draft_id;
+      const params = new URLSearchParams(window.location.search);
+      if (
+        selectedCharacterIdRef.current !== requestKit.character_id
+        || params.get("character_id") !== requestKit.character_id
+        || params.get("draft_id") !== requestedDraftId
+        || draftForRequest.character_id !== requestKit.character_id
+      ) {
+        setError("已选择的角色与 Authoring Draft 不一致；没有创建 Run 或调用模型。请重新选择草稿。");
         return;
       }
-      const run = await apiClient.startCombatSkillKitGeneration({character_id: draft.character_id, brief, scope: ["all"], workflow_mode: "product_workbench_vnext", generation_contract: "combat_designer_v6_unified", authoring_draft_id: draft.draft_id, authoring_draft_revision: saved.revision});
-      if (run.character_id !== draft.character_id || run.source_fingerprint !== draft.source_fingerprint || run.generation_contract !== "combat_designer_v6_unified" || run.input_authoring_draft?.draft_id !== draft.draft_id || run.input_authoring_draft.revision !== saved.revision) throw new Error("V6 启动响应没有绑定到当前角色、来源和 Draft 修订；未切换工作区。");
-      if (selectedCharacterIdRef.current !== draft.character_id || directAuthoringDraftRef.current?.draft_id !== draft.draft_id) return;
-      accepted = run; setGenerationRun(run); setV6CandidateRun(run); setV6CandidateState("loaded");
-      navigateModuleView("generation");
-      setNotice("V6 联合候选任务已接受；候选在单独审核前不会写入 Draft。");
-    } catch (caught) {setError(safeMessage(caught, "V6 联合候选启动失败；已保存 Draft 保持不变。"));}
-    finally {setBusy(false);}
-    if (!accepted) return;
+      try {
+        const response = await fetch(
+          `/api/combat-designer/authoring-drafts/${encodeURIComponent(requestedDraftId)}`,
+          {cache: "no-store"},
+        );
+        if (!response.ok) throw new Error("draft read failed");
+        const latest = await response.json() as AuthoringDraftRecord;
+        if (
+          latest.draft_id !== requestedDraftId
+          || latest.character_id !== requestKit.character_id
+          || latest.source_fingerprint !== requestKit.source_fingerprint
+        ) throw new Error("draft identity or source changed");
+        const latestParams = new URLSearchParams(window.location.search);
+        if (
+          selectedCharacterIdRef.current !== requestKit.character_id
+          || latestParams.get("character_id") !== requestKit.character_id
+          || latestParams.get("draft_id") !== requestedDraftId
+        ) {
+          setError("读取期间角色或草稿选择已改变；没有创建 Run 或调用模型。请重新确认当前作品。");
+          return;
+        }
+        draftForRequest = latest;
+        syncSavedAuthoringDraft(latest);
+      } catch {
+        setError("所选 Authoring Draft 的最新修订无法确认；没有创建 Run 或调用模型，也没有改为无草稿生成。请重新载入草稿。");
+        return;
+      }
+    }
+    if (sourceRunId) {
+      setBusy(true);
+      try {
+        const sourceRun = await apiClient.getCombatSkillKitGenerationRun(sourceRunId);
+        if (
+          sourceRun.generation_contract !== V6_UNIFIED_GENERATION_CONTRACT
+          || sourceRun.character_id !== requestKit.character_id
+          || sourceRun.source_fingerprint !== requestKit.source_fingerprint
+          || sourceRun.brief !== aiBrief.trim()
+          || sourceRun.stage_status.core_concept !== "SUCCEEDED"
+          || !sourceRun.core_proposal
+          || !["FAILED", "SUCCEEDED", "CANCELLED"].includes(sourceRun.status)
+          || sourceRun.provider !== providerSettings?.provider
+          || sourceRun.model !== providerSettings?.model
+        ) {
+          setError("所选来源 Run 与当前角色、Brief、Stage A 或模型不匹配；没有创建新 Run 或发起模型请求。 ");
+          return;
+        }
+        const sourceDraft = sourceRun.input_authoring_draft;
+        if (sourceDraft) {
+          if (
+            !draftForRequest
+            || draftForRequest.draft_id !== sourceDraft.draft_id
+            || draftForRequest.revision !== sourceDraft.revision
+            || draftForRequest.draft.creative_brief?.trim() !== aiBrief.trim()
+          ) {
+            setError("所选 Stage A 绑定了另一份 Draft 修订；请先打开完全相同的角色、Brief 和 Draft。没有发起模型请求。 ");
+            return;
+          }
+          draftCanBeBound = true;
+        }
+      } catch (caught) {
+        setError(safeMessage(caught, "无法读取 Stage A 来源 Run；没有发起模型请求。 "));
+        return;
+      } finally {
+        setBusy(false);
+      }
+    }
+    const expectedProviderCalls = sourceRunId ? 1 : 2;
+    const providerTransportLimit = providerBudgetStatus?.max_transport_attempts ?? 6;
+    const acceptedByUser = window.confirm(
+      `本次生成完整策划 Markdown。${sourceRunId ? "将复用你指定的 Stage A。" : "将先生成 Stage A，再生成技能策划。"}`
+      + `预计最多 ${expectedProviderCalls} 次 Provider 请求；每个阶段单次发送，不自动 Repair 或重试；Run 传输保护上限 ${providerTransportLimit} 次。`
+      + `直到你明确采纳前不会写入 Draft；不会执行 Typed 编译、Runtime 验证或 Canon 发布。继续吗？`,
+    );
+    if (!acceptedByUser) return;
+
+    const request = {
+      character_id: requestKit.character_id,
+      brief: aiBrief.trim(),
+      scope: ["all"],
+      workflow_mode: "product_workbench_vnext" as const,
+      generation_contract: V6_UNIFIED_GENERATION_CONTRACT,
+      generation_mode: "design_first" as const,
+      authoring_draft_id: draftCanBeBound ? draftForRequest?.draft_id : undefined,
+      authoring_draft_revision: draftCanBeBound ? draftForRequest?.revision : undefined,
+      reuse_core_from_run_id: sourceRunId || undefined,
+      current_kit: requestKit.source_world === "new_character" ? requestKit : undefined,
+      character_context: requestKit.source_world === "new_character" ? characterContext : undefined,
+    };
+
+    setBusy(true);
+    setError(null);
+    setAiFailure(null);
+    setNotice(null);
+    setDesignFirstMarkdown("");
+    setDesignFirstRejectionFeedback("");
     try {
-      const completed = await pollGenerationRun(accepted.run_id, accepted.character_id, () => mountedRef.current && selectedCharacterIdRef.current === accepted!.character_id && directAuthoringDraftRef.current?.draft_id === draft.draft_id);
-      if (selectedCharacterIdRef.current === draft.character_id && directAuthoringDraftRef.current?.draft_id === draft.draft_id && completed.generation_contract === "combat_designer_v6_unified") {setV6CandidateRun(completed); setV6CandidateState("loaded");}
-    } catch (caught) {if (selectedCharacterIdRef.current === draft.character_id) setNotice(safeMessage(caught, "V6 任务已接受，但状态查询失败；稍后可重新读取。"));}
+      const accepted = await apiClient.startCombatSkillKitGeneration(request);
+      if (accepted.generation_mode !== "design_first") {
+        throw new Error("服务端没有确认 Design-first 模式；没有将结果作为策划方案处理。 ");
+      }
+      sessionStorage.removeItem(`combat-skillkit-generation:${requestKit.character_id}:dismissed`);
+      sessionStorage.setItem(`combat-skillkit-generation:${requestKit.character_id}`, accepted.run_id);
+      replaceCombatRunQuery(accepted.run_id);
+      setGenerationRun(accepted);
+      setNotice("Design-first 已启动；Stage A 与策划文本保存在同一 Generation Run，Draft 尚未修改。 ");
+
+      const completed = await pollGenerationRun(
+        accepted.run_id,
+        requestKit.character_id,
+        () => mountedRef.current && selectedCharacterIdRef.current === requestKit.character_id,
+      );
+      if (completed.status === "QUEUED" || completed.status === "RUNNING") {
+        setGenerationRun(completed);
+        setNotice("策划任务仍在运行；本页会从同一 Run 恢复，不要重复提交。 ");
+        return;
+      }
+      try {
+        const history = await apiClient.listCombatDesignFirstHistory(requestKit.character_id);
+        setDesignFirstHistoryResult({characterId: requestKit.character_id, runs: history.runs, status: "loaded"});
+      } catch {
+        setDesignFirstHistoryResult({characterId: requestKit.character_id, runs: [], status: "error"});
+      }
+      acceptGenerationRun(
+        completed,
+        requestKit.character_id,
+        requestKit.source_fingerprint,
+        kitEditRevisionRef.current,
+      );
+    } catch (caught) {
+      setError(safeMessage(caught, "Design-first 策划生成失败；现有 Draft 保持不变。 "));
+    } finally {
+      setBusy(false);
+    }
   };
 
-  const acceptV6Candidate = async (saved: {draft_id: string; revision: number; character_id: string}, run: CombatSkillKitGenerationRunV2) => {
-    await openAuthoringDraft(saved.draft_id, saved.character_id);
-    if (selectedCharacterIdRef.current !== saved.character_id) return;
-    setGenerationRun(run); setV6CandidateRun(run); setV6CandidateState("loaded"); setActivePanel("skills");
-    navigateModuleView("skill_editor");
-    setNotice(`已重新读取 Draft ${saved.draft_id}；V6 Run 保留供 Typed 修订。`);
+  const reviewDesignFirstProposal = async (
+    action: "accept" | "reject",
+    saveAsNew = false,
+  ): Promise<boolean> => {
+    const run = currentDesignFirstRun;
+    if (!run || run.status !== "SUCCEEDED" || designFirstReviewStatus !== "PENDING_REVIEW") return false;
+    const currentDraft = directDraftForCharacter;
+    if (action === "accept" && !saveAsNew && (!currentDraft || currentDraft.character_id !== run.character_id)) {
+      setError("采纳需要当前角色的一份已存在 Authoring Draft；系统不会新建 Draft。 ");
+      return false;
+    }
+    if (action === "accept" && run.character_id !== selectedCharacterId) {
+      setError("只能把策划方案保存到其来源角色的草稿。 ");
+      return false;
+    }
+    if (
+      action === "accept"
+      && !saveAsNew
+      && currentDraft?.source_fingerprint !== run.source_fingerprint
+    ) {
+      setError("目标 Draft 的角色来源版本与策划 Run 不一致；该方案只能只读查看。 ");
+      return false;
+    }
+    if (action === "accept" && !designFirstSourceVersionMatches) {
+      setError("策划 Run 的角色来源版本已经变化；该方案仅供只读查看，没有写入 Draft。 ");
+      return false;
+    }
+    if (action === "accept" && saveAsNew && !designFirstCanSaveAsNew) {
+      setError("该策划方案不能安全地关联到当前角色版本；仍可只读查看历史原文。 ");
+      return false;
+    }
+    let confirmUnboundSource = false;
+    if (action === "accept" && !saveAsNew && !run.input_authoring_draft) {
+      confirmUnboundSource = window.confirm(
+        `这份历史 Run 没有来源 Draft 绑定。将只把当前确认的策划文本保存到“${currentDraft?.draft.display_name || "当前草稿"}”的 revision ${currentDraft?.revision}；不会伪造其生成来源。继续吗？`,
+      );
+      if (!confirmUnboundSource) return false;
+    }
+    if (action === "accept" && !saveAsNew && run.input_authoring_draft && !designFirstCanSaveToCurrentDraft) {
+      setError("当前 Draft 或来源 revision 与本次生成记录不一致；没有覆盖。可另存为新草稿。 ");
+      return false;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await apiClient.reviewCombatDesignFirstGenerationRun(run.run_id, action === "accept"
+        ? saveAsNew
+          ? {action, save_as_new: true, markdown: designFirstMarkdown}
+          : {
+            action,
+            draft_id: currentDraft!.draft_id,
+            expected_revision: currentDraft!.revision,
+            markdown: designFirstMarkdown,
+            ...(confirmUnboundSource ? {confirm_unbound_source: true} : {}),
+          }
+        : {
+          action,
+          ...(designFirstRejectionFeedback.trim()
+            ? {feedback: designFirstRejectionFeedback.trim()}
+            : {}),
+        });
+      setGenerationRun(result.generation_run);
+      try {
+        const history = await apiClient.listCombatDesignFirstHistory(run.character_id);
+        setDesignFirstHistoryResult({characterId: run.character_id, runs: history.runs, status: "loaded"});
+      } catch {
+        setDesignFirstHistoryResult({characterId: run.character_id, runs: [], status: "error"});
+      }
+      setDesignFirstRejectionFeedback("");
+      const proposal = asRecord(result.generation_run.skill_proposal);
+      const savedMarkdown = typeof proposal?.reviewed_markdown === "string"
+        ? proposal.reviewed_markdown
+        : typeof proposal?.body === "string" ? proposal.body : "";
+      setDesignFirstMarkdown(savedMarkdown);
+      try {
+        window.localStorage.removeItem(designFirstEditStorageKey(run.run_id));
+      } catch {
+        setNotice("策划审核已保存；本机暂存副本未能清理，Generation Run 中的已审核版本为准。 ");
+      }
+      if (action === "accept" && result.authoring_draft) {
+        const savedDraft = result.authoring_draft;
+        const selectionMatches = syncSavedAuthoringDraft(savedDraft);
+        if (selectionMatches) {
+          replaceCombatContextQuery(savedDraft.character_id ?? run.character_id, savedDraft.draft_id);
+          rememberLastSavedDraft(savedDraft.character_id ?? run.character_id, {
+            kind: "authoring",
+            draftId: savedDraft.draft_id,
+          });
+          setNotice(`策划方案已确认并保存到 Authoring Draft revision ${savedDraft.revision}；Typed 机制仍未工程化，Runtime 未编译/验证，也未写入 Canon。`);
+        }
+        void refreshDrafts().catch((caught: unknown) => {
+          if (selectedCharacterIdRef.current === savedDraft.character_id) {
+            setNotice(`策划已保存，但作品列表刷新失败：${safeMessage(caught, "请重新载入草稿列表。")}`);
+          }
+        });
+      } else {
+        setNotice("策划方案已拒绝；原始内容保留在 Generation Run，Draft 未修改。 ");
+      }
+      return true;
+    } catch (caught) {
+      setError(safeMessage(caught, "策划审核未完成；请检查 Run 与 Draft revision。 "));
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const loadHistoricalDesignFirstRun = useCallback(async (runId: string) => {
+    if (!runId || !selectedCharacterId || !baselineKit || busy) return;
+    const expectedCharacterId = selectedCharacterId;
+    const expectedDraftId = new URLSearchParams(window.location.search).get("draft_id");
+    const operationId = ++historicalRunLoadOperationRef.current;
+    const selectionStillMatches = () => selectedCharacterIdRef.current === expectedCharacterId
+      && new URLSearchParams(window.location.search).get("character_id") === expectedCharacterId
+      && new URLSearchParams(window.location.search).get("draft_id") === expectedDraftId;
+    setBusy(true);
+    setError(null);
+    try {
+      const run = await apiClient.getCombatSkillKitGenerationRun(runId);
+      if (!selectionStillMatches()) return;
+      if (
+        run.generation_contract !== V6_UNIFIED_GENERATION_CONTRACT
+        || run.generation_mode !== "design_first"
+        || run.character_id !== expectedCharacterId
+      ) {
+        setError("所选历史策划不属于当前角色；没有加载其他角色内容或调用模型。 ");
+        return;
+      }
+      setGenerationRun(run);
+      setSelectedV6RunId(run.run_id);
+      sessionStorage.setItem(`combat-skillkit-generation:${expectedCharacterId}`, run.run_id);
+      replaceCombatRunQuery(run.run_id);
+      navigateToModule("review", {focus: null, skipUnsavedConfirmation: true});
+      acceptGenerationRun(
+        run,
+        expectedCharacterId,
+        baselineKit.source_fingerprint,
+        kitEditRevisionRef.current,
+      );
+      setNotice(run.source_fingerprint === baselineKit.source_fingerprint
+        ? "已从该角色的历史记录恢复策划方案；没有发起新的模型请求。"
+        : "已只读恢复该角色的历史方案；角色来源版本已变化，不能写入当前 Draft。 ");
+    } catch (caught) {
+      if (selectionStillMatches()) {
+        setError(safeMessage(caught, "无法读取这份历史策划；没有发起模型请求。 "));
+      }
+    } finally {
+      if (historicalRunLoadOperationRef.current === operationId) setBusy(false);
+    }
+  }, [
+    selectedCharacterId,
+    baselineKit,
+    busy,
+    replaceCombatRunQuery,
+    navigateToModule,
+    acceptGenerationRun,
+  ]);
+
+  const saveSavedDesignFirstPlan = async (): Promise<boolean> => {
+    const currentDraft = directDraftForCharacter;
+    const savedPlan = currentDraft?.draft.design_first_plan;
+    if (!currentDraft || !savedPlan || !savedDesignFirstMarkdown.trim() || busy) return false;
+    setBusy(true);
+    setError(null);
+    updateSavedPlanEdit({conflict: false, notice: ""});
+    try {
+      const updatedDraft: AuthoringDraftRecord["draft"] = {
+        ...currentDraft.draft,
+        design_first_plan: {
+          ...savedPlan,
+          reviewed_markdown: savedDesignFirstMarkdown,
+        },
+      };
+      const response = await apiClient.updateCombatAuthoringDraftById(
+        currentDraft.draft_id,
+        currentDraft.revision,
+        updatedDraft,
+      );
+      const saved = response;
+      if (saved.draft_id !== currentDraft.draft_id || saved.character_id !== currentDraft.character_id) {
+        throw new Error("服务端返回的策划草稿与当前角色不匹配；本次修改未应用。 ");
+      }
+      const selectionMatches = syncSavedAuthoringDraft(saved);
+      if (selectionMatches) {
+        updateSavedPlanEdit({editing: false, notice: `已保存到 Draft revision ${saved.revision}。原始模型响应与来源 Run 保持不变。`});
+        setNotice(`策划方案已保存到当前 Draft revision ${saved.revision}；原始模型响应与 Run 记录保持不变。`);
+      }
+      await refreshDrafts();
+      return true;
+    } catch (caught) {
+      if (selectedCharacterIdRef.current === currentDraft.character_id
+        && new URLSearchParams(window.location.search).get("draft_id") === currentDraft.draft_id) {
+        updateSavedPlanEdit({conflict: caught instanceof ApiClientError && caught.statusCode === 409, notice: ""});
+        setError(safeMessage(caught, "策划文本未保存；Draft 保持原版本。请重新载入并核对修订。 "));
+      }
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const saveUnsavedWorkAndContinue = async () => {
+    if (unsavedDialogSaving) return;
+    setUnsavedDialogSaving(true);
+    try {
+      if (savedAuthoringEditorDirty) {
+        const commands = savedAuthoringDraftCommandsRef.current;
+        if (!commands || !(await commands.save())) return;
+      }
+      if (hasEdits || hasInvalidEditor) {
+        if (!(await saveDraft())) return;
+      }
+      if (creativeBriefDirty && creativeBriefHasDraftTarget) {
+        if (!(await saveCreativeBrief(aiBrief))) return;
+      }
+      if (savedDesignFirstPlanDirty && !(await saveSavedDesignFirstPlan())) return;
+      if (designFirstProposalDirty) {
+        if (!directDraftForCharacter || !(await reviewDesignFirstProposal("accept"))) return;
+      }
+      if (briefStorageFailed) {
+        setError("设计要求暂存失败；修复本机保存前不能切换页面。当前输入仍保留。 ");
+        return;
+      }
+      finishUnsavedDecision(true);
+    } finally {
+      setUnsavedDialogSaving(false);
+    }
+  };
+
+  const discardUnsavedWorkAndContinue = () => {
+    discardCurrentUnsavedWork();
+    finishUnsavedDecision(true);
+  };
+
+  const handleReturnToStudio = (event: ReactMouseEvent<HTMLAnchorElement>) => {
+    if (!hasUnsavedWorkRef.current) return;
+    event.preventDefault();
+    const href = event.currentTarget.href;
+    void confirmDiscardUnsavedWork().then((proceed) => {
+      if (proceed) window.location.assign(href);
+    });
   };
 
   const cancelGeneration = async () => {
@@ -7131,7 +11912,7 @@ export function CombatDesigner() {
 
   const resumeGeneration = async () => {
     if (!generationRun || !generationRun.resume_available) return;
-    const providerStage = ["core_concept", "skill_mechanics", "numeric_constellations"]
+    const providerStage = ["core_concept", "skill_mechanics", "initial_numeric_design", "numeric_constellations"]
       .includes(generationRun.current_stage);
     const remainingCalls = Math.max(0, generationRun.max_provider_calls - generationProviderCallsUsed(generationRun.audits));
     if (providerStage && !window.confirm(
@@ -7266,13 +12047,14 @@ export function CombatDesigner() {
     setWritebackPreview(null);
     setWritebackConfirmed(false);
 
+    const savedAsNewSkillKitDraft = scope === "all" && !draftRecord;
     let saved: CombatSkillKitDraftRecord;
     try {
       saved = draftRecord
         ? await apiClient.updateCombatSkillKitDraft(draftRecord.draft_id, draftRecord.revision, acceptedKit)
         : await apiClient.createCombatSkillKitDraft(acceptedKit);
     } catch (caught) {
-      setSaveState(caught instanceof ApiClientError && caught.message.includes("COMBAT_SKILLKIT_CONFLICT") ? "conflict" : "failed");
+      setSaveState(caught instanceof ApiClientError && caught.payload.error.code === "COMBAT_SKILLKIT_CONFLICT" ? "conflict" : "failed");
       setError(safeMessage(caught, "提案保存失败；当前草稿未被覆盖，提案仍可重新处理。"));
       setBusy(false);
       applyingPendingAiResultRef.current = false;
@@ -7282,15 +12064,29 @@ export function CombatDesigner() {
     setDraftRecord(saved);
     setBaselineKit(saved.kit);
     replaceKit(saved.kit);
+    if (savedAsNewSkillKitDraft) {
+      // Accepting a complete SkillKit from an Authoring Draft creates a distinct
+      // artifact. Switch the editor to that saved SkillKit without deleting or
+      // rewriting the original Authoring Draft.
+      setDirectAuthoringDraft(null);
+      setSelectedAuthoringDraftId("");
+      setAuthoringWorkflow(null);
+      setDraftLoadFailure(null);
+      rememberLastSavedDraft(saved.character_id, {kind: "skillkit", draftId: saved.draft_id});
+      replaceCombatContextQuery(saved.character_id, saved.draft_id);
+    }
     setPendingAiResult(null);
+    setPendingAiGenerationRunId(null);
     setPendingAiScope(null);
     setPendingAiBaseKit(null);
+    setPendingAiBaseKitSource(null);
     setEvaluation(null);
     if (generationRun) {
       sessionStorage.setItem(
         `combat-skillkit-generation:${generationRun.character_id}:dismissed`,
         generationRun.run_id,
       );
+      sessionStorage.removeItem(generationReviewBaselineStorageKey(generationRun.run_id));
     }
 
     let listRefreshFailed = false;
@@ -7301,18 +12097,8 @@ export function CombatDesigner() {
     }
 
     try {
-      const result = await apiClient.evaluateCombatSkillKit(saved.kit, saved.draft_id, saved.revision);
-      const evaluatedDraft = result.draft ?? null;
-      const evaluatedKit = evaluatedDraft?.kit ?? result.kit ?? saved.kit;
+      const result = await apiClient.evaluateCombatSkillKit(saved.kit);
       setEvaluation(result);
-      setDraftRecord(evaluatedDraft ?? saved);
-      setBaselineKit(evaluatedKit);
-      replaceKit(evaluatedKit);
-      try {
-        await refreshDrafts();
-      } catch {
-        listRefreshFailed = true;
-      }
 
       const validationDetails = result.findings.length > 0
         ? `仍有 ${result.findings.length} 项实际问题：${result.findings.map((finding) => finding.message).join("；")}`
@@ -7320,8 +12106,10 @@ export function CombatDesigner() {
           ? "自动校验通过；完整角色的最终设计审核仍是独立步骤。"
           : `自动校验已完成，当前状态为 ${result.status}：${result.summary}`;
       const refreshNote = listRefreshFailed ? " 草稿已保存，但列表暂时未能刷新。" : "";
-      const scopeMessage = scope === "all" ? "完整提案已覆盖并自动保存。" : `${scopeLabel(scope)}已替换并自动保存。`;
-      setNotice(`${scopeMessage}${validationDetails}${refreshNote}`);
+      const scopeMessage = savedAsNewSkillKitDraft
+        ? "完整提案已保存为新的技能组草稿。"
+        : scope === "all" ? "完整提案已覆盖并自动保存。" : `${scopeLabel(scope)}已替换并自动保存。`;
+      setNotice(`${scopeMessage}${validationDetails} 检查结果仅供预览，草稿内容保持不变；如需正式审核记录，请在“设计评估”中另行保存。${refreshNote}`);
     } catch (caught) {
       const refreshNote = listRefreshFailed ? " 草稿列表暂时未能刷新。" : "";
       const proposalName = scope === "all" ? "完整提案" : `${scopeLabel(scope)}提案`;
@@ -7333,7 +12121,22 @@ export function CombatDesigner() {
     }
   };
 
-  const discardPendingAiResult = () => {
+  const discardPendingAiResult = async () => {
+    const isV6 = generationRun?.generation_contract === V6_UNIFIED_GENERATION_CONTRACT;
+    const hasAcceptance = generationRun?.audits.some((audit) => audit.stage === "v6_candidate_acceptance" && audit.outcome === "SUCCEEDED");
+    if (isV6 && generationRun && !hasAcceptance) {
+      try {
+        const rejected = await apiClient.rejectCombatAuthoringProposal(generationRun.run_id, generationRun.run_id);
+        setGenerationRun(rejected);
+        setPersistedV6Candidate({...rejected, candidate_recovery: {
+          status: "REJECTED", draft_id: rejected.input_authoring_draft?.draft_id ?? null,
+          draft_revision: rejected.input_authoring_draft?.revision ?? null, stale_reasons: [], history_count: 1,
+        }});
+      } catch (caught) {
+        setError(safeMessage(caught, "未能保存拒绝记录；原候选继续保留。"));
+        return;
+      }
+    }
     if (generationRun) {
       sessionStorage.setItem(
         `combat-skillkit-generation:${generationRun.character_id}:dismissed`,
@@ -7341,9 +12144,15 @@ export function CombatDesigner() {
       );
     }
     setPendingAiResult(null);
+    setPendingAiGenerationRunId(null);
     setPendingAiScope(null);
     setPendingAiBaseKit(null);
-    setNotice("AI 提案已丢弃；当前工作草稿未改变。 ");
+    setPendingAiBaseKitSource(null);
+    if (generationRun) sessionStorage.removeItem(generationReviewBaselineStorageKey(generationRun.run_id));
+    let dismissalNotice = "AI 提案已丢弃；当前工作草稿未改变。";
+    if (isV6) dismissalNotice = "AI 提案已拒绝；当前工作草稿未改变。";
+    if (hasAcceptance) dismissalNotice = "已收起候选；已保存的 Draft 和生成记录保持不变。";
+    setNotice(dismissalNotice);
   };
 
   const runSimulation = async () => {
@@ -7434,12 +12243,14 @@ export function CombatDesigner() {
   };
 
   const newDraft = async () => {
-    if (!confirmDiscardUnsavedWork()) return;
+    if (!(await confirmDiscardUnsavedWork())) return;
     setDraftLoadFailure(null);
     authoringDraftLoadRef.current = null;
     setDirectAuthoringDraft(null);
     setSelectedAuthoringDraftId("");
+    setSelectedV6RunId(null);
     setError(null);
+    setAiBrief("");
     const id = `combat_candidate_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
     const created = blankKit(id, "新角色战斗设计", `new-character:${id}`);
     selectedCharacterIdRef.current = id;
@@ -7454,9 +12265,13 @@ export function CombatDesigner() {
     setEvaluation(null);
     setAiResult(null);
     setPendingAiResult(null);
+    setPendingAiGenerationRunId(null);
     setPendingAiScope(null);
     setPendingAiBaseKit(null);
+    setPendingAiBaseKitSource(null);
     setGenerationRun(null);
+    setDesignFirstSourceRunId("");
+    setDesignFirstMarkdown("");
     setAuthoringWorkflow(null);
     setGuidedCompletionRequest(null);
     setGuidedProgress(null);
@@ -7465,7 +12280,9 @@ export function CombatDesigner() {
     setAiScope("all");
     setActivePanel("kit");
     setNotice("已建立新角色的本地战斗设计草稿。它尚无 Canon 角色记录。 ");
-    window.history.replaceState(null, "", `/skills?character_id=${encodeURIComponent(id)}`);
+    replaceCombatContextQuery(id, null);
+    // WHY: A new role starts with its own blank brief; never carry over the prior role's local text.
+    navigateToModule("brief", {skipUnsavedConfirmation: true});
     setBusy(true);
     try {
       const saved = await apiClient.createCombatSkillKitDraft(created);
@@ -7484,14 +12301,20 @@ export function CombatDesigner() {
     requestedStage: "skills" | "constellations" | "numbers",
     redesignNumeric = false,
   ) => {
+    if (generationBlocked) {
+      setNotice("任务状态未确认；没有发起新的模型调用。请先检查任务记录。");
+      return;
+    }
     if (guidedCompletionStartingRef.current || guidedProgress?.status === "RUNNING") return;
     if (!authoringWorkflow || !currentGenerationRun || authoringWorkflow.loading) {
       setNotice("正在读取当前草稿和任务状态；没有发送生成请求。读取完成后再继续。");
       return;
     }
     const latestNumericProposal = currentGenerationRun?.authoring_numeric_proposal as AuthoringNumericProposal | null | undefined;
-    const hasPendingNumericReview = hasReviewableNumericProposalContent(latestNumericProposal)
-      && !isTerminalNumericProposalStatus(latestNumericProposal?.status);
+    const hasPendingNumericReview = isCurrentPendingNumericProposal(
+      latestNumericProposal,
+      authoringWorkflow.draftRevision,
+    );
     if (requestedStage === "numbers" && hasPendingNumericReview) {
       setNotice("已有数值提案正在审核；请先接受或拒绝该提案，再生成新的数值方案。");
       return;
@@ -7529,7 +12352,7 @@ export function CombatDesigner() {
       return;
     }
     const request = {
-      id: ++guidedCompletionRequestSequence.current,
+      id: ++guidedCompletionRequestIdRef.current,
       runId: currentGenerationRun.run_id,
       skillSlots,
       includeConstellations,
@@ -7543,6 +12366,20 @@ export function CombatDesigner() {
   };
 
   const runNextGuidedAction = () => {
+    const generationActions = new Set([
+      "START_SKILL_DESIGN",
+      "CONTINUE_AUTHORING_SKILLS",
+      "COMPLETE_AUTHORING_MECHANICS",
+      "CONTINUE_AUTHORING_CONSTELLATIONS",
+      "CONTINUE_AUTHORING_NUMERIC",
+      "CONTINUE_SKILLKIT",
+      "CONTINUE_SKILLKIT_NUMERIC",
+    ]);
+    if (!legacyCombinedMode && generationActions.has(guidedAction.kind) && moduleRoute.view !== "generation") {
+      navigateToModule("generation");
+      return;
+    }
+
     switch (guidedAction.kind) {
       case "SAVE_DRAFT":
         void saveDraft();
@@ -7557,6 +12394,29 @@ export function CombatDesigner() {
       case "CONTINUE_AUTHORING_SKILLS":
         startGuidedCompletion("skills");
         return;
+      case "COMPLETE_AUTHORING_MECHANICS":
+        if (authoringWorkflow?.draftId && authoringWorkflow.draftRevision !== null) {
+          mechanicRecoveryRequestSequence.current += 1;
+          setMechanicRecoveryRequest({
+            id: mechanicRecoveryRequestSequence.current,
+            runId: authoringWorkflow.runId,
+            draftId: authoringWorkflow.draftId,
+            revision: authoringWorkflow.draftRevision,
+          });
+        }
+        return;
+      case "REVIEW_AUTHORING_MECHANICS": {
+        if (!legacyCombinedMode) navigateToModule("skill_editor", {skill: moduleRoute.skill ?? activeSkill, focus: null});
+        const authoring = document.querySelector<HTMLDetailsElement>(".combat-authoring-container");
+        if (authoring) authoring.open = true;
+        window.requestAnimationFrame(() => {
+          document.querySelector<HTMLButtonElement>('[data-product-step="skills"]')?.click();
+          (document.querySelector<HTMLElement>('[data-testid="mechanic-recovery-review"]')
+            ?? document.querySelector<HTMLElement>('[data-testid="mechanic-recovery-entry"]'))
+            ?.scrollIntoView({behavior: "smooth", block: "center"});
+        });
+        return;
+      }
       case "CONTINUE_AUTHORING_CONSTELLATIONS":
         startGuidedCompletion("constellations");
         return;
@@ -7575,6 +12435,7 @@ export function CombatDesigner() {
         return;
       }
       case "REVIEW_DESIGN": {
+        if (!legacyCombinedMode) navigateToModule("review", {focus: null});
         document.querySelector<HTMLButtonElement>('[data-product-step="review"]')?.click();
         const authoring = document.querySelector<HTMLDetailsElement>(".combat-authoring-container");
         if (authoring) {
@@ -7586,6 +12447,7 @@ export function CombatDesigner() {
         return;
       }
       case "VIEW_FINAL_DESIGN": {
+        if (!legacyCombinedMode) navigateToModule("review", {focus: null});
         document.querySelector<HTMLButtonElement>('[data-product-step="review"]')?.click();
         const authoring = document.querySelector<HTMLDetailsElement>(".combat-authoring-container");
         if (authoring) {
@@ -7595,6 +12457,7 @@ export function CombatDesigner() {
         return;
       }
       case "RECOVERY_DETAILS": {
+        if (!legacyCombinedMode) navigateToModule("generation", {focus: null});
         const history = document.querySelector<HTMLDetailsElement>(".combat-run-history");
         if (history) history.open = true;
         const details = document.querySelector<HTMLDetailsElement>(".combat-run-technical");
@@ -7607,6 +12470,7 @@ export function CombatDesigner() {
       case "NONE":
         return;
       case "REVIEW_PROPOSAL": {
+        if (!legacyCombinedMode) navigateToModule("review", {focus: null});
         const proposal = document.querySelector<HTMLElement>("[data-testid='ai-proposal-preview']");
         if (pendingAiResult && proposal) {
           proposal.scrollIntoView({behavior: "smooth", block: "start"});
@@ -7632,12 +12496,47 @@ export function CombatDesigner() {
     setNotice("已请求停止后续补全。当前单项请求完成后会保存结果，并且不会开始下一次模型调用。");
   };
 
-  const professionLabels: Record<string, string> = {assault: "强袭", breaker: "破势", catalyst: "触媒", coordinator: "协击", amplifier: "增幅", guard: "防护", unresolved: "待确定"};
+  const professionLabels = COMBAT_IDENTITY_LABELS.combat_profession;
   const pendingScope = pendingAiScope ?? "all";
   const pendingSkillSlot = SLOTS.find((slot) => pendingScope === `skills.${slot.id}`) ?? null;
   const originalPendingSkill = pendingSkillSlot && pendingAiBaseKit ? pendingAiBaseKit.skills[pendingSkillSlot.id] : null;
+  const pendingComparison = pendingAiBaseKit && pendingAiResult && (pendingScope === "all" || pendingSkillSlot)
+    ? compareSkillKits(pendingAiBaseKit, pendingAiResult.kit)
+    : null;
+  const comparisonAvailable = pendingComparison?.status === "COMPARABLE";
+  const pendingFullGenerationRun = pendingAiGenerationRunId
+    && pendingAiScope === "all"
+    && generationRun?.run_id === pendingAiGenerationRunId
+    && generationRun.status === "SUCCEEDED"
+    && generationRun.final_kit?.character_id === pendingAiResult?.kit.character_id
+    ? generationRun
+    : null;
+  const sessionV6RunForReview = pendingFullGenerationRun
+    ?? (currentGenerationRun?.generation_contract === V6_UNIFIED_GENERATION_CONTRACT
+      ? currentGenerationRun : null);
+  const v6BoundDraftGenerationDisabledReason = draftLoadFailure
+    ? "当前 Draft 未能安全载入。请重新载入后再生成。"
+    : !kit
+      ? "当前角色技能组尚未载入，无法安全组成生成输入。"
+    : !providerReady
+      ? "模型配置尚未就绪。"
+        : generationStatusUnconfirmed
+          ? "任务状态未确认；核对任务记录前不能重复发起模型调用。"
+      : busy || authoringWorkflow?.loading
+        ? "正在保存或读取当前设计。"
+        : generationActive
+          ? "已有生成任务正在运行。"
+          : !aiBrief.trim()
+            ? "先填写设计要求。"
+            : creativeBriefDirty
+              ? "设计要求尚未保存到当前 Draft。"
+              : savedAuthoringEditorDirty || authoringWorkflow?.dirty
+                ? "当前 Draft 有未保存或待确认的机制修改；先保存或处理这些修改。"
+                : null;
   const proposedPendingSkill = pendingSkillSlot && pendingAiResult ? pendingAiResult.kit.skills[pendingSkillSlot.id] : null;
-  const currentGenerationProgress = currentGenerationRun ? generationProgress(currentGenerationRun.stage_status) : null;
+  const currentGenerationProgress = currentGenerationRun
+    ? generationProgress(currentGenerationRun.stage_status, currentGenerationRun.generation_contract)
+    : null;
   const currentProviderCalls = currentGenerationRun ? generationProviderCallsUsed(currentGenerationRun.audits) : 0;
   const currentKnownTokens = currentGenerationRun?.audits.reduce((total, audit) => {
     const usage = asRecord(audit.usage);
@@ -7659,6 +12558,389 @@ export function CombatDesigner() {
   const selectedSavedDraftValue = selectedAuthoringDraftId
     ? `authoring:${selectedAuthoringDraftId}`
     : draftRecord ? `skillkit:${draftRecord.draft_id}` : "";
+  const isStudioEmbedded = moduleRoute.from === "studio";
+  const activeDraftId = directDraftForCharacter?.draft_id
+    ?? authoringWorkflow?.draftId
+    ?? draftRecord?.draft_id
+    ?? null;
+  const activeDraftRevision = currentGenerationRun && authoringWorkflow?.runId === currentGenerationRun.run_id
+    ? authoringWorkflow.draftRevision
+    : directDraftForCharacter?.revision ?? draftRecord?.revision ?? null;
+  const canonPublicationStatus = directDraftForCharacter?.canon_publication_status
+    ?? draftRecord?.canon_publication_status
+    ?? "NOT_PUBLISHED";
+  const verifiedRuntime = asRecord(kit?.validation_metadata.mechanism_verification);
+  const runtimeContextLabel = verifiedRuntime?.verified === true || verifiedRuntime?.status === "MECHANISM_VERIFIED"
+    ? "Runtime 已验证"
+    : verifiedRuntime?.status && verifiedRuntime.status !== "NOT_RUN"
+      ? `Runtime ${mechanismStatusLabel(String(verifiedRuntime.status))}`
+      : "Runtime 未验证";
+  const repairRequestedDraftId = typeof window === "undefined"
+    ? null
+    : new URLSearchParams(window.location.search).get("draft_id");
+  const candidateLookupDraftId = directAuthoringDraft?.character_id === selectedCharacterId
+    ? directAuthoringDraft.draft_id : null;
+  const activeCandidateLookupKey = selectedCharacterId
+    ? candidateLookupKey(selectedCharacterId, candidateLookupDraftId, baselineKit?.source_fingerprint ?? null, repairRequestedDraftId)
+    : null;
+  const candidateLookupStatus = candidateLookup.key === activeCandidateLookupKey
+    ? candidateLookup.status
+    : selectedCharacterId ? "loading" : "idle";
+  const persistedV6CandidateMatchesDraft = candidateLookupStatus === "loaded"
+    && !loading && !draftLoadFailure
+    && persistedV6Candidate?.character_id === selectedCharacterId
+    && v6ReviewRunMatchesScope(
+      persistedV6Candidate,
+      selectedCharacterId,
+      directDraftForCharacter?.draft_id ?? null,
+      baselineKit?.source_fingerprint ?? null,
+    )
+    && (!repairRequestedDraftId || repairRequestedDraftId === activeDraftId);
+  const persistedCandidateForScope = persistedV6CandidateMatchesDraft ? persistedV6Candidate : null;
+  const sessionCandidateForScope = sessionV6RunForReview?.character_id === selectedCharacterId ? sessionV6RunForReview : null;
+  const requestedV6RunId = typeof window === "undefined"
+    ? selectedV6RunId
+    : new URLSearchParams(window.location.search).get("run_id") ?? selectedV6RunId;
+  const sessionV6RunInScope = (requestedV6RunId !== null || candidateLookupStatus === "loaded")
+    && v6ReviewRunMatchesScope(
+      sessionCandidateForScope,
+      selectedCharacterId,
+      candidateLookupDraftId,
+      baselineKit?.source_fingerprint ?? null,
+    ) ? sessionCandidateForScope : null;
+  const selectedPersistedV6Run = selectV6ReviewRun({
+    persistedRun: persistedCandidateForScope,
+    sessionRun: sessionV6RunInScope,
+    characterId: selectedCharacterId,
+    draftId: candidateLookupDraftId,
+    sourceFingerprint: baselineKit?.source_fingerprint ?? null,
+    requestedRunId: requestedV6RunId,
+  });
+  const legacySessionRun = sessionCandidateForScope?.generation_contract !== V6_UNIFIED_GENERATION_CONTRACT
+    ? sessionCandidateForScope
+    : null;
+  const explicitLegacyRun = requestedV6RunId && legacySessionRun?.run_id === requestedV6RunId
+    ? legacySessionRun
+    : null;
+  const defaultLegacyRun = !requestedV6RunId && candidateLookupStatus === "loaded" && !persistedCandidateForScope
+    ? legacySessionRun
+    : null;
+  const v6RunForReview = selectedPersistedV6Run ?? explicitLegacyRun ?? defaultLegacyRun;
+  const requestedRunIsLoaded = Boolean(requestedV6RunId && v6RunForReview?.run_id === requestedV6RunId);
+  const candidateLookupStatusForReview = requestedV6RunId && !requestedRunIsLoaded
+    ? candidateDiscoveryError ? "failed" : "loading"
+    : candidateLookupStatus;
+  const persistedV6CandidateIsCurrentReview = Boolean(
+    persistedCandidateForScope && v6RunForReview?.run_id === persistedCandidateForScope.run_id,
+  );
+  const v6InputDraft = v6RunForReview?.input_authoring_draft ?? null;
+  const lastV6Acceptance = [...(v6RunForReview?.audits ?? [])].reverse().find((audit) =>
+    audit.stage === "v6_candidate_acceptance" && audit.outcome === "SUCCEEDED",
+  );
+  const skillRevisionRun = directDraftForCharacter
+    ? [v6RunForReview, currentGenerationRun, directDraftForCharacter.linked_generation_run].find((run) =>
+      run?.character_id === selectedCharacterId
+      && run.generation_contract === V6_UNIFIED_GENERATION_CONTRACT
+      && run.status === "SUCCEEDED"
+      && run.audits?.some((audit) => audit.stage === "v6_candidate_acceptance"
+        && audit.outcome === "SUCCEEDED" && audit.draft_id === directDraftForCharacter.draft_id),
+    ) ?? null
+    : null;
+  const v6CandidateDraftId = asSafeText(lastV6Acceptance?.draft_id) ?? v6InputDraft?.draft_id ?? null;
+  const v6CandidateDraftRevision = asSafeNumber(lastV6Acceptance?.to_revision) ?? v6InputDraft?.revision ?? null;
+  const hasUnboundV6AuthoringDrafts = Boolean(
+    v6RunForReview
+    && !v6CandidateDraftId
+    && authoringDrafts.some((draft) => draft.character_id === v6RunForReview.character_id),
+  );
+  const latestV6InputDraft = v6CandidateDraftId
+    ? directAuthoringDraft?.draft_id === v6CandidateDraftId
+      ? directAuthoringDraft
+      : authoringDrafts.find((draft) => draft.draft_id === v6CandidateDraftId) ?? null
+    : null;
+  const v6CandidateDraftStale = Boolean(
+    v6CandidateDraftId
+    && authoringDraftListStatus === "loaded"
+    && (!latestV6InputDraft || latestV6InputDraft.revision !== v6CandidateDraftRevision),
+  );
+  const currentCharacterV6Run = v6RunForReview?.character_id === selectedCharacterId ? v6RunForReview : null;
+  const persistedRecoveryStatus = persistedV6CandidateIsCurrentReview
+    ? persistedV6Candidate?.candidate_recovery?.status ?? null
+    : null;
+  const candidateUiState = deriveV6CandidateUiState({
+    currentRun: currentCharacterV6Run,
+    persistedStatus: persistedRecoveryStatus,
+    persistedRunId: persistedV6CandidateIsCurrentReview ? persistedV6Candidate?.run_id ?? null : null,
+    lookupStatus: candidateLookupStatusForReview,
+    loading,
+    stale: v6CandidateDraftStale,
+    reviewing: moduleRoute.view === "review"
+      && pendingAiGenerationRunId === currentCharacterV6Run?.run_id
+      && pendingAiResult !== null,
+  });
+  const candidateUiLabels: Record<V6CandidateUiState, string> = {
+    LOADING: "正在读取 AI 方案",
+    NEEDS_DRAFT: "选择 Draft 后查看 AI 方案",
+    NONE: "无待审核候选",
+    GENERATING: "AI 方案生成中",
+    PENDING: "AI 方案待审核",
+    REVIEWING: "正在审核 AI 方案",
+    PARTIALLY_APPLIED: "AI 方案部分采纳",
+    ACCEPTANCE_SCOPE_UNKNOWN: "AI 方案已有采纳记录 · 范围待核对",
+    APPLIED: "AI 方案已采纳到 Draft",
+    REJECTED: "AI 方案已拒绝",
+    FAILED: "AI 方案生成失败",
+    STALE: "AI 方案来源已变化",
+    READ_FAILED: "AI 候选读取失败",
+  };
+  const v6CandidateStatus = generationStatusUnconfirmed
+    ? "任务状态未确认"
+    : candidateUiLabels[candidateUiState];
+  const candidateNeedsReview = candidateUiState === "PENDING"
+    || candidateUiState === "REVIEWING"
+    || candidateUiState === "PARTIALLY_APPLIED";
+  const candidateOwnsDraftProgress = candidateUiState !== "NONE" && candidateUiState !== "APPLIED";
+  const candidateDraftProgressLabel = generationStatusUnconfirmed
+    ? "任务状态未确认 · 不会自动恢复或重复调用"
+    : candidateUiState === "PARTIALLY_APPLIED"
+    ? "AI 方案部分采纳 · 其余内容仍待审核"
+    : candidateUiState === "PENDING" || candidateUiState === "REVIEWING"
+      ? `${candidateUiLabels[candidateUiState]} · 当前 Draft 尚未采纳`
+      : candidateUiLabels[candidateUiState];
+  const candidateSummaryRun = persistedV6CandidateIsCurrentReview
+    ? persistedV6Candidate
+    : currentCharacterV6Run?.status === "SUCCEEDED" ? currentCharacterV6Run : null;
+  const candidateSkillSummary = candidateSummaryRun?.final_kit
+    ? SLOTS.flatMap(({id, label}) => {
+      const skill = candidateSummaryRun.final_kit?.skills[id];
+      return skill?.status === "DEFINED" && skill.name ? [`${label}「${skill.name}」`] : [];
+    })
+    : [];
+  const currentDraftSkillSummaryCards = SLOTS.map(({id, label}) => {
+    const kitSkill = kit?.skills[id];
+    const authoringSkill = directAuthoringDraft?.draft.skills[id];
+    const currentSkill = directAuthoringDraft ? authoringSkill : kitSkill;
+    const skillName = currentSkill?.name || (id === "r" ? "可选 R" : "待设计");
+    const description = currentSkill?.description || "暂无已保存描述";
+    const typedActions = asRecord(authoringSkill?.typed_mechanic)?.actions;
+    const mechanismCount = Array.isArray(typedActions) ? typedActions.length : (!directAuthoringDraft ? kitSkill?.effects.length : undefined) ?? 0;
+    return <article key={id}>
+      <strong>{label} · {skillName}</strong>
+      <p>{description}</p>
+      <small>{mechanismCount > 0 ? `结构化动作 ${mechanismCount} 项` : "结构化动作待审核或未填写"}</small>
+    </article>;
+  });
+  const routeDirectDraft = directDraftForCharacter
+    && (!repairRequestedDraftId || directDraftForCharacter.draft_id === repairRequestedDraftId)
+    ? directDraftForCharacter
+    : null;
+  const routeWorkflowSnapshot = currentGenerationRun
+    && authoringWorkflow?.runId === currentGenerationRun.run_id
+    && (!repairRequestedDraftId || authoringWorkflow.draftId === repairRequestedDraftId)
+    ? authoringWorkflow
+    : null;
+  const workflowValidation = routeWorkflowSnapshot?.validation
+    && routeWorkflowSnapshot.draftRevision !== null
+    && routeWorkflowSnapshot.validation.revision === routeWorkflowSnapshot.draftRevision
+    ? routeWorkflowSnapshot.validation
+    : null;
+  const directValidation = routeDirectDraft?.validation
+    && routeDirectDraft.validation.revision === routeDirectDraft.revision
+    ? routeDirectDraft.validation
+    : null;
+  const directValidationMatchesWorkflow = !routeWorkflowSnapshot
+    || routeWorkflowSnapshot.draftRevision === null
+    || routeWorkflowSnapshot.draftRevision === routeDirectDraft?.revision;
+  const activeDraftValidation = workflowValidation
+    ?? (directValidationMatchesWorkflow ? directValidation : null);
+  const isEngineeringValidationView = ["logic", "simulation", "evaluation", "repair"].includes(moduleRoute.view);
+  const emptyAuthoringDraft = Boolean(
+    directDraftForCharacter
+    && Object.keys(directDraftForCharacter.draft.skills).length === 0
+    && directDraftForCharacter.draft.core_concept === null
+    && !directDraftForCharacter.draft.design_first_plan
+    && directDraftForCharacter.draft.mechanism_notes.length === 0
+    && directDraftForCharacter.draft.states.length === 0
+    && !directDraftForCharacter.draft.typed_mechanic_program,
+  );
+  const visibleDraftValidation = emptyAuthoringDraft && !isEngineeringValidationView
+    ? null
+    : activeDraftValidation;
+  const routeDraftLoadState = repairRequestedDraftId
+    && draftLoadFailure?.draftId === repairRequestedDraftId
+    ? draftLoadFailure
+    : null;
+  const requestedDraftIsListed = Boolean(repairRequestedDraftId && (
+    authoringDrafts.some((item) => item.draft_id === repairRequestedDraftId)
+    || drafts.some((item) => item.draft_id === repairRequestedDraftId)
+  ));
+  const requestedDraftIsLoaded = Boolean(repairRequestedDraftId && (
+    routeDirectDraft?.draft_id === repairRequestedDraftId
+    || draftRecord?.draft_id === repairRequestedDraftId
+  ));
+  const requestedDraftReadPending = Boolean(repairRequestedDraftId
+    && !requestedDraftIsLoaded
+    && routeDraftLoadState?.status !== "failed");
+  const workflowSnapshotExpected = Boolean(
+    currentGenerationRun
+    && currentGenerationRun.generation_contract !== V6_UNIFIED_GENERATION_CONTRACT
+    && (productWorkflowRun || routeDirectDraft),
+  );
+  const workflowSnapshotPending = workflowSnapshotExpected
+    && (!routeWorkflowSnapshot || routeWorkflowSnapshot.loading);
+  const draftValidationExpected = Boolean(
+    routeDirectDraft
+    || routeDraftLoadState?.kind === "authoring"
+    || requestedDraftIsListed && !requestedDraftIsLoaded
+    || routeWorkflowSnapshot?.hasDraft
+    || workflowSnapshotPending,
+  );
+  const problemValidationLoadState: ProblemValidationLoadState = moduleRoute.view !== "repair"
+    ? "NOT_REQUIRED"
+    : activeDraftValidation
+      ? "READY"
+      : routeDraftLoadState?.status === "failed"
+        ? "FAILED"
+        : requestedDraftReadPending || routeDraftLoadState?.status === "loading" || workflowSnapshotPending
+          ? "LOADING"
+          : draftValidationExpected
+            ? "FAILED"
+            : "NOT_REQUIRED";
+  const problemValidationLoadMessage = routeDraftLoadState?.status === "failed"
+    ? routeDraftLoadState.message ?? error ?? "当前草稿的校验结果未能读取。"
+    : "当前草稿的校验结果与修订不匹配；可以重新读取草稿。";
+  const selectedReviewSkill = moduleRoute.skill ?? activeSkill;
+  const reviewIssueForCurrentSkill = visibleDraftValidation?.issues.find((issue) =>
+    issue.field_path === moduleRoute.focus || issue.source_path === moduleRoute.focus,
+  ) ?? visibleDraftValidation?.issues.find((issue) =>
+    validationIssueSkillSlot(issue) === selectedReviewSkill,
+  ) ?? visibleDraftValidation?.issues[0] ?? null;
+  const moduleFocusTarget = useMemo<DiagnosticTarget | null>(() => {
+    if (moduleRoute.view !== "skill_editor" || !moduleRoute.focus) return null;
+    const issue = visibleDraftValidation?.issues.find((item) =>
+      item.field_path === moduleRoute.focus || item.source_path === moduleRoute.focus,
+    );
+    if (!issue) return null;
+    const slot = validationIssueSkillSlot(issue) ?? skillSlotFromFieldPath(issue.field_path);
+    const focusPath = issue.source_path ?? issue.field_path;
+    const kind: DiagnosticTarget["kind"] = focusPath.includes(".actions")
+      ? "action"
+      : focusPath.startsWith("numeric.values.") || focusPath.startsWith("numeric.constellations")
+        ? "number"
+        : slot ? "skill" : "task";
+    return {source: "authoring", kind, slot: slot ?? undefined, fieldPath: focusPath};
+  }, [visibleDraftValidation, moduleRoute.focus, moduleRoute.view]);
+  useEffect(() => {
+    if (
+      moduleRoute.view !== "skill_editor"
+      || !moduleRoute.focus
+      || !directAuthoringDraft
+      || directDraftHasAuthoringRun
+    ) return;
+    const frame = window.requestAnimationFrame(() => {
+      const target = Array.from(document.querySelectorAll<HTMLElement>(".combat-authoring-draft [data-diagnostic-path]"))
+        .find((element) => element.dataset.diagnosticPath === moduleRoute.focus);
+      if (!target) return;
+      let parent = target.parentElement;
+      while (parent) {
+        if (parent instanceof HTMLDetailsElement) parent.open = true;
+        parent = parent.parentElement;
+      }
+      target.scrollIntoView({behavior: "auto", block: "center"});
+      target.classList.add("combat-diagnostic-highlight");
+      window.setTimeout(() => target.classList.remove("combat-diagnostic-highlight"), 2200);
+      const editable = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement
+        ? target
+        : target.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>("input, textarea, select");
+      editable?.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [directAuthoringDraft, directDraftHasAuthoringRun, moduleRoute.focus, moduleRoute.view]);
+  const issueCenterModel = useMemo(
+    () => currentGenerationRun ? buildRepairCenterModel(currentGenerationRun, [], visibleDraftValidation) : null,
+    [currentGenerationRun, visibleDraftValidation],
+  );
+
+  useEffect(() => {
+    if (
+      !moduleRoute.focus
+      || busy
+      || authoringDraftListStatus !== "loaded"
+      || authoringWorkflow?.loading
+      || problemValidationLoadState === "LOADING"
+      || problemValidationLoadState === "FAILED"
+    ) return;
+    const requestedDraftId = new URLSearchParams(window.location.search).get("draft_id");
+    const requestedDraftLoaded = !requestedDraftId
+      || directAuthoringDraft?.draft_id === requestedDraftId
+      || draftRecord?.draft_id === requestedDraftId
+      || draftLoadFailure !== null;
+    if (!requestedDraftLoaded) return;
+    const matchingDraftIssue = activeDraftValidation?.issues.some((issue) =>
+      issue.field_path === moduleRoute.focus || issue.source_path === moduleRoute.focus,
+    );
+    const matchingRunIssue = issueCenterModel
+      ? [...issueCenterModel.issues, ...issueCenterModel.history].some((issue) =>
+        issue.id === moduleRoute.focus
+        || issue.target.fieldPath === moduleRoute.focus
+        || issue.technicalDetails.field_path === moduleRoute.focus,
+      )
+      : false;
+    const currentDraftGroupFocus = moduleRoute.view === "repair"
+      && groupCurrentDraftIssues(activeDraftValidation?.issues ?? [])
+        .some((group) => `draft:${group.id}` === moduleRoute.focus);
+    const runGroupFocus = moduleRoute.view === "repair"
+      && Boolean(issueCenterModel?.groups.some((group) => `run:${group.id}` === moduleRoute.focus
+        && group.issueIds.some((issueId) => issueCenterModel.issues.some((issue) =>
+          issue.id === issueId && issue.scope !== "CURRENT_DRAFT",
+        ))));
+    const ungroupedRunFocus = moduleRoute.view === "repair"
+      && Boolean(issueCenterModel?.issues.some((issue) => `run-issue:${issue.id}` === moduleRoute.focus
+        && issue.scope !== "CURRENT_DRAFT"));
+    const workflowFocus = moduleRoute.view === "repair"
+      && ((moduleRoute.focus === "workflow:mechanics" && (authoringWorkflow?.unresolvedMechanicSourceCount ?? 0) > 0)
+        || (moduleRoute.focus === "workflow:numeric" && authoringWorkflow?.needsNumeric === true));
+    if (matchingDraftIssue || matchingRunIssue || currentDraftGroupFocus || runGroupFocus || ungroupedRunFocus || workflowFocus) return;
+    navigateToModule(moduleRoute.view, {skill: moduleRoute.skill, focus: null, replace: true});
+  }, [
+    activeDraftValidation,
+    authoringWorkflow?.needsNumeric,
+    authoringWorkflow?.unresolvedMechanicSourceCount,
+    authoringDraftListStatus,
+    authoringWorkflow?.loading,
+    busy,
+    directAuthoringDraft?.draft_id,
+    draftLoadFailure,
+    draftRecord?.draft_id,
+    issueCenterModel,
+    moduleRoute.focus,
+    moduleRoute.skill,
+    moduleRoute.view,
+    navigateToModule,
+    problemValidationLoadState,
+  ]);
+
+  useEffect(() => {
+    if (
+      !selectedCharacterId
+      || authoringDraftListStatus !== "loaded"
+      || draftLoadFailure
+      || new URLSearchParams(window.location.search).get("draft_id")
+    ) return;
+    const selection = missingRememberedDraftSelection(selectedCharacterId, drafts, authoringDrafts);
+    const frame = window.requestAnimationFrame(() => {
+      setStaleRememberedDraft((current) => {
+        if (
+          current?.characterId === selectedCharacterId
+          && current.selection.kind === selection?.kind
+          && current.selection.draftId === selection?.draftId
+        ) return current;
+        if (!current && !selection) return current;
+        return selection ? {characterId: selectedCharacterId, selection} : null;
+      });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [authoringDraftListStatus, authoringDrafts, draftLoadFailure, drafts, selectedCharacterId]);
 
   useEffect(() => {
     if (
@@ -7692,12 +12974,20 @@ export function CombatDesigner() {
     const restoreKey = `${selectedCharacterId}:${selection.kind}:${selection.draftId}`;
     if (draftAutoRestoreRef.current === restoreKey) return;
     draftAutoRestoreRef.current = restoreKey;
-    const restore = selection.kind === "authoring"
-      ? openAuthoringDraft(selection.draftId, selectedCharacterId)
-      : openDraft(selection.draftId);
-    void restore.finally(() => {
-      if (draftAutoRestoreRef.current === restoreKey) draftAutoRestoreRef.current = null;
+    let active = true;
+    queueMicrotask(() => {
+      if (!active) {
+        if (draftAutoRestoreRef.current === restoreKey) draftAutoRestoreRef.current = null;
+        return;
+      }
+      const restore = selection.kind === "authoring"
+        ? openAuthoringDraft(selection.draftId, selectedCharacterId)
+        : openDraft(selection.draftId);
+      void restore.finally(() => {
+        if (draftAutoRestoreRef.current === restoreKey) draftAutoRestoreRef.current = null;
+      });
     });
+    return () => { active = false; };
   }, [
     authoringDraftListStatus,
     authoringDrafts,
@@ -7713,13 +13003,33 @@ export function CombatDesigner() {
   ]);
 
   const retryDraftLoad = useCallback(() => {
-    if (!draftLoadFailure) return;
+    if (!draftLoadFailure || draftLoadFailure.status !== "failed") return;
     if (draftLoadFailure.kind === "authoring") {
       void openAuthoringDraft(draftLoadFailure.draftId, draftLoadFailure.characterId);
     } else {
       void openDraft(draftLoadFailure.draftId);
     }
   }, [draftLoadFailure, openAuthoringDraft, openDraft]);
+  const retryProblemValidation = useCallback(() => {
+    if (draftLoadFailure?.status === "failed" && draftLoadFailure.kind === "skillkit") {
+      retryDraftLoad();
+      return;
+    }
+    const requestedCharacterId = typeof window === "undefined"
+      ? null
+      : new URLSearchParams(window.location.search).get("character_id");
+    // A failed detail read can leave no loaded Draft object for the derived
+    // route state. Keep the URL identity as the retry source in that case.
+    const draftId = draftLoadFailure?.draftId
+      ?? routeDirectDraft?.draft_id
+      ?? routeWorkflowSnapshot?.draftId
+      ?? repairRequestedDraftId;
+    const characterId = draftLoadFailure?.characterId
+      ?? routeDirectDraft?.character_id
+      ?? requestedCharacterId
+      ?? selectedCharacterId;
+    if (draftId && characterId) void openAuthoringDraft(draftId, characterId);
+  }, [draftLoadFailure, openAuthoringDraft, repairRequestedDraftId, retryDraftLoad, routeDirectDraft?.character_id, routeDirectDraft?.draft_id, routeWorkflowSnapshot?.draftId, selectedCharacterId]);
 
   const authoringRunUnavailable = Boolean(directAuthoringDraft && !currentGenerationRun);
   const showLegacyKitViews = !directAuthoringDraft && !productWorkflowRun && !authoritativeAuthoringDraftLoaded;
@@ -7749,20 +13059,25 @@ export function CombatDesigner() {
       && !authoringWorkflow.missingCoreConcept
       && authoringWorkflow.missingSkills.length === 0
       && !authoringWorkflow.needsConstellations
-    ) currentWorkStatus = `有其他提案待审；数值生成使用已保存修订 ${authoringWorkflow.draftRevision ?? "当前"}`;
+    ) currentWorkStatus = "有其他提案待审；本次操作使用已保存草稿内容";
     else if (authoringWorkflow.proposalPending) currentWorkStatus = "有提案等待审核";
     else if (authoringWorkflow.missingSkills.length > 0) currentWorkStatus = `当前草稿仍缺 ${authoringWorkflow.missingSkills.length} 项必需技能`;
     else if (authoringWorkflow.missingCoreConcept) currentWorkStatus = "技能已保存；核心玩法构思尚未恢复";
+    else if (authoringWorkflow.unresolvedMechanicSourceCount > 0) currentWorkStatus = `已有技能文本；${authoringWorkflow.unresolvedMechanicSourceCount} 个机制来源待结构化审核`;
+    else if ((authoringWorkflow.validation?.issues.length ?? 0) > 0) currentWorkStatus = `当前草稿有 ${authoringWorkflow.validation?.issues.length ?? 0} 项校验问题，尚未完成`;
     else if (authoringWorkflow.needsConstellations) currentWorkStatus = "技能机制已保存；下一步设计 C1–C6 命座";
     else if (authoringWorkflow.needsNumeric) currentWorkStatus = "技能和命座已保存；下一步设计数值";
+    else if (authoringWorkflow.validation?.status !== "PASSED") currentWorkStatus = "内容已填写，当前契约尚未通过校验";
     else currentWorkStatus = "当前作品完整，可以进入审核定稿";
   } else if (directAuthoringDraft) {
-    currentWorkStatus = `已恢复原创作草稿 · 修订 ${directAuthoringDraft.revision}`;
+    currentWorkStatus = "已恢复已保存的 Combat 创作草稿";
   } else if (productWorkflowRun) {
     currentWorkStatus = "正在读取当前已保存作品";
   } else if (currentGenerationRun?.status === "CANCELLED") {
     currentWorkStatus = "已停止后续步骤，已完成内容保留";
-  } else if (currentGenerationRun?.status === "FAILED" || currentGenerationRun?.status === "INTERRUPTED_UNKNOWN") {
+  } else if (currentGenerationRun?.status === "INTERRUPTED_UNKNOWN") {
+    currentWorkStatus = "任务状态未确认；模型调用结果未知，系统没有自动恢复或重试";
+  } else if (currentGenerationRun?.status === "FAILED") {
     currentWorkStatus = currentGenerationRun.core_proposal || currentGenerationRun.skill_proposal || currentGenerationRun.numeric_proposal
       ? "部分完成，已有内容已保留"
       : "当前操作失败，正在显示恢复信息";
@@ -7773,43 +13088,146 @@ export function CombatDesigner() {
   } else {
     currentWorkStatus = "初稿已就绪，可审核与修改";
   }
-  const needsDesignBrief = ["START_SKILL_DESIGN", "CONTINUE_SKILLKIT", "CONTINUE_SKILLKIT_NUMERIC"].includes(guidedAction.kind);
+  if (generationStatusUnconfirmed) {
+    currentWorkStatus = currentGenerationRun?.status_evidence?.source === "TERMINAL_WRITE_DIAGNOSTIC"
+      ? `任务状态未确认 · SQLite 仍是 ${currentGenerationRun.persisted_status ?? "RUNNING"}，终态写入失败；系统未重试。`
+      : currentGenerationRun?.status === "INTERRUPTED_UNKNOWN"
+        ? "任务状态未确认 · Provider 结果未知；系统未自动恢复或重试。"
+        : "任务状态未确认 · 请检查服务端任务记录，不要重复提交。";
+  }
+  if (!generationStatusUnconfirmed && !generationActive && candidateUiState === "REVIEWING") {
+    currentWorkStatus = "正在审核已生成的 AI 技能方案；当前草稿尚未采纳该方案";
+  } else if (!generationStatusUnconfirmed && !generationActive && candidateUiState === "PENDING") {
+    currentWorkStatus = "完整 AI 技能方案已生成，等待你继续审核；当前草稿尚未采纳该方案";
+  } else if (!generationStatusUnconfirmed && !generationActive && candidateUiState === "PARTIALLY_APPLIED") {
+    currentWorkStatus = "AI 技能方案已有部分内容保存到 Draft；其余候选仍可审核，已保存内容不会被重复采纳";
+  } else if (!generationStatusUnconfirmed && !generationActive && candidateUiState === "ACCEPTANCE_SCOPE_UNKNOWN") {
+    currentWorkStatus = "Run 有成功采纳记录，但选择范围无法从旧审计确认；为避免重复写入，原方案只读保留";
+  } else if (!generationStatusUnconfirmed && !generationActive && candidateUiState === "STALE") {
+    currentWorkStatus = "AI 技能方案来源已变化；原候选保留，不能覆盖当前草稿";
+  } else if (!generationStatusUnconfirmed && !generationActive && candidateUiState === "REJECTED") {
+    currentWorkStatus = "AI 技能方案已拒绝；当前草稿没有因此改变";
+  } else if (!generationStatusUnconfirmed && !generationActive && candidateUiState === "FAILED") {
+    currentWorkStatus = currentGenerationRun?.failure_summary?.progress_text
+      ?? "最近的 AI 技能方案生成失败；详细原因暂时无法确认。";
+  } else if (!generationStatusUnconfirmed && !generationActive && candidateUiState === "LOADING") {
+    currentWorkStatus = "正在读取当前角色的 AI 方案状态";
+  } else if (!generationStatusUnconfirmed && !generationActive && candidateUiState === "READ_FAILED") {
+    currentWorkStatus = "AI 方案状态读取失败；当前作品未改变";
+  } else if (!generationStatusUnconfirmed && !generationActive && candidateUiState === "NEEDS_DRAFT") {
+    currentWorkStatus = "请选择当前作品后查看与之绑定的 AI 方案";
+  }
+  if (!currentDesignFirstRun && matchingPendingDesignFirstHistory.length > 0) {
+    currentWorkStatus = matchingPendingDesignFirstHistory.length === 1
+      ? "发现一份与当前角色和 Draft 匹配的待审核策划方案；正在恢复其历史内容"
+      : `发现 ${matchingPendingDesignFirstHistory.length} 份与当前角色和 Draft 匹配的待审核策划方案；请选择要查看的一份`;
+  }
+
+  const historyRestoreScopeKey = `${selectedCharacterId}|${historyScopeDraftId ?? "<no-draft>"}`;
+  useEffect(() => {
+    if (autoDesignFirstRestoreScopeRef.current !== historyRestoreScopeKey) {
+      autoDesignFirstRestoreScopeRef.current = historyRestoreScopeKey;
+      autoDesignFirstRestoreRunRef.current = "";
+    }
+    if (
+      !selectedCharacterId
+      || !baselineKit
+      || loading
+      || busy
+      || generationActive
+      || currentGenerationRun
+      || designFirstHistoryStatus !== "loaded"
+      || authoringDraftListStatus !== "loaded"
+      || hasUnsavedWorkRef.current
+    ) return;
+
+    const params = new URLSearchParams(window.location.search);
+    const requestedRunId = params.get("run_id");
+    const requestedDraftId = params.get("draft_id");
+    if (requestedRunId || sessionStorage.getItem(`combat-skillkit-generation:${selectedCharacterId}`)) return;
+    if (requestedDraftId && authoringDrafts.some((item) =>
+      item.draft_id === requestedDraftId && item.character_id === selectedCharacterId
+    ) && directAuthoringDraft?.draft_id !== requestedDraftId) return;
+    if (selectedAuthoringDraftId && historyScopeDraftId !== selectedAuthoringDraftId) return;
+    if (matchingPendingDesignFirstHistory.length !== 1) return;
+
+    const pendingRunId = matchingPendingDesignFirstHistory[0].run_id;
+    if (autoDesignFirstRestoreRunRef.current === pendingRunId) return;
+    autoDesignFirstRestoreRunRef.current = pendingRunId;
+    void loadHistoricalDesignFirstRun(pendingRunId);
+  }, [
+    selectedCharacterId,
+    baselineKit?.source_fingerprint,
+    loading,
+    busy,
+    generationActive,
+    currentGenerationRun?.run_id,
+    designFirstHistoryStatus,
+    authoringDraftListStatus,
+    authoringDrafts,
+    directAuthoringDraft?.draft_id,
+    selectedAuthoringDraftId,
+    historyScopeDraftId,
+    matchingPendingDesignFirstHistory,
+    historyRestoreScopeKey,
+    loadHistoricalDesignFirstRun,
+  ]);
+  const needsDesignBrief = ["START_SKILL_DESIGN", "CONTINUE_SKILLKIT", "CONTINUE_SKILLKIT_NUMERIC", "COMPLETE_AUTHORING_MECHANICS"].includes(guidedAction.kind);
   const changedCreativeBrief = Boolean(
     currentGenerationRun
     && aiBrief.trim()
     && aiBrief.trim() !== (currentGenerationRun.brief ?? "").trim(),
   );
-  const showCreativeGenerationAction = Boolean(!authoringRunUnavailable && kit && (!currentGenerationRun || (!generationActive && changedCreativeBrief)));
+  const showCreativeGenerationAction = Boolean(!authoringRunUnavailable && !generationStatusUnconfirmed && kit && (!currentGenerationRun || (!generationActive && changedCreativeBrief)));
   const sidebarOwnsInitialGeneration = !directAuthoringDraft && !currentGenerationRun && guidedAction.kind === "START_SKILL_DESIGN";
   const authoringPlanSteps = (authoringWorkflow?.missingSkills.length ?? 0)
+    + Number(Boolean(authoringWorkflow?.unresolvedMechanicSourceCount))
     + Number(Boolean(authoringWorkflow?.needsConstellations))
     + Number(Boolean(authoringWorkflow?.needsNumeric));
   const authoringPlanCalls = (authoringWorkflow?.missingSkills.length ?? 0) * 2
+    + Number(Boolean(authoringWorkflow?.unresolvedMechanicSourceCount))
     + Number(Boolean(authoringWorkflow?.needsConstellations))
     + Number(Boolean(authoringWorkflow?.needsNumeric));
   let currentTaskProgress: string | null = null;
-  if (guidedProgress) {
+  if (generationStatusUnconfirmed) {
+    currentTaskProgress = currentGenerationRun?.status_evidence?.source === "TERMINAL_WRITE_DIAGNOSTIC"
+      ? "任务状态未确认 · SQLite 仍是 " + (currentGenerationRun.persisted_status ?? "RUNNING") + "，终态写入失败；没有自动重试"
+      : "任务状态未确认 · Provider 结果未知；没有自动恢复或重试";
+  } else if (currentGenerationRun?.failure_summary) {
+    currentTaskProgress = currentGenerationRun.failure_summary.progress_text;
+  } else if (guidedProgress) {
     currentTaskProgress = guidedProgress.status === "WAITING_REVIEW"
       ? `已生成 ${Math.min(guidedProgress.totalSteps, guidedProgress.completedSteps.length + 1)}/${guidedProgress.totalSteps} 项 · 等待接受 · 调用 ${guidedProgress.callsUsed}/${guidedProgress.maxCalls} 次`
       : `已完成 ${guidedProgress.completedSteps.length}/${guidedProgress.totalSteps} 项 · 调用 ${guidedProgress.callsUsed}/${guidedProgress.maxCalls} 次`;
   } else if (authoringWorkflow && !authoringWorkflow.loading) {
     if (authoringWorkflow.proposalPending) currentTaskProgress = "提案已保存待审核 · 不会自动发起新调用";
     else if (authoringWorkflow.missingCoreConcept) currentTaskProgress = "核心玩法构思尚未恢复";
-    else if (authoringWorkflow.finalized) currentTaskProgress = `创作定稿已保存 · 修订 ${authoringWorkflow.draftRevision ?? "未知"}`;
+    else if (authoringWorkflow.finalized) currentTaskProgress = "创作设计已定稿；Runtime 验证仍需单独完成";
+    else if (authoringWorkflow.unresolvedMechanicSourceCount > 0) currentTaskProgress = `结构化机制待补全 ${authoringWorkflow.unresolvedMechanicSourceCount} 个来源 · 一次有界模型调用`;
+    else if ((authoringWorkflow.validation?.issues.length ?? 0) > 0) currentTaskProgress = `当前修订有 ${authoringWorkflow.validation?.issues.length ?? 0} 项校验问题`;
     else if (authoringPlanSteps > 0) currentTaskProgress = `待完成 ${authoringPlanSteps} 项 · 当前操作最多调用 ${authoringPlanCalls} 次`;
-    else currentTaskProgress = `当前作品修订 ${authoringWorkflow.draftRevision ?? "未知"} 完整 · 可审核定稿`;
+    else currentTaskProgress = "当前作品内容完整 · 可审核定稿";
   } else if (currentGenerationRun) {
-    if (productWorkflowRun) {
+    if (currentDesignFirstRun) {
       currentTaskProgress = generationActive
-        ? `当前生成阶段：${generationStageLabel(currentGenerationRun.current_stage)} · 调用 ${currentProviderCalls}/${currentGenerationRun.max_provider_calls} 次`
-        : "当前状态依据已保存的创作草稿读取";
+        ? `Design-first：${generationStageLabel(currentDesignFirstRun.current_stage, currentDesignFirstRun.generation_contract)} · Provider 请求 ${currentProviderCalls}/${currentGenerationRun.max_provider_calls} 次`
+        : `${designFirstStatusLabel} · ${currentKnownTokens > 0 ? `已记录 ${currentKnownTokens} tokens` : "用量未知"}`;
+    } else if (productWorkflowRun) {
+      currentTaskProgress = generationStatusUnconfirmed
+        ? `状态未确认 · 最近更新 ${currentGenerationRun.updated_at}`
+        : generationActive
+          ? `当前生成阶段：${generationStageLabel(currentGenerationRun.current_stage, currentGenerationRun.generation_contract)} · 模型调用 ${currentProviderCalls}/${currentGenerationRun.max_provider_calls} 次`
+          : "当前状态依据已保存的创作草稿读取";
     } else {
-      currentTaskProgress = `已完成 ${currentGenerationProgress?.completed ?? 0}/${currentGenerationProgress?.total ?? 6} 步 · 调用 ${currentProviderCalls}/${currentGenerationRun.max_provider_calls} 次 · ${currentKnownTokens > 0 ? `${currentKnownTokens} tokens` : "用量未知"}`;
+      currentTaskProgress = generationStatusUnconfirmed
+        ? `状态未确认 · 最近更新 ${currentGenerationRun.updated_at}`
+        : `已完成 ${currentGenerationProgress?.completed ?? 0}/${currentGenerationProgress?.total ?? 6} 步 · 模型调用 ${currentProviderCalls}/${currentGenerationRun.max_provider_calls} 次 · ${currentKnownTokens > 0 ? `已记录 ${currentKnownTokens} tokens` : "用量未知"}`;
     }
   }
-  const generationRunPanel = currentGenerationRun && <GenerationRunPanel
+  const generationRunPanel = currentGenerationRun && !currentDesignFirstRun && <GenerationRunPanel
     run={currentGenerationRun}
-    historyOnly={productWorkflowRun}
+    statusUnconfirmed={generationStatusUnconfirmed}
+    historyOnly={moduleRoute.view !== "repair" && (productWorkflowRun || directDraftHasAuthoringRun)}
     busy={busy}
     onReplay={() => void replayFailedStage()}
     onResume={() => void resumeGeneration()}
@@ -7817,12 +13235,25 @@ export function CombatDesigner() {
     onRefresh={() => void refreshGenerationStatus()}
     providerReady={providerReady}
     guidedCompletionRequest={guidedCompletionRequest}
+    mechanicRecoveryRequest={mechanicRecoveryRequest}
+    onMechanicRecoveryRequestHandled={handleMechanicRecoveryRequestHandled}
     guidedCancelSignal={guidedCancelSignal}
     onStartNumericGeneration={(redesignExisting) => startGuidedCompletion("numbers", redesignExisting)}
     onWorkflowSnapshot={reportAuthoringWorkflow}
     onCompletionProgress={reportGuidedProgress}
     onRunRefresh={refreshGenerationRun}
-    currentDraftValidation={authoringWorkflow?.validation ?? null}
+    currentDraftValidation={visibleDraftValidation}
+    issueViewActive={moduleRoute.view === "repair"}
+    focusedIssueId={moduleRoute.focus}
+    onIssueFocus={(issueId) => {
+      const issue = issueCenterModel?.issues.find((item) => item.id === issueId)
+        ?? issueCenterModel?.history.find((item) => item.id === issueId);
+      navigateToModule("repair", {
+      skill: issue?.target.slot ?? skillSlotFromFieldPath(issue?.target.fieldPath) ?? moduleRoute.skill,
+      focus: issueId,
+      from: moduleRoute.from === "review" ? "review" : moduleRoute.from,
+      });
+    }}
     onRepairApplied={(run) => {
       setGenerationRun(run);
       setNotice(run.current_stage === "compile"
@@ -7832,74 +13263,137 @@ export function CombatDesigner() {
   />;
 
   return (
-    <main ref={legacyReviewRootRef} className="combat-designer-shell" onClickCapture={(event) => {
-      if ((event.target as HTMLElement).closest('[role="tablist"][aria-label="战斗技能设计工作台"] button')) cancelLegacyReview();
+    <div className={styles.combatDesignerRoot}>
+    <main
+      ref={legacyReviewRootRef}
+      className={`combat-designer-shell combat-workspace-unified${isStudioEmbedded ? " combat-designer-nested" : ""}`}
+      data-module-view={moduleRoute.view}
+      onClickCapture={(event) => {
+      if ((event.target as HTMLElement).closest('[role="tablist"][aria-label="战斗技能设计工作台"] button')) legacyReviewNavigation.cancel();
     }}>
       <header className="combat-designer-header">
         <div className="combat-header-identity">
-          <p className="section-label">Combat Designer</p>
+          <p className="section-label">角色工作台{selectedCharacterId ? ` / ${kit?.display_name ?? directAuthoringDraft?.draft.character_name ?? "当前角色"}` : ""} / 战斗技能设计</p>
           <h1 aria-label="战斗技能设计台">战斗技能设计</h1>
           {kit || directAuthoringDraft
-            ? <div className="combat-current-draft">
-              <strong>{directAuthoringDraft?.draft.character_name || kit?.display_name || "角色创作"}</strong>
-              <span>{directAuthoringDraft
-                ? `创作草稿 · 修订 ${authoringWorkflow && !authoringWorkflow.loading ? authoringWorkflow.draftRevision ?? directAuthoringDraft.revision : directAuthoringDraft.revision} · ${directAuthoringDraft.draft_id}`
-                : authoringWorkflow && !authoringWorkflow.loading
-                  ? `创作草稿 · 修订 ${authoringWorkflow.draftRevision ?? "未知"}`
-                  : draftRecord
-                    ? `${draftRecord.canon_publication_status === "RUNTIME_KIT_WRITTEN" ? "Runtime 已验证 · 已写回 Canon" : "本地草稿"} · 修订 ${draftRecord.revision}`
-                    : authoringDraftListError
-                      ? "草稿列表读取失败"
-                      : authoringDraftListStatus === "loading"
-                        ? "正在读取已保存草稿"
-                        : authoringDraftsForSelectedCharacter.length > 0
-                          ? `${authoringDraftsForSelectedCharacter.length} 份创作草稿可打开`
-                          : kit?.source_world === "local_canon" ? "世界观角色 · 尚未保存设计草稿" : "本地角色草稿"}</span>
-            </div>
+            ? <>
+              <div className="combat-current-draft">
+                <strong>{directAuthoringDraft?.draft.character_name || kit?.display_name || "角色创作"}</strong>
+                <span>{directAuthoringDraft || (authoringWorkflow && !authoringWorkflow.loading)
+                  ? "Combat 创作草稿"
+                  : draftRecord ? "技能组草稿" : "当前技能设计"} · {characterSourceLabel(kit?.source_world)}</span>
+              </div>
+              <details className="combat-technical-context">
+                <summary>高级信息</summary>
+                <div className="combat-character-context" data-testid="combat-character-context" data-character-id={selectedCharacterId}>
+                  <span>角色 ID · {selectedCharacterId}</span>
+                  <span>{activeDraftId ? `Draft ${activeDraftId}` : "尚未建立工作 Draft"}</span>
+                  <span>{activeDraftRevision === null ? "尚无保存修订" : `revision ${activeDraftRevision}`}</span>
+                  <span>数据格式 · {directAuthoringDraft?.draft.schema_version ?? draftRecord?.schema_version ?? "—"}</span>
+                </div>
+              </details>
+            </>
             : <p>选择角色或新建草稿，开始设计技能组。</p>}
         </div>
         <div className="combat-designer-header-actions">
-          <span className="combat-save-state" data-status={saveState === "failed" || saveState === "conflict" ? "error" : saveState === "saving" ? "saving" : hasEdits ? "dirty" : "saved"}>{saveStateLabel}</span>
-          <button className="button-secondary" disabled={loading || busy} onClick={() => void newDraft()}>新建角色草稿</button>
+          <span className="combat-save-state" data-status={saveState === "failed" || saveState === "conflict" || briefStorageFailed ? "error" : saveState === "saving" || briefSaveState === "saving" ? "saving" : draftHasUnsavedChanges || creativeBriefDirty ? "dirty" : "saved"}>{saveStateLabel}</span>
+          <span className="combat-context-chip combat-context-ai" data-testid="combat-ai-candidate-state" data-candidate-state={candidateUiState} data-discovery-state={candidateLookupStatus}>{v6CandidateStatus}</span>
+          <details className="combat-header-status-details">
+            <summary>高级状态</summary>
+            <span className="combat-context-chip" data-testid="combat-runtime-state">{runtimeContextLabel}</span>
+            <span className="combat-context-chip" data-testid="combat-canon-state">{canonPublicationStatus === "RUNTIME_KIT_WRITTEN" ? "Canon 已写入" : canonPublicationStatus === "UNAVAILABLE" ? "Canon 状态不可用" : "Canon 未发布"}</span>
+          </details>
+          {!isStudioEmbedded && <button className="button-secondary" disabled={loading || busy} onClick={() => void newDraft()}>新建角色草稿</button>}
           {kit && <button className="button-secondary" type="button" aria-expanded={inspectorOpen} aria-controls="combat-design-inspector" onClick={() => setInspectorOpen(true)}>设计详情</button>}
-          {kit && <button className="button-secondary" type="button" onClick={() => setPdfExportOpen(true)}>导出 PDF</button>}
-          <button className="button-secondary" disabled={!kit || busy || !hasEdits || hasInvalidEditor} onClick={() => void saveDraft()}>{saveState === "saving" ? "正在保存…" : draftRecord ? "保存草稿" : "保存为草稿"}</button>
+          {kit && <details className="header-secondary-actions"><summary className="button-secondary">更多操作</summary><div>
+            <button className="button-secondary" type="button" onClick={() => setPdfExportOpen(true)}>导出 PDF</button>
+            <a className="button-secondary" href="/skills/v6-b1-revision" title="隔离失败样本的只读诊断与人工局部修订">隔离 B1 机制修订</a>
+          </div></details>}
+          {kit && !directAuthoringDraft && !workflowDraftForRun && <button className="button-secondary" disabled={!kit || busy || !hasEdits || hasInvalidEditor} onClick={() => void saveDraft()}>{saveState === "saving" ? "正在保存…" : draftRecord ? "保存草稿" : "保存为 SkillKit Draft"}</button>}
+          {(isStudioEmbedded || selectedCharacterId) && <a className="button-secondary combat-return-to-studio" href={selectedCharacterId && !selectedCharacterId.startsWith("combat_candidate_")
+            ? `/studio?canon_character=${encodeURIComponent(selectedCharacterId)}`
+            : "/studio"} onClick={handleReturnToStudio}>← 返回角色工作台</a>}
+          {!draftHasUnsavedChanges && !creativeBriefDirty && !busy && <small role="status">当前 Draft 没有未保存修改。</small>}
         </div>
       </header>
-      <nav className="tabs" aria-label="Combat V6 工作区">{([ ["generation", "生成"], ["review", "审核候选"], ["skill_editor", "技能编辑"] ] as const).map(([view, label]) => <button key={view} type="button" className="tab" aria-pressed={moduleRoute.view === view} data-testid={`combat-v6-view-${view}`} onClick={() => navigateModuleView(view)}>{label}</button>)}</nav>
-      <section className={`combat-current-task${productWorkflowRun ? " combat-workbench-next-action" : ""}`} aria-label={productWorkflowRun ? "工作台下一步" : "当前任务"} data-next-action={guidedAction.kind} data-status={generationActive || guidedProgress?.status === "RUNNING" ? "running" : authoringWorkflow && !authoringWorkflow.loading ? authoringWorkflow.needsNumeric || authoringWorkflow.validation?.status === "INCOMPLETE" ? "partial" : "ready" : productWorkflowRun ? "ready" : currentGenerationRun?.status === "FAILED" ? "partial" : "ready"}>
+      <nav className="combat-module-tabs" role="tablist" aria-label="Combat Designer 模块视图" data-testid="combat-module-tabs">
+        {COMBAT_DESIGNER_MODULE_TABS.map((tab) => <button
+          key={tab.id}
+          className="combat-module-tab"
+          type="button"
+          role="tab"
+          aria-selected={moduleRoute.view === tab.id}
+          data-view={tab.id}
+          onClick={() => navigateToModule(tab.id)}
+        >{tab.label}</button>)}
+        <p className="combat-module-boundary">先保存到角色 Draft；定稿、Runtime 验证和 Canon 发布仍需分别确认。</p>
+      </nav>
+      {persistedV6CandidateIsCurrentReview && persistedV6Candidate?.character_id === selectedCharacterId && <section className="context-notice" aria-label="已保存的 AI 候选" data-testid="persisted-v6-candidate">
+        <strong>{generationStatusUnconfirmed
+          ? "任务状态未确认"
+          : candidateUiState === "PENDING" ? "有一份待审核的 AI 技能方案" : candidateUiLabels[candidateUiState]}</strong>
+        <p>生成于 {new Date(persistedV6Candidate.created_at).toLocaleString("zh-CN")} · 同作品历史记录 {persistedV6Candidate.candidate_recovery?.history_count ?? 1} 份</p>
+        <p>{persistedV6Candidate.candidate_recovery?.draft_id ? "候选绑定到生成时的草稿修订" : "这是尚未绑定草稿的新角色候选"}</p>
+        {candidateSkillSummary.length > 0 && <p data-testid="persisted-v6-candidate-summary">
+          方案摘要：{candidateSkillSummary.join("、")} · {persistedV6Candidate.integrated_numeric_design?.initial.proposal.values.length ?? 0} 项初始数值 · {persistedV6Candidate.integrated_numeric_design?.initial.proposal.constellations.length ?? 0} 个命座提案
+        </p>}
+        {persistedV6Candidate.candidate_recovery?.stale_reasons.length ? <p role="alert">{persistedV6Candidate.candidate_recovery.stale_reasons.join("；")}。原方案保留，不能覆盖新修订。</p> : null}
+        <details className="combat-technical-context">
+          <summary>高级信息</summary>
+          <p>Provider / Model：{persistedV6Candidate.provider} / {persistedV6Candidate.model}</p>
+          <p>Run ID：{persistedV6Candidate.run_id}</p>
+          {persistedV6Candidate.candidate_recovery?.draft_id && <p>Draft ID：{persistedV6Candidate.candidate_recovery.draft_id} · revision {persistedV6Candidate.candidate_recovery.draft_revision}</p>}
+        </details>
+        {["PENDING", "STALE", "ACCEPTED"].includes(persistedV6Candidate.candidate_recovery?.status ?? "") && <button className="button-primary" type="button" onClick={() => {
+          sessionStorage.setItem(`combat-skillkit-generation:${selectedCharacterId}`, persistedV6Candidate.run_id);
+          sessionStorage.removeItem(`combat-skillkit-generation:${selectedCharacterId}:dismissed`);
+          activateV6Run(persistedV6Candidate.run_id);
+          setGenerationRun(persistedV6Candidate);
+          acceptGenerationRun(persistedV6Candidate, selectedCharacterId, baselineKit?.source_fingerprint ?? "", kitEditRevisionRef.current);
+          navigateToModule("review", {focus: null});
+        }}>{persistedV6Candidate.candidate_recovery?.status === "PENDING" ? "继续审核" : "查看原方案与审计"}</button>}
+      </section>}
+      {candidateDiscoveryError && <p className="combat-candidate-discovery-error" role="alert">{candidateDiscoveryError}</p>}
+      <section hidden={!legacyCombinedMode && moduleRoute.view !== "overview"} className={`combat-current-task${productWorkflowRun ? " combat-workbench-next-action" : ""}`} aria-label={productWorkflowRun ? "工作台下一步" : "当前任务"} data-next-action={guidedAction.kind} data-status={generationStatusUnconfirmed ? "unknown" : generationActive || guidedProgress?.status === "RUNNING" ? "running" : authoringWorkflow && !authoringWorkflow.loading ? authoringWorkflow.needsNumeric || authoringWorkflow.unresolvedMechanicSourceCount > 0 || (authoringWorkflow.validation?.issues.length ?? 0) > 0 || authoringWorkflow.validation?.status !== "PASSED" ? "partial" : "ready" : productWorkflowRun ? "ready" : currentGenerationRun?.status === "FAILED" ? "partial" : "ready"}>
         <div className="combat-current-task-heading">
           <div>
             <p className="section-label">{productWorkflowRun ? "工作台下一步" : "当前任务"}</p>
             <h2>{productWorkflowRun ? "按当前作品状态继续" : kit?.display_name ?? "角色创作"}</h2>
-            <p role="status">{currentWorkStatus}</p>
+            <p role="status" data-testid="current-work-status">{currentWorkStatus}</p>
           </div>
           <div className="combat-current-task-meta">
             <span>草稿：{saveStateLabel}</span>
-            <span>{authoringWorkflow && !authoringWorkflow.loading
+            <span data-testid="current-draft-work-status">{candidateOwnsDraftProgress
+              ? candidateDraftProgressLabel
+              : authoringWorkflow && !authoringWorkflow.loading
               ? authoringWorkflow.finalized
                 ? "作品已定稿"
                 : authoringWorkflow.missingSkills.length > 0
                   ? `待补全 ${authoringWorkflow.missingSkills.length} 项技能`
+                  : authoringWorkflow.unresolvedMechanicSourceCount > 0
+                    ? `待结构化审核 ${authoringWorkflow.unresolvedMechanicSourceCount} 个机制来源`
+                    : (authoringWorkflow.validation?.issues.length ?? 0) > 0
+                      ? `待处理 ${authoringWorkflow.validation?.issues.length ?? 0} 项校验问题`
                   : authoringWorkflow.needsConstellations
                     ? "六命座待设计"
-                    : authoringWorkflow.needsNumeric ? "数值待设计" : "设计已齐，可审核定稿"
-              : kit ? `${5 - missingSkillSlots.filter(({id}) => id !== "r").length}/5 个必需技能已生成` : "尚未选择草稿"}</span>
+                    : authoringWorkflow.needsNumeric ? "数值校准待处理" : authoringWorkflow.validation?.status === "PASSED" ? "通过当前校验 · 待人工审核" : "内容已填写 · 校验未通过"
+              : persistedV6CandidateIsCurrentReview && persistedV6Candidate?.candidate_recovery?.status === "PENDING" ? persistedV6Candidate.stop_after_stage === "skill_mechanics" ? "Stage B 技能机制待审核" : "完整 AI 技能方案待审核"
+                : kit ? `${5 - missingSkillSlots.filter(({id}) => id !== "r").length}/5 个必需技能已生成` : "尚未选择草稿"}</span>
           </div>
         </div>
         {currentTaskProgress && <div className="combat-current-task-progress" aria-label="生成进度">
           <span>{currentTaskProgress}</span>
           {guidedProgress && guidedProgress.completedSteps.length > 0
             ? <small>已保存：{guidedProgress.completedSteps.join("、")}</small>
-            : currentGenerationRun && currentGenerationProgress && <small>已完成：{currentGenerationProgress.completedLabels.join("、") || "正在准备"} · 当前：{currentGenerationProgress.currentLabel}</small>}
+            : currentGenerationRun && currentGenerationProgress && !generationStatusUnconfirmed && <small>已完成：{currentGenerationProgress.completedLabels.join("、") || "正在准备"} · 当前：{currentGenerationProgress.currentLabel}</small>}
           {guidedProgress && <small>下一步：{guidedProgress.nextStep}</small>}
           {!guidedProgress && generationActive && currentGenerationProgress && <small>下一步：{currentGenerationProgress.nextLabel}</small>}
         </div>}
         <div className="combat-current-task-actions">
-          {!sidebarOwnsInitialGeneration && !authoringRunUnavailable && <button className="button-primary" type="button" disabled={guidedAction.disabled} onClick={runNextGuidedAction}>{guidedAction.label}</button>}
+          {!sidebarOwnsInitialGeneration && !authoringRunUnavailable && <button className="button-primary" type="button" disabled={guidedAction.disabled || generationBlocked} onClick={runNextGuidedAction}>{generationStatusUnconfirmed ? "任务状态未确认" : guidedAction.label}</button>}
           {generationActive && <button className="button-secondary" type="button" disabled={currentGenerationRun?.cancel_requested} onClick={() => void cancelGeneration()}>{currentGenerationRun?.cancel_requested ? "已请求停止后续步骤" : "停止后续生成"}</button>}
           {guidedProgress?.status === "RUNNING" && <button className="button-secondary" type="button" disabled={guidedCancelSignal > 0} onClick={stopGuidedCompletion}>{guidedCancelSignal > 0 ? "当前步骤结束后停止" : "停止后续补全"}</button>}
-          {providerSettings && <span className="combat-current-provider">{providerSettings.provider} / {providerSettings.model}</span>}
+          {providerSettings && <span className="combat-current-provider">{(providerBudgetStatus?.provider ?? providerSettings.provider)} / {(providerBudgetStatus?.model ?? providerSettings.model)}</span>}
           {needsDesignBrief && !sidebarOwnsInitialGeneration && !providerReady && <a href="/studio/settings">检查模型配置</a>}
         </div>
         <p className="combat-current-task-guidance">{guidedAction.description}</p>
@@ -7913,44 +13407,127 @@ export function CombatDesigner() {
       </section>
       {error && <div className="combat-feedback combat-feedback-error notice error" role="alert">
         <span>{error}</span>
-        {draftLoadFailure && <button className="button-secondary" type="button" disabled={busy} onClick={retryDraftLoad}>重试加载草稿</button>}
+        {draftLoadFailure?.status === "failed" && moduleRoute.view !== "repair" && <button className="button-secondary" type="button" disabled={busy} onClick={retryDraftLoad}>重试加载草稿</button>}
+        {draftLoadFailure?.status === "failed" && selectedCharacterId && <button className="button-secondary" type="button" disabled={busy} onClick={() => {
+          replaceCombatContextQuery(selectedCharacterId, null);
+          setDraftLoadFailure(null);
+          setError(null);
+          setNotice("已返回当前角色；请从其已保存草稿列表重新选择。 ");
+        }}>返回当前角色的草稿列表</button>}
       </div>}
       {aiFailure && error === aiFailure.message && <CombatAiFailureDetails error={aiFailure} />}
-      {creativeBriefStorageUnavailable && <div className="combat-feedback" role="status">无法读取本机保存的设计要求；系统会尝试从已保存创作草稿恢复。</div>}
       {notice && <div className="combat-feedback" role="status">{notice}</div>}
       {hasInvalidEditor && <div className="combat-feedback combat-feedback-error notice error" role="alert">有结构内容格式错误。修正后才能保存草稿。</div>}
-      <div className={`combat-designer-layout${productWorkflowRun && authoritativeAuthoringDraftLoaded ? " combat-workbench-focused" : ""}`}>
-        <aside className="combat-designer-sidebar">
+      <div className={`combat-designer-layout${productWorkflowRun && authoritativeAuthoringDraftLoaded ? " combat-workbench-focused" : ""}${isStudioEmbedded && moduleRoute.view !== "brief" && moduleRoute.view !== "generation" ? " combat-designer-layout-full" : ""}`} data-module-view={moduleRoute.view}>
+        <aside className="combat-designer-sidebar" data-testid="combat-module-sidepanel">
           <section className="combat-library-panel" aria-label="角色与草稿">
             <p className="section-label">角色与草稿</p>
-            <label className="skill-field"><span>世界观角色</span><select aria-label="选择世界观角色" value={rosterItems.some((item) => item.character_id === selectedCharacterId) ? selectedCharacterId : ""} onChange={(event) => {
+            <label className="skill-field"><span>世界观角色</span><select aria-label="选择世界观角色" disabled={rosterLoadStatus === "loading" && rosterItems.length === 0} value={rosterItems.some((item) => item.character_id === selectedCharacterId) ? selectedCharacterId : ""} onChange={(event) => {
               const characterId = event.target.value;
               if (!characterId) return;
-              replaceAuthoringDraftQuery(null, characterId);
-              authoringDraftLoadRef.current = null;
-              setSelectedAuthoringDraftId("");
-              setDirectAuthoringDraft(null);
-              const staleSelection = missingRememberedDraftSelection(characterId, drafts, authoringDrafts);
-              setStaleRememberedDraft(staleSelection ? {characterId, selection: staleSelection} : null);
               void loadCharacter(characterId);
             }}><option value="">选择角色</option>{rosterItems.map((item) => <option key={item.character_id} value={item.character_id}>{item.display_name} · {professionLabels[item.combat_identity.combat_profession] ?? item.combat_identity.combat_profession}</option>)}</select></label>
-            <label className="skill-field"><span>已保存草稿</span><select id="combat-saved-draft-picker" aria-label="打开已保存的战斗设计草稿" value={selectedSavedDraftValue} onChange={(event) => {
-              const [kind, draftId] = event.target.value.split(":", 2);
-              if (kind === "authoring" && draftId) void openAuthoringDraft(draftId);
-              else if (kind === "skillkit" && draftId) void openDraft(draftId);
-            }}>
-              <option value="">{authoringDraftListStatus === "loading" ? "正在读取草稿…" : authoringDraftListError ? "草稿列表读取失败" : "选择草稿"}</option>
-              {skillKitDraftsForSelectedCharacter.map((item) => <option key={`skillkit:${item.draft_id}`} value={`skillkit:${item.draft_id}`}>{item.kit.display_name} · SkillKit · {item.review_state} · r{item.revision}</option>)}
-              {authoringDraftsForSelectedCharacter.map((item) => <option key={`authoring:${item.draft_id}`} value={`authoring:${item.draft_id}`}>{item.character_name || "未命名角色"} · 创作草稿 · r{item.revision}</option>)}
-            </select></label>
+            {rosterLoadStatus === "loading" && <p role="status">正在读取可用世界观角色…</p>}
+            {rosterLoadError && <div className="error-text" role="alert">
+              <p>世界观角色列表读取失败：{rosterLoadError}</p>
+              <button className="button-secondary" type="button" disabled={rosterLoadStatus === "loading"} onClick={() => void loadRoster()}>重试读取角色</button>
+              {rosterItems.length > 0 && <p>仍可使用上次成功加载的 {rosterItems.length} 个角色；当前选择不会自动切换。</p>}
+            </div>}
+            {rosterLoadStatus === "loaded" && rosterItems.length === 0 && <p role="status">当前没有可用于战斗设计的世界观角色。</p>}
+            {kit && selectedCharacterId && <div className="context-notice" role="status" data-testid="combat-selected-character" data-character-id={selectedCharacterId}>
+              <strong>当前角色：{kit.display_name}</strong>
+              <p>{professionLabels[kit.combat_identity.combat_profession] ?? kit.combat_identity.combat_profession} · {kit.combat_identity.element}</p>
+              <details>
+                <summary>技术信息</summary>
+                <div data-testid="combat-character-context" data-character-id={selectedCharacterId}>
+                  <span>角色 ID · {selectedCharacterId}</span>
+                  <span>{activeDraftId ? `Draft ${activeDraftId}` : "尚未建立工作 Draft"}</span>
+                  <span>{activeDraftRevision === null ? "尚无保存修订" : `revision ${activeDraftRevision}`}</span>
+                  {kit.source_fingerprint && <span>来源指纹 · {kit.source_fingerprint}</span>}
+                </div>
+              </details>
+            </div>}
+            {kit && selectedCharacterId && !selectedCharacterId.startsWith("combat_candidate_") && <button
+              className="button-secondary"
+              type="button"
+              data-testid="combat-redesign-existing-start"
+              disabled={busy || loading || generationActive}
+              onClick={() => navigateToModule("generation", {skill: null, focus: null, intent: "redesign_skills"})}
+            >重新设计技能组</button>}
+            <section className="combat-authoring-draft-manager" aria-label="当前角色的设计草稿">
+              <header><h2>设计方案</h2><span>{authoringDraftsForSelectedCharacter.length}</span></header>
+              {authoringDraftListStatus === "loading" && <p role="status">正在读取草稿…</p>}
+              {authoringDraftListError && <div className="error-text" role="alert">
+                <p>草稿列表读取失败：{authoringDraftListError}</p>
+                <button className="button-secondary" type="button" disabled={authoringDraftListStatus === "loading"} onClick={() => void retryDraftList()}>重试</button>
+              </div>}
+              {authoringDraftListStatus === "loaded" && authoringDraftsForSelectedCharacter.length === 0 && <p role="status">还没有保存的方案。可以创建空白草稿，或直接开始 AI 策划。</p>}
+              <div className="combat-authoring-draft-list" role="list" aria-label="已保存的设计方案" data-testid="authoring-draft-list">
+                {authoringDraftsForSelectedCharacter.map((item) => {
+                  const title = authoringDraftDisplayName(item, legacyAuthoringDraftNames);
+                  const selected = item.draft_id === directDraftForCharacter?.draft_id;
+                  const designContentLabel = item.design_content_status === "PLAN_SAVED"
+                    ? "策划方案已保存 · 尚未工程化"
+                    : item.design_content_status === "STRUCTURED" ? "结构化内容已录入" : "空白草稿";
+                  return <article key={item.draft_id} role="listitem" data-selected={selected}>
+                    <button
+                      className="combat-authoring-draft-option"
+                      type="button"
+                      aria-current={selected ? "page" : undefined}
+                      onClick={() => void openAuthoringDraft(item.draft_id)}
+                    >
+                      <strong>{title}</strong>
+                      <small>{designContentLabel} · {item.creative_status === "FINALIZED" ? "已定稿" : "策划草稿"} · 修订 {item.revision}</small>
+                    </button>
+                  </article>;
+                })}
+              </div>
+              <div className="combat-authoring-draft-actions" aria-label="草稿操作">
+                <button className="button-primary" type="button" disabled={!selectedCharacterId || busy || generationActive} onClick={() => void createBlankAuthoringDraft()}>新建空白草稿</button>
+                <button className="button-secondary" type="button" disabled={!directDraftForCharacter || busy || generationActive} onClick={() => void copyCurrentAuthoringDraft()}>复制草稿</button>
+                <button className="button-secondary" type="button" disabled={!directDraftForCharacter || busy || generationActive || savedAuthoringEditorDirty || creativeBriefDirty} onClick={() => {
+                  const current = directDraftForCharacter;
+                  if (!current) return;
+                  setAuthoringDraftNameInput(current.draft.display_name?.trim() || legacyAuthoringDraftNames[current.draft_id] || "");
+                  setRenamingAuthoringDraftId(current.draft_id);
+                }}>重命名</button>
+                <button className="button-danger" type="button" disabled={!directDraftForCharacter || busy || generationActive} onClick={() => void deleteCurrentAuthoringDraft()}>删除草稿</button>
+              </div>
+              {renamingAuthoringDraftId === directDraftForCharacter?.draft_id && <form className="combat-authoring-draft-rename" onSubmit={(event) => {
+                event.preventDefault();
+                void storeAuthoringDraftName(renamingAuthoringDraftId, authoringDraftNameInput).then((saved) => {
+                  if (saved) setRenamingAuthoringDraftId("");
+                });
+              }}>
+                <label className="skill-field"><span>方案名称</span><input autoFocus maxLength={80} value={authoringDraftNameInput} onChange={(event) => setAuthoringDraftNameInput(event.target.value)} /></label>
+                <div><button className="button-primary" type="submit">保存名称</button><button className="button-secondary" type="button" onClick={() => setRenamingAuthoringDraftId("")}>取消</button></div>
+              </form>}
+              {creativeBriefDirty && creativeBriefHasDraftTarget && <button className="button-secondary combat-draft-save-brief" type="button" disabled={busy || briefSaveState === "saving"} onClick={() => saveCreativeBrief(aiBrief)}>
+                {briefSaveState === "saving" ? "正在保存要求…" : "保存创作要求到当前草稿"}
+              </button>}
+                <small>设计内容与自定义名称都保存在 Studio。</small>
+            </section>
+            {skillKitDraftsForSelectedCharacter.length > 0 && <details className="combat-engineering-drafts" aria-label="工程化技能组草稿">
+              <summary>工程化 SkillKit 草稿（高级）</summary>
+              <label className="skill-field"><span>选择工程化草稿</span><select id="combat-saved-draft-picker" aria-label="打开已保存的工程化技能组草稿" value={selectedSavedDraftValue.startsWith("skillkit:") ? selectedSavedDraftValue : ""} onChange={(event) => {
+                const draftId = event.target.value.split(":", 2)[1];
+                if (draftId) void openDraft(draftId);
+              }}>
+                <option value="">选择已保存 SkillKit</option>
+                {skillKitDraftsForSelectedCharacter.map((item, index) => <option key={`skillkit:${item.draft_id}`} value={`skillkit:${item.draft_id}`}>
+                  {item.kit.display_name || "未命名技能组"} · {index + 1} · {skillKitReviewStateLabel(item.review_state)}
+                </option>)}
+              </select></label>
+            </details>}
             {authoringDraftListError && <div className="error-text" role="alert">
               <p>已保存草稿列表读取失败：{authoringDraftListError}</p>
               <button className="button-secondary" type="button" disabled={authoringDraftListStatus === "loading"} onClick={() => void retryDraftList()}>重试读取草稿列表</button>
               {kit?.source_world === "local_canon" && <p>当前显示的是正式 Canon 起始资料，不是已保存创作草稿。</p>}
             </div>}
-            {staleRememberedDraft?.characterId === selectedCharacterId && <p className="context-notice" role="status">
-              上次记住的{staleRememberedDraft.selection.kind === "authoring" ? "创作草稿" : "SkillKit 草稿"}不在当前角色的已保存列表中（{staleRememberedDraft.selection.draftId}）。选择记录已保留；请从上方列表选择，或检查后端连接。
-            </p>}
+            {staleRememberedDraft?.characterId === selectedCharacterId && <div className="context-notice" role="status">
+              <p>上次打开的草稿不在当前角色的已保存列表中。当前角色没有自动切换。</p>
+              <p>请从列表重新选择草稿，或检查服务连接。</p>
+            </div>}
             {authoringDraftListStatus === "loaded"
               && selectedCharacterId
               && !draftLoadFailure
@@ -7959,22 +13536,62 @@ export function CombatDesigner() {
               && authoringDraftsForSelectedCharacter.length === 0
               && <p role="status">该角色目前没有已保存设计草稿。</p>}
           </section>
-          <section className="combat-ai-card combat-creative-brief-card" aria-label="AI 创作工作台" hidden={moduleRoute.view !== "generation"}>
+          <section hidden={!legacyCombinedMode && moduleRoute.view !== "brief"} className="combat-ai-card combat-creative-brief-card" aria-label="AI 创作工作台">
             <header className="combat-ai-heading"><div><p className="section-label">AI 创作工作台</p><h2>角色战斗设计要求</h2></div></header>
-            <label className="combat-ai-brief-label"><span>告诉 AI 你希望如何设计</span><textarea id="combat-ai-brief" aria-label="角色战斗设计要求" rows={6} maxLength={12000} value={aiBrief} disabled={!kit || authoringRunUnavailable || generationActive || (busy && pendingAiScope === "all")} onChange={(event) => {
+            <label className="combat-ai-brief-label"><span>告诉 AI 你希望如何设计</span><textarea id="combat-ai-brief" aria-label="角色战斗设计要求" rows={6} maxLength={12000} value={aiBrief} disabled={!kit || generationActive || busy || Boolean(draftLoadFailure)} onChange={(event) => {
               const value = event.target.value;
               setAiBrief(value);
+              setBriefLengthError(null);
+              setBriefSaveState(value === savedCreativeBrief ? "saved" : "local");
               try {
                 if (selectedCharacterId) {
-                  window.localStorage.setItem(creativeBriefStorageKey(selectedCharacterId), value);
-                  window.dispatchEvent(new Event(CREATIVE_BRIEF_STORAGE_CHANGE_EVENT));
+                  const storageKey = activeCreativeBriefDraftId
+                    ? authoringDraftCreativeBriefStorageKey(selectedCharacterId, activeCreativeBriefDraftId)
+                    : creativeBriefStorageKey(selectedCharacterId);
+                  window.localStorage.setItem(storageKey, value);
                 }
+                setBriefStorageFailed(false);
               } catch {
-                setError("浏览器暂时无法保存这条设计要求；生成后仍会随创作任务保存。请保持页面打开直到任务接受。");
+                setBriefStorageFailed(true);
+                setBriefSaveState("failed");
+                setError("浏览器未能暂存这条设计要求；切换页面或刷新可能丢失，请检查本机存储权限。");
               }
-            }} onBlur={() => saveCreativeBriefOnBlur(aiBrief)} placeholder="描述你希望这个角色具备的战斗定位、强度、玩法、队伍配合和技能风格。AI 将结合现有角色档案及战斗规则进行设计。" />
+            }} onPaste={(event) => {
+              const pasted = event.clipboardData.getData("text");
+              const selectionLength = event.currentTarget.selectionEnd - event.currentTarget.selectionStart;
+              const nextLength = aiBrief.length - selectionLength + pasted.length;
+              if (nextLength > 12000) {
+                event.preventDefault();
+                const message = `设计要求最多 12000 字；本次粘贴会达到 ${nextLength} 字，已阻止粘贴。请缩短后再试。`;
+                setBriefLengthError(message);
+                return;
+              }
+              setBriefLengthError(null);
+            }} placeholder="描述你希望这个角色具备的战斗定位、强度、玩法、队伍配合和技能风格。AI 将结合现有角色档案及战斗规则进行设计。" />
             </label>
-            <small className="combat-creative-brief-help">支持长篇自然语言，可换行并滚动编辑。{aiBrief.length}/12000</small>
+            {creativeBriefHasUnsavedChanges && <p className="combat-creative-brief-unsaved" role="status" data-testid="combat-creative-brief-unsaved">有未保存的修改</p>}
+            <small className="combat-creative-brief-help">支持长篇自然语言，可换行并滚动编辑。剩余 {Math.max(0, 12000 - aiBrief.length)} 字（上限 12000）。</small>
+            {briefLengthError && <p className="error-text" role="alert">{briefLengthError}</p>}
+            <p className="combat-creative-brief-status" role="status" data-brief-state={briefSaveState}>
+              {briefStorageFailed
+                ? "本机暂存失败 · 尚未写入 Draft"
+                : creativeBriefDirty
+                  ? creativeBriefHasDraftTarget
+                    ? briefSaveState === "saving" ? "正在保存到 Authoring Draft…" : "本机暂存 · 尚未写入 Draft"
+                    : "本机暂存 · 生成后才会记录在 Generation Run 或 Draft"
+                  : creativeBriefHasDraftTarget
+                    ? `Authoring Draft r${authoringWorkflow?.draftRevision ?? directDraftForCharacter?.revision ?? "?"} 已保存`
+                    : currentGenerationRun ? "设计要求已记录在 Generation Run；尚未写入 Draft" : "设计要求尚未写入 Draft"}
+            </p>
+            <button className="button-secondary" type="button" disabled={!creativeBriefDirty || !creativeBriefHasDraftTarget || busy} onClick={() => saveCreativeBrief(aiBrief)}>
+              {briefSaveState === "saving" ? "正在保存设计要求…" : "保存设计要求到 Draft"}
+            </button>
+            {legacyCombinedMode && sidebarOwnsInitialGeneration
+              ? <button className="button-primary" type="button" disabled={guidedAction.disabled || !providerReady || busy || generationBlocked} onClick={runNextGuidedAction}>{generationStatusUnconfirmed ? "任务状态未确认" : guidedAction.label}</button>
+              : !legacyCombinedMode
+                ? <button className="button-primary" type="button" onClick={() => navigateToModule("generation")}>前往 AI 生成</button>
+                : null}
+            {!creativeBriefHasDraftTarget && <small>当前没有可写入的 Authoring Draft。设计要求已暂存在本机；开始 AI 生成后会随 Generation Run 记录。</small>}
             <div className="combat-provider-status" role="status" data-testid="combat-creative-brief-provider-status">
               <strong>当前模型</strong>
               <span>{providerSettingsError
@@ -7982,34 +13599,190 @@ export function CombatDesigner() {
                 : !providerSettings
                   ? "正在读取模型配置…"
                   : providerReady
-                    ? `${providerSettings.provider} / ${providerSettings.model}`
-                    : "未配置可用的真实模型"}</span>
+                    ? `${(providerBudgetStatus?.provider ?? providerSettings.provider)} / ${(providerBudgetStatus?.model ?? providerSettings.model)}`
+                    : "Provider 路由或预算守卫未就绪"}</span>
               <a href="/studio/settings">模型 / API 设置</a>
             </div>
-            <button className="button-secondary combat-ai-submit" type="button" data-testid="combat-v6-start" disabled={!directAuthoringDraft || !providerReady || v6WritesDisabled || !directAuthoringDraft?.draft.creative_brief?.trim()} onClick={() => void startV6CandidateGeneration()}>启动 V6 联合候选</button>
-            {showCreativeGenerationAction && <button className="button-primary combat-ai-submit" type="button" disabled={!aiBrief.trim() || busy || generationActive || !providerReady} onClick={() => void requestAiDesign("all", false, true)}>
-              {currentGenerationRun ? "按新要求重新生成技能" : "AI 生成技能"}
-            </button>}
-            {authoringRunUnavailable && <p role="status">已按稳定草稿 ID 恢复作品。关联任务记录不可用；可手动编辑并保存本草稿，系统不会另建任务或草稿。</p>}
-            <p className="combat-creative-brief-status" role="status">{directAuthoringDraft
-              ? `当前打开原创作草稿 · 修订 ${authoringWorkflow && !authoringWorkflow.loading ? authoringWorkflow.draftRevision ?? directAuthoringDraft.revision : directAuthoringDraft.revision}`
-              : generationActive
-              ? `正在生成：${generationStageLabel(currentGenerationRun?.current_stage ?? "core_concept")}`
-              : authoringWorkflow && currentGenerationRun && authoringWorkflow.runId === currentGenerationRun.run_id && authoringWorkflow.hasDraft
-                ? `创作草稿已自动保存 · 修订 ${authoringWorkflow.draftRevision ?? "未知"}`
-                : currentGenerationRun
-                  ? "当前设计已保存；修改要求后可生成新的技能提案。"
-                  : "首次生成将创建并自动保存该角色的 Authoring Draft。"}</p>
-            {!providerReady && <small className="error-text">{providerSettingsError ?? (providerSettings ? "没有可用的模型配置；请先完成模型设置。" : "正在读取模型配置；配置确认前不能生成。")}</small>}
+            {authoringRunUnavailable && <p role="status">已恢复已保存作品。关联任务记录不可用；可手动编辑并保存本草稿，系统不会另建任务或草稿。</p>}
+            {!providerReady && <small className="error-text">{providerReadinessMessage ?? (providerSettings ? "模型或 Provider 预算保护未就绪。" : "正在读取模型配置；配置确认前不能生成。")}</small>}
           </section>
-          {!authoringRunUnavailable && !productWorkflowRun && hasAnyDefinedKitSkill && <details className="combat-ai-card combat-ai-advanced" id="combat-ai-creation" aria-label="高级 AI 操作" hidden={moduleRoute.view !== "generation"}>
-            <summary>高级 AI 操作</summary>
+          {moduleRoute.view === "generation" && <section className="combat-ai-card combat-generation-start-card" aria-label="AI 生成任务">
+            <header className="combat-ai-heading"><div><p className="section-label">Generation Layer · 现有生成流程</p><h2>AI 生成</h2></div></header>
+            {moduleRoute.intent === "redesign_skills" && <aside className="context-notice" role="status" aria-label="技能重新设计" data-testid="legacy-skill-redesign-intent">
+              <strong>重新设计当前角色技能</strong>
+              <p>角色 {selectedCharacterId} · Draft {activeDraftId ?? "尚未建立"}</p>
+              <p>当前作品和 Draft 保持选中。进入此页面不会创建新 Draft 或调用模型；只有你随后明确启动并确认生成，才会提交新候选。</p>
+            </aside>}
+            <p>本次要求：{aiBrief.trim() || "尚未填写设计要求"}</p>
+            <div className="combat-provider-status" role="status">
+              <strong>当前模型</strong>
+              <span>{providerSettingsError ? providerSettingsError : providerSettings ? `${(providerBudgetStatus?.provider ?? providerSettings.provider)} / ${(providerBudgetStatus?.model ?? providerSettings.model)}` : "正在读取模型配置…"}</span>
+              <a href="/studio/settings">模型 / API 设置</a>
+            </div>
+            <section className="combat-provider-budget" aria-label="本次生成预算" data-testid="combat-provider-budget">
+              <h3>Provider 传输预算</h3>
+              <p>Provider {providerBudgetStatus?.provider ?? "deepseek_official"} / Model {providerBudgetStatus?.model ?? "deepseek-flash"}</p>
+              <p>新 Run 最多 6 次传输尝试，Stage B 自动 Repair 最多 1 次并计入上限；单次逻辑请求最多 3 次尝试。SDK 自动重试关闭，应用重试共用同一预算。</p>
+              <p>新 Run 当前额度：逻辑调用 0 次，已预留 0 / {providerBudgetStatus?.max_transport_attempts ?? 6} 次，剩余 {providerBudgetStatus?.max_transport_attempts ?? 6} 次；已进入传输 0 次，收到响应 0 次，状态未知 0 次。</p>
+              <p>Stage A 输出上限 3,072 tokens；Stage B 机制、初始数值与 Stage C 各 8,192 tokens。</p>
+              <p>费用未知。输出 Token 上限不是总 Token 或金额上限；输入、重试和部分失败请求也可能产生费用。</p>
+              {!providerReady && <p role="status">{providerReadinessMessage ?? "预算保护尚未通过，生成入口已关闭。"}</p>}
+            </section>
+            {currentDesignFirstRun && <section className="combat-ai-card" aria-label="Design-first 策划方案审核" data-testid="legacy-design-first-review">
+              <header className="combat-ai-heading">
+                <div><p className="section-label">Design-first · 创意设计层</p><h2>完整技能策划方案</h2></div>
+                <span className="combat-status-pill" data-status={designFirstReviewStatus === "CONFIRMED" ? "complete" : "pending"}>{designFirstStatusLabel}</span>
+              </header>
+              <p>Run {currentDesignFirstRun.run_id} · Stage A 来源 {String(currentDesignFirstProposal?.source_stage_a_run_id ?? currentDesignFirstRun.run_id)} · {currentDesignFirstRun.provider} / {currentDesignFirstRun.model}</p>
+              <p>完整 Markdown 保存在 Generation Run。用户审核前不改 Draft；即使采纳也只保存策划文本，Typed 机制、Runtime 编译/验证和 Canon 发布仍是后续独立步骤。</p>
+              {currentDesignFirstRun.core_proposal && <details>
+                <summary>查看本次使用的 Stage A 核心玩法</summary>
+                <pre>{JSON.stringify(currentDesignFirstRun.core_proposal, null, 2)}</pre>
+              </details>}
+              {generationActive && <button
+                className="button-secondary"
+                type="button"
+                disabled={busy}
+                onClick={() => void cancelGeneration()}
+              >停止后续策划生成</button>}
+              {typeof currentDesignFirstProposal?.body === "string" && <>
+                <label className="skill-field">
+                  <span>完整技能策划方案（Markdown，可审核和修改）</span>
+                  <textarea
+                    aria-label="完整技能策划方案（Markdown）"
+                    data-testid="legacy-design-first-markdown"
+                    rows={26}
+                    value={designFirstMarkdown}
+                    readOnly={designFirstReviewStatus !== "PENDING_REVIEW"}
+                    onChange={(event) => setDesignFirstMarkdown(event.target.value)}
+                  />
+                </label>
+                {designFirstReviewStatus === "PENDING_REVIEW" && <>
+                  <p role="note">请人工核对资源消费、状态与时序、空间落点、Support 协同和成长规则。程序不会替你修正或删减方案。</p>
+                  <label className="skill-field">
+                    <span>拒绝原因（可选；作为此角色后续创作参考）</span>
+                    <textarea
+                      aria-label="拒绝策划方案的反馈"
+                      data-testid="legacy-design-first-rejection-feedback"
+                      rows={3}
+                      maxLength={2000}
+                      value={designFirstRejectionFeedback}
+                      onChange={(event) => setDesignFirstRejectionFeedback(event.target.value)}
+                    />
+                  </label>
+                  {directDraftForCharacter?.character_id === currentDesignFirstRun.character_id
+                    ? <p role="status">采纳目标：现有 Authoring Draft {directDraftForCharacter.draft_id} · revision {directDraftForCharacter.revision}。保存采用 revision 检查，不会创建新 Draft。</p>
+                    : <p role="status">当前没有这名角色的 Authoring Draft。方案仍可完整查看、编辑或拒绝；采纳按钮会保持禁用，不会自动创建草稿。</p>}
+                  {!designFirstSourceVersionMatches && <p role="alert">当前角色来源版本与该 Run 不一致；历史方案只读，不能写入草稿。</p>}
+                  {currentDesignFirstRun.input_authoring_draft && !designFirstDraftBindingMatches && <p role="alert">本次 Run 绑定的是另一份 Draft 或旧 revision。请恢复来源 Draft 修订后审核；当前页面不会把方案写到其他 Draft。</p>}
+                  {!currentDesignFirstRun.input_authoring_draft && <p role="status">该 Run 未记录来源 Draft。保存到当前草稿前会要求确认目标角色和 revision；来源不会被伪造。</p>}
+                  <div className="combat-ai-actions">
+                    <button
+                      className="button-primary"
+                      type="button"
+                      disabled={!designFirstCanSaveToCurrentDraft || busy}
+                      onClick={() => void reviewDesignFirstProposal("accept")}
+                    >采纳并保存到当前 Draft</button>
+                    <button
+                      className="button-secondary"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void reviewDesignFirstProposal("reject")}
+                    >拒绝方案</button>
+                  </div>
+                </>}
+              </>}
+              {!currentDesignFirstRun.skill_proposal && <p role="status">Stage A 与策划生成正在运行；只有完整文本返回后才会出现审核操作。</p>}
+              {designFirstReviewStatus === "CONFIRMED" && <p role="status">已确认并保存到 Draft。此策划文稿仍未映射为 Typed SkillKit，也未编译或验证 Runtime。</p>}
+              {designFirstReviewStatus === "REJECTED" && <p role="status">已拒绝。原始模型文本与来源 Stage A 仍保留在 Run 审计中，Draft 未修改。</p>}
+            </section>}
+            <section className="combat-ai-card" aria-label="Design-first 生成入口" data-testid="legacy-design-first-start">
+              <header className="combat-ai-heading"><div><p className="section-label">Design-first · 先完成策划方案</p><h2>生成完整中文技能设计</h2></div></header>
+              <p>基于当前角色、Brief、项目规则和 Stage A 构思生成完整技能策划。可留空以生成新的 Stage A；如需复用已有 Stage A，请明确填写已结束 V6 Run ID。</p>
+              <label className="skill-field">
+                <span>可选：复用已有 Stage A Run ID</span>
+                <input
+                  aria-label="可选：复用已有 Stage A Run ID"
+                  value={designFirstSourceRunId}
+                  disabled={busy || generationActive}
+                  onChange={(event) => setDesignFirstSourceRunId(event.target.value)}
+                />
+              </label>
+              <small>复用时服务端仍会核对角色、Brief、Canon/角色指纹、Draft 快照和 Provider/Model；不转移来源 Run 的预算。填写不匹配的来源会在模型调用前拒绝。</small>
+              <button
+                className="button-primary"
+                type="button"
+                data-testid="legacy-design-first-generate"
+                disabled={!kit || !aiBrief.trim() || !providerReady || busy || generationBlocked || generationActive}
+                onClick={() => void requestDesignFirst()}
+              >{busy ? "Design-first 处理中…" : "生成完整策划方案（Design-first）"}</button>
+              <p>每阶段最多一次 Provider 请求，无自动 Repair、网络重试、Typed 编译或 Runtime 校验。只有你明确采纳时，才会把完整策划文本追加到当前 Authoring Draft；Draft、Canon 和现有技能不会因进入页面或生成而被改写。</p>
+            </section>
+            <button className="button-primary" type="button" disabled={guidedAction.disabled || !providerReady || busy || generationBlocked} onClick={runNextGuidedAction}>
+              {generationStatusUnconfirmed ? "任务状态未确认" : guidedAction.label}
+            </button>
+            {activeCreativeBriefDraftId && creativeBriefHasDraftTarget && <section className="combat-generation-bound-draft" aria-label="基于当前作品生成 V6 候选" data-testid="v6-bound-draft-generation">
+              <p>为当前 Authoring Draft 创建独立的 V6 完整候选。提交前会重新读取 Draft 身份与 revision；候选只保存在 Generation Run，审核采纳前不会改写作品。</p>
+              <button
+                className="button-secondary"
+                type="button"
+                disabled={Boolean(v6BoundDraftGenerationDisabledReason)}
+                onClick={() => void requestAiDesign("all", false, true)}
+              >为当前 Draft 生成 V6 完整候选</button>
+              <small role="status">{v6BoundDraftGenerationDisabledReason ?? `将绑定 ${activeCreativeBriefDraftId} 的当前修订。候选不会自动写回 Draft。`}</small>
+              <fieldset aria-label="历史草稿 AI 补全范围" data-testid="v6-authoring-bridge-scope-picker">
+                <legend>本次审核范围 · 已按 Draft 缺口推荐，可取消勾选</legend>
+                {SLOTS.map((slot) => <label key={slot.id}>
+                  <input type="checkbox" aria-label={`允许 AI 补全 ${slot.label}`} checked={authoringBridgeSlots.includes(slot.id)} onChange={(event) => {
+                    setAuthoringBridgeSlots((current) => event.target.checked
+                      ? [...current, slot.id]
+                      : current.filter((item) => item !== slot.id));
+                  }} />{slot.label}
+                </label>)}
+              </fieldset>
+              {directDraftForCharacter && <section className="combat-bridge-scope-plan" aria-label="V6 补全范围计划" data-testid="v6-authoring-bridge-plan">
+                <h3>本次计划</h3>
+                <p>待审核技能：{authoringBridgeSlots.length
+                  ? authoringBridgeSlots.map((slotId) => SLOTS.find((slot) => slot.id === slotId)?.label ?? slotId).join("、")
+                  : "尚未选择"}。</p>
+                <p>待设计数值：{bridgeNumericGaps.length > 0
+                  ? bridgeNumericGaps.map((target) => {
+                    const owner = SLOTS.find((slot) => slot.id === target.skill_slot)?.label
+                      ?? target.constellation_id
+                      ?? "共享机制";
+                    return `${owner} · ${numericTargetReadableLabel(target, directDraftForCharacter.draft)}`;
+                  }).join("；")
+                  : "当前目录没有缺失数值目标"}。</p>
+                {bridgeDependencyNotes.length > 0 && <div aria-label="已识别的共享依赖"><strong>已识别依赖</strong><ul>
+                  {bridgeDependencyNotes.map((note) => <li key={note}>{note}</li>)}
+                </ul></div>}
+                <p>V6 仍按完整技能组 Schema 生成；勾选范围只限制本次可采纳技能和数值。无法证明安全的组合会在审核预览中阻断并建议扩大范围。</p>
+              </section>}
+              <p>已有证据先走无费用恢复；缺少机制或新数值依据时才授权 AI。生成以当前 Draft 为上下文，并沿用现有 V6 Typed IR、Numeric Target、依赖校验与 CAS。自动推荐只设置审核范围，不会自动采纳或修改 Draft。</p>
+              <button
+                className="button-primary"
+                type="button"
+                disabled={Boolean(v6BoundDraftGenerationDisabledReason) || authoringBridgeSlots.length === 0}
+                onClick={() => void requestAiDesign("all", false, true, authoringBridgeSlots)}
+              >让 AI 补全缺失的机制和数值</button>
+              <small role="status">
+                {v6BoundDraftGenerationDisabledReason
+                  ?? (authoringBridgeSlots.length === 0
+                    ? "至少选择一个审核范围。提交前会显示当前 Provider、模型和最多 6 次 Provider 传输尝试，并要求你确认后才会调用。"
+                    : `本次候选允许审核：${authoringBridgeSlots.map((slotId) => SLOTS.find((slot) => slot.id === slotId)?.label ?? slotId).join("、")}；有可验证 Stage A 时会复用。最多 6 次 Provider 传输尝试，自动 Repair 和传输重试共用该额度；确认后启动，候选审核并保存前不修改 Draft。`)}
+              </small>
+            </section>}
+            <button className="button-secondary" type="button" onClick={() => navigateToModule("brief")}>返回修改设计要求</button>
+            <p className="combat-module-boundary-note">生成使用既有 Stage A/B/C、Provider 授权与调用预算。结果先留在 Generation Run；审核前不写入 Draft，更不会写入 Canon。</p>
+          </section>}
+          {!authoringRunUnavailable && !productWorkflowRun && hasAnyDefinedKitSkill && <details hidden={!legacyCombinedMode && moduleRoute.view !== "logic"} className="combat-ai-card combat-ai-advanced" id="combat-ai-creation" aria-label="工程化功能 · Typed / Runtime">
+            <summary>工程化功能 · Typed 机制与 Runtime</summary>
             <div className="combat-ai-advanced-body">
             <header className="combat-ai-heading"><div><p className="section-label">高级入口</p><h2>局部修改与完整重提案</h2></div></header>
             <div className="combat-ai-mode-switch" role="group" aria-label="AI 创作方式">
-              <button type="button" aria-pressed={aiMode === "full"} onClick={() => {setAiMode("full"); setAiScope("all");}}>生成技能初稿</button>
+              <button type="button" aria-pressed={aiMode === "full"} onClick={() => {setAiMode("full"); setAiScope("all");}}>完整技能组</button>
               <button type="button" aria-pressed={aiMode === "continue"} onClick={() => setAiMode("continue")}>继续补全</button>
-              <button type="button" aria-pressed={aiMode === "scoped"} onClick={() => {setAiMode("scoped"); if (aiScope === "all") setAiScope(`skills.${selectedActiveSkill}`);}}>局部修改</button>
+              <button type="button" aria-pressed={aiMode === "scoped"} onClick={() => {setAiMode("scoped"); if (aiScope === "all") setAiScope(`skills.${activeSkill}`);}}>局部修改</button>
             </div>
             {aiMode === "continue" && <p className="combat-ai-hint">只补全待设计内容；现有技能和已配置的 R 不会作为缺失项。</p>}
             {aiMode === "continue" && missingSkillSlots.length === 0 && <p className="combat-ai-empty">没有待补全技能。R 未配置属于合法状态。</p>}
@@ -8020,8 +13793,8 @@ export function CombatDesigner() {
                 : !providerSettings
                   ? "正在读取模型配置…"
                   : providerReady
-                    ? `${providerSettings.provider} / ${providerSettings.model}`
-                    : "未配置可用的真实模型"}</span>
+                    ? `${(providerBudgetStatus?.provider ?? providerSettings.provider)} / ${(providerBudgetStatus?.model ?? providerSettings.model)}`
+                    : "Provider 路由或预算守卫未就绪"}</span>
               <a href="/studio/settings">模型 / API 设置</a>
             </div>
             <label className="skill-field combat-ai-scope-field"><span>{aiMode === "continue" ? "待补全内容" : "AI 修改范围"}</span><select aria-label="AI 修改范围" value={aiMode === "continue" ? selectedContinueScope : aiScope} disabled={aiMode === "continue" && missingSkillSlots.length === 0} onChange={(event) => {
@@ -8043,86 +13816,500 @@ export function CombatDesigner() {
                   <option value="team_synergy">队伍协同</option>
                 </>}
             </select></label>
-            <button className="button-secondary combat-ai-submit" disabled={!kit || !aiBrief.trim() || busy || generationActive || !providerReady || (aiMode === "continue" && missingSkillSlots.length === 0)} onClick={() => void requestAiDesign(undefined, false, aiMode === "full")}>
-              {busy ? "AI 处理中…" : aiMode === "full" ? "生成技能初稿" : aiMode === "continue" ? `补全${scopeLabel(requestedAiScope)}` : `修改${scopeLabel(requestedAiScope)}`}
+            <button className="button-secondary combat-ai-submit" disabled={!kit || !aiBrief.trim() || busy || generationBlocked || !providerReady || (aiMode === "continue" && missingSkillSlots.length === 0)} onClick={() => void requestAiDesign(undefined, false, false)}>
+              {busy ? "AI 处理中…" : aiMode === "full" ? "生成完整技能组" : aiMode === "continue" ? `补全${scopeLabel(requestedAiScope)}` : `修改${scopeLabel(requestedAiScope)}`}
             </button>
-            {!providerReady && <small className="error-text">{providerSettingsError ?? (providerSettings ? "没有可用的真实模型配置；请先完成模型设置。系统不会改用 Mock。" : "正在读取模型配置；配置确认前不能生成。")}</small>}
+            {!aiBrief.trim() && <small role="status">先填写角色战斗设计要求，才能请求 AI 提案。</small>}
+            {aiMode === "continue" && missingSkillSlots.length === 0 && <small role="status">当前没有待补全的必需技能；R 技能可合法保持未配置。</small>}
+            {generationStatusUnconfirmed && <small role="status">任务状态未确认；系统不会自动重试。核对服务端任务记录前，暂不允许发起新的模型调用。</small>}
+            {(busy || generationActive) && !generationStatusUnconfirmed && <small role="status">当前任务正在执行；请等待完成或停止后续步骤，再提交新的 AI 操作。</small>}
+            {!providerReady && <small className="error-text">{providerReadinessMessage ?? (providerSettings ? "模型路由或传输预算保护未就绪；生成入口保持禁用。" : "正在读取模型配置；配置确认前不能生成。")}</small>}
             <details className="combat-ai-cost-details"><summary>模型调用与费用说明</summary>
               {aiMode === "full"
-                ? <p>技能初稿最多 4 次模型调用：核心玩法与技能各一次提案及一次有界纠错。命座与数值会在后续分别授权。</p>
+                ? <p>V6 完整候选最多 6 次 Provider 传输尝试，Stage A/B/C、最多一次 Stage B 自动 Repair 和所有传输重试共用该预算。SDK 自动重试关闭，单次逻辑请求最多 3 次传输尝试。Stage A 输出上限 3,072 tokens，其余生成阶段各 8,192 tokens。输出上限不限制总输入 Token 或金额，重试与部分失败请求也可能计费，实际费用未知。</p>
                 : <p>单项技能最多 2 次调用（提案及一次有界自动纠错）；其他局部范围最多 1 次。实际费用按 Provider 用量结算。</p>}
-              <p>提案只会在你接受后应用；局部提案仅更新所选范围。保存草稿不会写入正式世界观。</p>
+              <p>V6 每次 Run 的已预留、已发起、已确认响应和状态未知尝试会分别审计；恢复任务继续沿用原额度。V6 完整候选保存在生成任务中；本阶段不会自动写入当前作品。局部提案只会在你接受后应用，保存草稿不会写入正式世界观。</p>
               {aiResult?.provider_audit && <p>最近调用：{aiResult.provider_audit.provider} / {aiResult.provider_audit.model} · {aiResult.provider_audit.usage?.total_tokens ?? "用量未知"} tokens</p>}
             </details>
             </div>
           </details>}
         </aside>
-        <section className="combat-designer-main">
-          {!kit && !directAuthoringDraft ? <div className="empty-state"><strong>{loading ? "正在读取角色与草稿…" : "选择一个角色或新建草稿"}</strong></div> : <>
-            <div hidden={moduleRoute.view !== "skill_editor"} data-testid="combat-v6-authoring-editor-workspace">
-            {productWorkflowRun && currentGenerationRun && <AuthoringDraftPanel
+        <section className="combat-designer-main" data-testid="combat-module-content">
+          {!legacyCombinedMode && !currentDesignFirstRun && matchingPendingDesignFirstHistory.length > 0 && <aside className="combat-module-review-status" role="status" data-testid="pending-design-first-history-entry">
+            <div>
+              <p className="section-label">Design-first · 待审核恢复</p>
+              <p>{matchingPendingDesignFirstHistory.length === 1
+                ? "发现一份与当前角色和 Draft 匹配的待审核策划方案。"
+                : `发现 ${matchingPendingDesignFirstHistory.length} 份与当前角色和 Draft 匹配的待审核策划方案；请选择要查看的一份。`}</p>
+            </div>
+            <div className="combat-module-review-status-actions">
+              <button className="button-primary" type="button" onClick={() => navigateToModule("review", {focus: null})}>
+                {matchingPendingDesignFirstHistory.length === 1 ? "查看待审核方案" : "选择待审核方案"}
+              </button>
+            </div>
+          </aside>}
+          {directAuthoringDraft && ["logic", "simulation", "evaluation"].includes(moduleRoute.view) && <section className="combat-module-review-status" aria-label="工程化功能前置条件">
+            <div>
+              <p className="section-label">机制工程化状态</p>
+              <h2>{moduleRoute.view === "logic" ? "机制逻辑图" : moduleRoute.view === "simulation" ? "配队推演" : "设计评估"}</h2>
+              <p>当前作品是策划层 Authoring Draft。策划文本、资源关系和成长设想仍保存在草稿中；此页面不会把它们伪装成 Runtime 事件图、队伍模拟或编译评估结果。</p>
+              <p>开始工程化前置条件：技能机制完成结构化映射并通过现有 Typed、Support、Canon 和 Runtime 校验。当前草稿状态：{directAuthoringDraft.mechanism_status} · Runtime {runtimeStatusLabel(directAuthoringDraft.runtime_status ?? "NOT_COMPILED")}。</p>
+            </div>
+            <div className="combat-module-review-status-actions">
+              <button className="button-primary" type="button" onClick={() => navigateToModule("skill_editor", {skill: activeSkill, focus: null})}>返回技能编辑</button>
+              <button className="button-secondary" type="button" onClick={() => navigateToModule("review", {focus: null})}>查看策划方案</button>
+            </div>
+          </section>}
+          {!legacyCombinedMode && moduleRoute.view === "generation" && <DesignFirstGenerationWorkspace
+            characterName={kit?.display_name ?? directAuthoringDraft?.draft.character_name ?? "当前角色"}
+            draftName={directDraftForCharacter
+              ? directDraftForCharacter.draft.display_name?.trim()
+                || legacyAuthoringDraftNames[directDraftForCharacter.draft_id]
+                || directDraftForCharacter.draft.skills.basic_attack?.name
+                || `${directDraftForCharacter.draft.character_name || "角色"} · 方案`
+              : null}
+            intent={moduleRoute.intent}
+            brief={aiBrief}
+            onBriefChange={(value) => {
+              setAiBrief(value);
+              setBriefLengthError(null);
+              setBriefSaveState(value === savedCreativeBrief ? "saved" : "local");
+              try {
+                if (selectedCharacterId) {
+                  const storageKey = activeCreativeBriefDraftId
+                    ? authoringDraftCreativeBriefStorageKey(selectedCharacterId, activeCreativeBriefDraftId)
+                    : creativeBriefStorageKey(selectedCharacterId);
+                  window.localStorage.setItem(storageKey, value);
+                }
+                setBriefStorageFailed(false);
+              } catch {
+                setBriefStorageFailed(true);
+                setBriefSaveState("failed");
+                setError("浏览器暂存创作要求失败；请检查本机存储权限。 ");
+              }
+            }}
+            briefDirty={creativeBriefDirty}
+            hasDraftTarget={creativeBriefHasDraftTarget}
+            onSaveBrief={(value) => saveCreativeBrief(value)}
+            history={designFirstHistory}
+            historyStatus={designFirstHistoryStatus}
+            sourceRunId={designFirstSourceRunId}
+            onSourceRunChange={setDesignFirstSourceRunId}
+            onGenerate={() => void requestDesignFirst()}
+            briefDisabled={!kit || generationActive || busy || Boolean(draftLoadFailure)}
+            saveDisabled={busy}
+            sourceDisabled={busy || generationActive}
+            submitDisabled={!kit || !aiBrief.trim() || !providerReady || busy || generationBlocked || generationActive}
+            generating={busy}
+            provider={providerSettings?.provider ?? "读取中"}
+            model={providerSettings?.model ?? "读取中"}
+          />}
+          {!legacyCombinedMode && moduleRoute.view === "review" && <DesignFirstReviewWorkspace
+            history={designFirstHistory}
+            historyStatus={designFirstHistoryStatus}
+            pendingCount={matchingPendingDesignFirstHistory.length}
+            showHistoryPicker={Boolean(kit)}
+            selectedRunId={currentDesignFirstRun?.run_id ?? ""}
+            onLoadRun={(runId) => void loadHistoricalDesignFirstRun(runId)}
+            run={currentDesignFirstRun}
+            proposalMarkdown={typeof currentDesignFirstProposal?.body === "string" ? currentDesignFirstProposal.body : null}
+            stageASourceRunId={currentDesignFirstRun
+              ? String(currentDesignFirstProposal?.source_stage_a_run_id ?? currentDesignFirstRun.run_id)
+              : null}
+            characterName={kit?.display_name ?? currentDesignFirstRun?.character_id ?? selectedCharacterId ?? "当前角色"}
+            statusLabel={designFirstStatusLabel ?? "策划方案"}
+            reviewStatus={designFirstReviewStatus}
+            draftBindingMatches={designFirstDraftBindingMatches}
+            sourceVersionMatches={designFirstSourceVersionMatches}
+            busy={busy}
+            generationActive={generationActive}
+            onCancel={() => void cancelGeneration()}
+            sourceMode={designFirstSourceMode}
+            onSourceModeChange={setDesignFirstSourceMode}
+            markdown={designFirstMarkdown}
+            onMarkdownChange={(value) => {
+              setDesignFirstMarkdown(value);
+              if (!currentDesignFirstRun) return;
+              try {
+                window.localStorage.setItem(designFirstEditStorageKey(currentDesignFirstRun.run_id), value);
+              } catch {
+                setError("方案编辑内容无法暂存在本机；当前页面内容仍保留，请保存到 Draft 前避免刷新。 ");
+              }
+            }}
+            rejectionFeedback={designFirstRejectionFeedback}
+            onRejectionFeedbackChange={setDesignFirstRejectionFeedback}
+            currentDraftLabel={directDraftForCharacter
+              ? directDraftForCharacter.draft.display_name
+                || legacyAuthoringDraftNames[directDraftForCharacter.draft_id]
+                || "当前设计草稿"
+              : null}
+            canSaveToCurrentDraft={designFirstCanSaveToCurrentDraft}
+            canSaveAsNew={designFirstCanSaveAsNew}
+            onReview={(action, saveAsNew) => void reviewDesignFirstProposal(action, saveAsNew)}
+            rejectedFeedback={rejectedDesignFirstFeedback}
+          />}
+          {!legacyCombinedMode && moduleRoute.view === "overview" && (kit || directAuthoringDraft) && <section className="combat-module-overview" aria-label="战斗设计总览" data-testid="combat-module-overview">
+            <header className="combat-module-section-heading">
+              <div>
+                <p className="section-label">Intent · Design · Generation · Evaluation</p>
+                <h2>{directAuthoringDraft?.draft.character_name || kit?.display_name || "角色战斗设计"}</h2>
+                <p>当前工作始终绑定角色 {selectedCharacterId || "尚未选择"} 与同一份 Authoring Draft。AI 候选需审核后才会保存，Canon 发布另行确认。</p>
+              </div>
+              <span className="combat-status-pill" data-status={visibleDraftValidation?.status === "PASSED" ? "complete" : "pending"}>
+                {directDraftForCharacter && Object.keys(directDraftForCharacter.draft.skills).length === 0
+                  ? directDraftForCharacter.draft.design_first_plan
+                    ? "策划方案已保存 · 结构化技能尚未录入"
+                    : "空白草稿 · 尚未开始设计"
+                  : visibleDraftValidation ? visibleDraftValidation.status === "PASSED" ? "当前 Draft 已通过校验" : `待处理 ${visibleDraftValidation.issues.length} 项` : "等待当前草稿校验"}
+              </span>
+            </header>
+            <div className="combat-module-overview-meta">
+              <span>当前作品 · {directAuthoringDraft?.draft.character_name ?? kit?.display_name ?? "尚未选择角色"}</span>
+              <span>修订 · {activeDraftRevision ?? "未保存"}</span>
+              <span>保存状态 · {saveStateLabel}</span>
+              <span data-testid="overview-ai-candidate-state">{matchingPendingDesignFirstHistory.length > 0
+                ? `策划方案 · ${matchingPendingDesignFirstHistory.length} 份待审核`
+                : currentDesignFirstRun ? `策划方案 · ${designFirstStatusLabel}` : `AI 候选 · ${v6CandidateStatus}`}</span>
+            </div>
+            {directDraftForCharacter?.draft.design_first_plan && <SavedDesignFirstPlanWorkspace
+              plan={directDraftForCharacter.draft.design_first_plan}
+              markdown={savedDesignFirstMarkdown}
+              editing={savedDesignFirstPlanEditing}
+              dirty={savedDesignFirstPlanDirty}
+              conflict={savedDesignFirstPlanConflict}
+              notice={savedDesignFirstPlanNotice}
+              busy={busy}
+              onMarkdownChange={(value) => {
+                updateSavedPlanEdit({markdown: value, notice: ""});
+              }}
+              onSave={() => void saveSavedDesignFirstPlan()}
+              onCancel={() => setSavedPlanEditState(null)}
+              onReload={() => {
+                if (!window.confirm("重新载入会放弃尚未保存的策划修改。继续吗？")) return;
+                setSavedPlanEditState(null);
+                void openAuthoringDraft(directDraftForCharacter.draft_id, directDraftForCharacter.character_id, true);
+              }}
+              onEdit={() => updateSavedPlanEdit({editing: true})}
+            />}
+            <section className="combat-module-overview-skills" aria-label="当前技能摘要">
+              <header><h3>{candidateNeedsReview ? "当前已保存草稿" : directAuthoringDraft ? "当前技能方案" : "已发布技能参考"}</h3><span>{candidateNeedsReview ? "AI 候选尚未采纳" : directAuthoringDraft ? "Authoring Draft 内容" : draftRecord ? `SkillKit Draft r${draftRecord.revision} · 只读参考` : "已发布技能（Canon）· 只读参考"}</span></header>
+              {!candidateNeedsReview && !directAuthoringDraft && !draftRecord && kit && <p role="note">以下是角色正式 Canon 中已发布的技能，仅供只读参考；新建 Authoring Draft 不会自动继承这些内容。</p>}
+              {candidateNeedsReview
+                ? <details data-testid="current-draft-skill-summary">
+                  <summary>查看当前草稿技能概况</summary>
+                  <p>以下内容仅属于已保存草稿；完整 AI 方案在上方待审核，尚未写入草稿。</p>
+                  <div>{currentDraftSkillSummaryCards}</div>
+                </details>
+                : <div>{currentDraftSkillSummaryCards}</div>}
+            </section>
+            <div className="combat-module-overview-actions">
+              <button className="button-secondary" type="button" onClick={() => navigateToModule("generation")}>查看设计要求</button>
+              <button className="button-primary" type="button" onClick={() => navigateToModule("generation")}>进入 AI 生成</button>
+              <button className="button-secondary" type="button" onClick={() => navigateToModule("review")}>审核方案</button>
+              {(visibleDraftValidation?.issues.length ?? 0) > 0 && <button className="button-secondary" type="button" onClick={() => navigateToModule("repair", {from: "review"})}>处理 {visibleDraftValidation?.issues.length} 项问题</button>}
+            </div>
+          </section>}
+          {moduleRoute.view === "repair" && <ProblemHandlingPanel
+            validation={visibleDraftValidation}
+            validationLoadState={problemValidationLoadState}
+            validationLoadMessage={problemValidationLoadMessage}
+            onRetryValidation={retryProblemValidation}
+            run={currentGenerationRun}
+            numericTargets={routeDirectDraft?.numeric_target_catalog?.targets ?? []}
+            currentDraft={routeDirectDraft?.draft ?? null}
+            focusedIssue={moduleRoute.focus}
+            restoreScrollY={pendingProblemScrollY}
+            unresolvedMechanicSourceCount={authoringWorkflow?.unresolvedMechanicSourceCount ?? 0}
+            needsNumeric={authoringWorkflow?.needsNumeric ?? false}
+            onSelectIssueGroup={(groupId) => navigateToModule("repair", {focus: groupId})}
+            onScrollRestored={clearProblemScrollRestore}
+              onReviewIssue={(slot, fieldPath) => navigateToModule("skill_editor", {skill: slot ?? moduleRoute.skill, focus: fieldPath, from: "repair"})}
+            onGenerationIssue={(slot, issueId) => navigateToModule("repair", {skill: slot ?? moduleRoute.skill, focus: issueId, from: "repair"})}
+            onDesignMissingNumbers={(slot) => navigateToModule("generation", {skill: slot ?? moduleRoute.skill, focus: null, from: "repair"})}
+            onReviewMechanics={() => {
+              navigateToModule("skill_editor", {skill: moduleRoute.skill ?? activeSkill, focus: null, from: "repair"});
+              window.requestAnimationFrame(() => {
+                const authoring = document.querySelector<HTMLDetailsElement>(".combat-authoring-container");
+                if (authoring) authoring.open = true;
+                document.querySelector<HTMLButtonElement>('[data-product-step="skills"]')?.click();
+                document.querySelector<HTMLElement>('[data-testid="mechanic-recovery-review"]')?.scrollIntoView({block: "center"});
+              });
+            }}
+          />}
+          {!kit && !directAuthoringDraft && !currentGenerationRun && <div hidden={moduleRoute.view === "brief" || moduleRoute.view === "generation" || (moduleRoute.view === "repair" && problemValidationLoadState !== "NOT_REQUIRED")} className="empty-state"><strong>{loading ? "正在读取角色与草稿…" : "选择一个角色或新建草稿"}</strong></div>}
+          {!kit && !directAuthoringDraft && currentGenerationRun && moduleRoute.view === "overview" && <div className="empty-state"><strong>已恢复生成任务；请进入 AI 生成或方案审核查看任务内容。</strong></div>}
+          {(kit || directAuthoringDraft || currentGenerationRun) && <>
+            {!legacyCombinedMode && moduleRoute.view === "review" && emptyAuthoringDraft && matchingPendingDesignFirstHistory.length === 0 && <section className="combat-module-review-status" aria-label="方案审核状态" data-testid="combat-module-review-status">
+              <div>
+                <p className="section-label">Design Layer · 方案审核</p>
+                <h2>{directDraftForCharacter?.draft.design_first_plan ? "策划方案已保存" : "尚未开始设计"}</h2>
+                <p>{directDraftForCharacter?.draft.design_first_plan
+                  ? "完整中文策划文本已经保存在当前草稿；结构化技能尚未录入，Runtime 尚未工程化。"
+                  : "这是空白草稿。可先用 AI 生成一套完整策划方案，也可以打开技能编辑器手动开始。开始结构化设计后，Studio 才会显示工程检查结果。"}</p>
+              </div>
+              <div className="combat-module-review-status-actions">
+                <button className="button-primary" type="button" onClick={() => navigateToModule("generation")}>AI 创作</button>
+                <button className="button-secondary" type="button" onClick={() => navigateToModule("skill_editor", {skill: "basic_attack", focus: null})}>手动编辑技能</button>
+              </div>
+            </section>}
+            {!legacyCombinedMode && moduleRoute.view === "review" && !currentDesignFirstRun && !emptyAuthoringDraft && matchingPendingDesignFirstHistory.length === 0 && <section className="combat-module-review-status" aria-label="方案审核状态" data-testid="combat-module-review-status">
+              <div>
+                <p className="section-label">Design Layer · 方案审核</p>
+                <h2>{candidateUiState === "APPLIED"
+                  ? "已采纳的 AI 方案"
+                  : candidateUiState === "PARTIALLY_APPLIED"
+                    ? "部分采纳的 AI 方案"
+                    : candidateUiState === "ACCEPTANCE_SCOPE_UNKNOWN"
+                      ? "已有采纳记录 · 范围待核对"
+                    : "审核当前作品与待接受候选"}</h2>
+                <p>{candidateUiState === "APPLIED"
+                  ? "当前 Draft 已包含该 Run 的完整候选。下方保留原方案与采纳审计供查看；本区域不再提供重复采纳操作。"
+                  : candidateUiState === "PARTIALLY_APPLIED"
+                    ? "当前 Draft 已保存部分选择。已采纳内容会标明并锁定；其余候选仍可审核，通过 revision/CAS 保存。"
+                    : candidateUiState === "ACCEPTANCE_SCOPE_UNKNOWN"
+                      ? "当前 Run 存在成功采纳记录，但旧审计没有选择范围。为避免重复写入，下方仅展示原始方案与审计。"
+                    : v6RunForReview?.status === "SUCCEEDED"
+                      ? "AI 候选仍与 Draft 分离；选择完整或局部内容，完成影响预览后再通过 revision/CAS 保存。"
+                      : "此处编辑现有作品、审核提案和 Numeric Target。保存到 Draft 不等于创作定稿、Runtime 验证或 Canon 发布。"}</p>
+              </div>
+              <div className="combat-module-review-status-actions">
+                <span>{emptyAuthoringDraft ? "尚未开始设计；工程化前不会展示默认校验问题。" : visibleDraftValidation ? `Draft r${visibleDraftValidation.revision} · ${visibleDraftValidation.issues.length} 项校验问题` : "当前 Draft 校验状态尚未返回"}</span>
+                {((visibleDraftValidation?.issues.length ?? 0) > 0 || (issueCenterModel?.issues.length ?? 0) > 0) && <button className="button-secondary" type="button" onClick={() => navigateToModule("repair", {
+                  skill: (reviewIssueForCurrentSkill ? validationIssueSkillSlot(reviewIssueForCurrentSkill) : null) ?? moduleRoute.skill,
+                  focus: reviewIssueForCurrentSkill?.field_path ?? issueCenterModel?.issues.find((issue) => issue.scope !== "CURRENT_DRAFT")?.id ?? null,
+                  from: "review",
+                })}>{reviewIssueForCurrentSkill
+                  ? `查看${skillLabel(validationIssueSkillSlot(reviewIssueForCurrentSkill) ?? selectedReviewSkill)}的相关问题`
+                  : "查看问题与修复入口"}</button>}
+              </div>
+            </section>}
+            {currentGenerationRun
+              && currentGenerationRun.generation_contract !== V6_UNIFIED_GENERATION_CONTRACT
+              && (directDraftHasAuthoringRun || (productWorkflowRun && !directAuthoringDraft))
+              && <div className="combat-authoring-run-container" hidden={!legacyCombinedMode && moduleRoute.view !== "skill_editor"}>
+              <AuthoringDraftPanel
               key={`${currentGenerationRun.run_id}:${directAuthoringDraft?.draft_id ?? ""}`}
               run={currentGenerationRun}
+              generationBlocked={generationBlocked}
               initialDraftRecord={directAuthoringDraft}
               repairRequest={null}
-              focusTarget={null}
+              focusTarget={moduleFocusTarget}
               onRepairEvent={() => {}}
               onDraftStatus={(_status, message) => setNotice(message)}
               providerReady={providerReady}
               guidedCompletionRequest={guidedCompletionRequest}
+              mechanicRecoveryRequest={mechanicRecoveryRequest}
+              onMechanicRecoveryRequestHandled={handleMechanicRecoveryRequestHandled}
               guidedCancelSignal={guidedCancelSignal}
               onStartNumericGeneration={(redesignExisting) => startGuidedCompletion("numbers", redesignExisting)}
               onWorkflowSnapshot={reportAuthoringWorkflow}
               onCompletionProgress={reportGuidedProgress}
               onRunRefresh={refreshGenerationRun}
               onOpenRuntimeDraft={(runtimeDraftId) => { void openDraft(runtimeDraftId); }}
-            />}
-            {directAuthoringDraft && (!productWorkflowRun || !currentGenerationRun) && <SavedAuthoringDraftEditor
+              professionalDetailsInitiallyOpen={legacyCombinedMode}
+            />
+              </div>}
+            {directAuthoringDraft && !directDraftHasAuthoringRun && <div hidden={!legacyCombinedMode && moduleRoute.view !== "skill_editor" && moduleRoute.view !== "growth"}><SavedAuthoringDraftEditor
               key={directAuthoringDraft.draft_id}
               record={directAuthoringDraft}
-              onOpenRuntimeDraft={(runtimeDraftId) => { void openDraft(runtimeDraftId); }}
+              activeSkill={activeSkill}
+              onSelectSkill={selectCombatSkill}
+              panel={moduleRoute.view === "growth" ? "growth" : "skills"}
+              onRegisterCommands={(commands) => { savedAuthoringDraftCommandsRef.current = commands; }}
+              skillRevisionRun={skillRevisionRun}
+              skillRevisionSlot={selectedReviewSkill}
+              skillRevisionProviderReady={providerReady}
+              skillRevisionProviderLabel={providerBudgetStatus?.ready ? `${providerBudgetStatus.provider} / ${providerBudgetStatus.model}` : providerReadinessMessage ?? "模型配置未就绪"}
+              skillRevisionBlocked={generationBlocked}
+              onRunRefresh={refreshGenerationRun}
               onDirtyChange={setSavedAuthoringEditorDirty}
-              onBusyChange={setSavedAuthoringEditorBusy}
+              onOpenRuntimeDraft={(runtimeDraftId) => { void openDraft(runtimeDraftId); }}
               onSaved={(saved) => {
+                if (selectedCharacterIdRef.current !== (saved.character_id ?? selectedCharacterId)) return;
                 setDirectAuthoringDraft(saved);
+                setSavedAuthoringEditorDirty(false);
                 void refreshDrafts().catch((caught) => {
                   setNotice(safeMessage(caught, "草稿已保存，但列表刷新失败。"));
                 });
               }}
-             />}
-             </div>
-             <div hidden={moduleRoute.view !== "generation"} data-testid="combat-v6-generation-workspace">
-             {productWorkflowRun && generationRunPanel
-              ? <details className="combat-authoring-advanced combat-workbench-history" aria-label="高级信息">
-                <summary>高级信息</summary>
-                {generationRunPanel}
-              </details>
-              : !productWorkflowRun && generationRunPanel}
+            /></div>}
+            {v6RunForReview && !currentDesignFirstRun && <section hidden={!legacyCombinedMode && moduleRoute.view !== "review"} aria-label="V6 候选隔离状态" data-testid="v6-candidate-isolation">
+              <p>{candidateUiState === "APPLIED"
+                ? "该 Run 的完整方案已写入 Draft；原始 Generation Run 和采纳审计仍保留。"
+                : candidateUiState === "PARTIALLY_APPLIED"
+                  ? "该 Run 的部分内容已写入 Draft；已采纳项锁定，未采纳项仍可审核。"
+                  : candidateUiState === "ACCEPTANCE_SCOPE_UNKNOWN"
+                    ? "该 Run 有采纳记录，但旧审计缺少选择范围；为防止重复采纳，内容只读保留。"
+                  : lastV6Acceptance
+                    ? "候选已有采纳记录；当前仍按审计记录逐项核对已保存范围。"
+                : "候选仍与当前作品隔离；查看候选本身不会修改 Draft。"}</p>
+              {v6InputDraft && <small>输入草稿 {v6InputDraft.draft_id} · 修订 {v6InputDraft.revision}</small>}
+              {v6CandidateDraftStale && <p role="alert">候选来源 Draft 已在最近一次采纳后再次变化。原候选和审计仍保留；当前不能用旧版本覆盖新作品。</p>}
+            </section>}
+            {v6RunForReview?.status === "SUCCEEDED" && !currentDesignFirstRun && <div hidden={!legacyCombinedMode && moduleRoute.view !== "review"}><V6CandidateAcceptancePanel
+              key={v6RunForReview.run_id}
+              run={v6RunForReview}
+              expectedDraftId={v6CandidateDraftId}
+              expectedDraftRevision={v6CandidateDraftRevision}
+              hasUnboundAuthoringDrafts={hasUnboundV6AuthoringDrafts}
+              numericTargets={directDraftForCharacter?.numeric_target_catalog?.targets ?? []}
+              currentDraft={directDraftForCharacter?.draft ?? null}
+              onActivateRun={activateV6Run}
+              currentDraftIssues={visibleDraftValidation?.issues ?? []}
+              onLocateNumericTarget={(location) => {
+                const issue = visibleDraftValidation?.issues.find((item) =>
+                  (location.targetId && item.target_id === location.targetId)
+                  || (location.authoringId && item.authoring_id === location.authoringId)
+                  || (location.fieldPath && (item.field_path === location.fieldPath || item.source_path === location.fieldPath)),
+                );
+                const target = directDraftForCharacter?.numeric_target_catalog?.targets.find((item) =>
+                  item.key === location.targetId
+                  || item.key === location.authoringId
+                  || item.saved_authoring_id === location.authoringId,
+                );
+                const slotValue = issue?.decision_skill_slot ?? target?.skill_slot;
+                const slot = slotValue && SLOTS.some((item) => item.id === slotValue)
+                  ? slotValue as CombatSkillSlotV2
+                  : skillSlotFromDiagnosticPath(location.fieldPath ?? issue?.source_path ?? issue?.field_path ?? "");
+                const fieldPath = issue?.source_path ?? location.fieldPath ?? issue?.field_path ?? null;
+                navigateToModule("skill_editor", {
+                  skill: slot ?? moduleRoute.skill,
+                  focus: fieldPath,
+                  from: "repair",
+                });
+              }}
+              onApplied={(savedDraft, updatedRun) => {
+                setDirectAuthoringDraft(savedDraft);
+                setSelectedAuthoringDraftId(savedDraft.draft_id);
+                setGenerationRun(updatedRun);
+                rememberLastSavedDraft(savedDraft.character_id ?? selectedCharacterId, {
+                  kind: "authoring",
+                  draftId: savedDraft.draft_id,
+                });
+                replaceCombatContextQuery(savedDraft.character_id ?? selectedCharacterId, savedDraft.draft_id, updatedRun.run_id);
+                setNotice(`已保存到 Authoring Draft revision ${savedDraft.revision}；没有定稿或发布 Canon。`);
+                void refreshDrafts().catch((caught) => {
+                  setAuthoringDraftListError(safeMessage(caught, "采纳已保存，但作品列表刷新失败。"));
+                });
+              }}
+            /></div>}
+            <div hidden={!legacyCombinedMode && moduleRoute.view !== "generation" && moduleRoute.view !== "repair"}>
+              {moduleRoute.view === "repair"
+                ? generationRunPanel
+                : generationRunPanel && <details className="combat-authoring-advanced combat-workbench-history" aria-label="工程化 Run 信息">
+                  <summary>查看工程化 Run 信息</summary>
+                  {generationRunPanel}
+                </details>}
             </div>
-            <AIReviewFeedback feedback={legacyReviewFeedback} source="legacy-design" />
-            {pendingAiResult && <section className="field-card full combat-ai-proposal" data-ai-review-key={legacyReviewKey} aria-label="AI 提案预览" data-testid="ai-proposal-preview">
+            {showLegacyKitViews && <div hidden={!legacyCombinedMode && moduleRoute.view !== "review"}><AIReviewFeedback feedback={legacyReviewFeedback} source="legacy-design" /></div>}
+            {pendingAiResult && !currentDesignFirstRun && <section hidden={!legacyCombinedMode && moduleRoute.view !== "review"} className="field-card full combat-ai-proposal" data-ai-review-key={legacyReviewKey} aria-label="AI 提案预览" data-testid="ai-proposal-preview">
               <div>
                 <p className="section-label">AI 提案</p>
                 <strong role="heading" aria-level={2} tabIndex={-1} data-ai-review-heading>{pendingScope === "all" ? `${pendingAiResult.kit.display_name} · 完整技能组` : `${scopeLabel(pendingScope)}提案`}</strong>
+                {comparisonAvailable && <button className="button-secondary" type="button" aria-pressed={compareOpen} onClick={() => setCompareOpen((open) => !open)}>
+                  {compareOpen ? "返回提案概览" : pendingScope === "all" ? "与生成前方案对比" : "与当前技能组对比"}
+                </button>}
               </div>
-              {pendingScope === "all" && <div className="combat-proposal-skills">
+              {pendingScope === "all" && pendingAiBaseKit && <p role="note">
+                {pendingAiBaseKitSource === "REQUEST_SNAPSHOT"
+                  ? "生成前方案来自发起任务时的页面快照，可能包含当时尚未保存的编辑。"
+                  : "生成前方案来自 generation-run 保存的服务端基线；它不包含浏览器中未提交的编辑。"}
+              </p>}
+              {pendingScope === "all" && !comparisonAvailable && <p role="note">
+                原始生成前基线不可用或角色不匹配，无法安全对比；当前草稿不会被冒充为生成前方案。
+              </p>}
+              {pendingFullGenerationRun && <section aria-label="完整生成校验结果" data-testid="full-generation-validation">
+                <h3>完整生成检查</h3>
+                <p>
+                  编译：{generationStageStatusLabel(pendingFullGenerationRun.stage_status.compile ?? "NOT_RUN")} ·
+                  机制验证：{mechanismStatusLabel(pendingFullGenerationRun.stage_status.mechanism_validation)} ·
+                  人工审核：待确认
+                </p>
+                {pendingFullGenerationRun.generation_contract === V6_UNIFIED_GENERATION_CONTRACT
+                  ? <p>完整候选保存在 Generation Run；只有你明确审核并保存后才会写入 Authoring Draft。</p>
+                  : <p>当前结果仍是待审核草稿。采纳只保存到本地工作草稿，不会写入正式 Canon。</p>}
+              </section>}
+              {pendingFullGenerationRun?.integrated_numeric_design && <IntegratedNumericDesignReview
+                run={pendingFullGenerationRun}
+                design={pendingFullGenerationRun.integrated_numeric_design}
+                isolatedCandidate={pendingFullGenerationRun.generation_contract === V6_UNIFIED_GENERATION_CONTRACT}
+              />}
+              {pendingFullGenerationRun?.core_proposal && <section aria-label="生成的核心机制">
+                <h3>核心机制</h3>
+                <AuthoringConceptSummary concept={pendingFullGenerationRun.core_proposal} />
+              </section>}
+              {compareOpen && pendingComparison && <SkillKitComparisonView
+                comparison={pendingComparison}
+                beforeTitle={pendingScope === "all" ? "生成前方案" : "当前设计"}
+              />}
+              {pendingScope === "all" && !(compareOpen && pendingComparison) && <div className="combat-proposal-skills">
                 {SLOTS.map((slot) => {
                   const skill = pendingAiResult.kit.skills[slot.id];
+                  const mechanics = [
+                    ...skill.effects.map((effect, index) => ({key: `effect:${index}`, label: "技能效果", effect})),
+                    ...skill.resource_rules.map((effect, index) => ({key: `resource:${index}`, label: "资源规则", effect})),
+                    ...skill.state_transitions.map((effect, index) => ({key: `state:${index}`, label: "状态规则", effect})),
+                  ];
                   const mechanicCount = skill.effects.length + skill.resource_rules.length + skill.state_transitions.length
                     + Object.values(skill.modes).reduce((total, mode) => total + mode.effects.length + mode.resource_rules.length + mode.state_transitions.length, 0);
+                  const skillFacts = [
+                    `机制 ${mechanicCount} 项`,
+                    skill.cooldown_seconds !== null ? `冷却 ${skill.cooldown_seconds} 秒` : null,
+                    skill.charges !== null ? `充能 ${skill.charges}` : null,
+                    skill.conditions.length > 0 ? `触发条件 ${skill.conditions.length} 条` : null,
+                    Object.keys(skill.modes).length > 0 ? `技能模式 ${Object.keys(skill.modes).length} 个` : null,
+                  ].filter((fact): fact is string => fact !== null);
                   return <article key={slot.id}>
                     <strong>{slot.label} · {skill.status === "DEFINED" ? skill.name : skill.status === "NO_SKILL" ? "不配置" : "待设计"}</strong>
                     <p>{skill.description || "无描述"}</p>
-                    <small>机制：{mechanicCount} 项 · 冷却：{skill.cooldown_seconds ?? "无"} 秒 · 充能：{skill.charges ?? "无"}</small>
+                    <small>{skillFacts.join(" · ")}</small>
+                    {mechanics.length > 0 && <div aria-label={`${slot.label}结构化机制`}>
+                      {mechanics.map((mechanic, index) => <StructuredEffectSummary
+                        key={mechanic.key}
+                        effect={mechanic.effect}
+                        index={index}
+                        label={mechanic.label}
+                      />)}
+                    </div>}
+                    {skill.conditions.length > 0 && <details>
+                      <summary>查看 {slot.label} 触发条件</summary>
+                      <ul>{skill.conditions.map((condition, index) => {
+                        const presentation = presentStructuredEffect(condition);
+                        return <li key={`${slot.id}:condition:${index}`}>
+                          {presentation.facts.length > 0 ? presentation.facts.join("；") : `已配置第 ${index + 1} 项结构化条件`}
+                          {presentation.hasUntranslatedMechanics && <details>
+                            <summary>技术详情</summary>
+                            <code>{presentation.technicalText || "无"}</code>
+                          </details>}
+                        </li>;
+                      })}</ul>
+                    </details>}
+                    {Object.entries(skill.modes).length > 0 && <details>
+                      <summary>查看 {slot.label} 技能模式</summary>
+                      {Object.entries(skill.modes).map(([modeId, mode]) => <article key={`${slot.id}:mode:${modeId}`}>
+                        <strong>{mode.name || `模式 ${modeId}`}</strong>
+                        {mode.description && <p>{mode.description}</p>}
+                        {mode.conditions.length > 0 && <small>触发条件 {mode.conditions.length} 条</small>}
+                        {[...mode.effects, ...mode.resource_rules, ...mode.state_transitions].map((effect, index) => <StructuredEffectSummary
+                          key={`${slot.id}:mode:${modeId}:effect:${index}`}
+                          effect={effect}
+                          index={index}
+                        />)}
+                      </article>)}
+                    </details>}
                   </article>;
                 })}
               </div>}
-              {pendingSkillSlot && originalPendingSkill && proposedPendingSkill && <div className="combat-ai-scope-diff" aria-label={`${pendingSkillSlot.label}修改前后对比`}>
+              {pendingScope === "all" && <SkillNamingReviewList skills={SLOTS.map(({id, label}) => {
+                const skill = pendingAiResult.kit.skills[id];
+                return {label, name: skill && skill.status === "DEFINED" ? skill.name : null};
+              })} />}
+              {pendingSkillSlot && originalPendingSkill && proposedPendingSkill && !(compareOpen && pendingComparison) && <div className="combat-ai-scope-diff" aria-label={`${pendingSkillSlot.label}修改前后对比`}>
                 <article><span>当前内容</span><h3>{originalPendingSkill.name || "待补全"}</h3><p>{originalPendingSkill.description || "当前没有技能描述。"}</p></article>
                 <article><span>AI 新提案</span><h3>{proposedPendingSkill.name || "待补全"}</h3><p>{proposedPendingSkill.description || "提案没有提供技能描述。"}</p></article>
                 <p>接受后只更新 {pendingSkillSlot.label}；其它技能和当前无关修改会保留。</p>
               </div>}
-              {pendingScope !== "all" && !pendingSkillSlot && <div className="combat-ai-scope-diff" aria-label="设计范围修改前后对比">
+              {pendingScope !== "all" && !pendingSkillSlot && !(compareOpen && pendingComparison) && <div className="combat-ai-scope-diff" aria-label="设计范围修改前后对比">
                 <article><span>当前内容</span><pre className="combat-json-readonly">{JSON.stringify(pendingAiBaseKit ? scopedKitValue(pendingAiBaseKit, pendingScope) : null, null, 2)}</pre></article>
                 <article><span>AI 新提案</span><pre className="combat-json-readonly">{JSON.stringify(scopedKitValue(pendingAiResult.kit, pendingScope), null, 2)}</pre></article>
                 <p>接受后只更新 {scopeLabel(pendingScope)}；其它设计内容保持不变。</p>
@@ -8132,52 +14319,90 @@ export function CombatDesigner() {
                 <pre className="combat-proposal-json">{JSON.stringify(pendingAiResult.kit, null, 2)}</pre>
               </details>}
               <div className="combat-proposal-actions">
-                <button className="button-primary" disabled={busy} onClick={() => void applyPendingAiResult()}>{pendingScope === "all" ? "接受并保存完整提案" : `接受并保存${scopeLabel(pendingScope)}`}</button>
-                <button className="button-secondary" disabled={busy} onClick={discardPendingAiResult}>丢弃提案</button>
-                <small>{pendingScope === "all" ? "接受即覆盖并保存整个工作草稿，随后自动运行结构校验；不会写入正式世界观。" : "接受即替换并保存所选范围，随后自动运行结构校验；其他内容保持不变。"}</small>
+                {pendingFullGenerationRun?.generation_contract === V6_UNIFIED_GENERATION_CONTRACT
+                  ? <p role="note">完整候选已保留在生成记录中；本阶段不提供会修改作品的采纳入口。</p>
+                  : <button className="button-primary" disabled={busy} onClick={() => void applyPendingAiResult()}>{pendingScope === "all" ? "接受并保存完整提案" : `接受并保存${scopeLabel(pendingScope)}`}</button>}
+                <button className="button-secondary" disabled={busy} onClick={discardPendingAiResult}>{pendingFullGenerationRun?.generation_contract === V6_UNIFIED_GENERATION_CONTRACT
+                  ? lastV6Acceptance ? "收起候选（保留生成记录）" : "拒绝此方案（保留生成记录）"
+                  : "丢弃提案"}</button>
+                {busy && <small role="status">{pendingFullGenerationRun?.generation_contract === V6_UNIFIED_GENERATION_CONTRACT ? "当前编辑操作正在执行；生成候选仍保存在任务记录中。" : "当前操作正在执行；请等待保存或检查结束后再接受或丢弃提案。"}</small>}
+                <small>{pendingFullGenerationRun?.generation_contract === V6_UNIFIED_GENERATION_CONTRACT
+                  ? "候选尚未进入作品；当前 Draft 仍可单独编辑和保存。"
+                  : pendingScope === "all" ? "接受即覆盖并保存整个工作草稿，随后自动运行结构校验；不会写入正式世界观。" : "接受即替换并保存所选范围，随后自动运行结构校验；其他内容保持不变。"}</small>
               </div>
             </section>}
-             <div hidden={moduleRoute.view !== "skill_editor"} data-testid="combat-v6-legacy-kit-workspace">
-             {kit && showLegacyKitViews && <>
-            <div className="tabs" role="tablist" aria-label="战斗技能设计工作台">{PANELS.map((panel) => <button key={panel.id} className="tab" role="tab" aria-selected={activePanel === panel.id} onClick={() => setActivePanel(panel.id)}>{panel.label}</button>)}</div>
+            {kit && showLegacyKitViews && <div className="combat-legacy-panel" hidden={!legacyCombinedMode && !["skill_editor", "growth", "logic", "simulation", "evaluation"].includes(moduleRoute.view)}>
             {activePanel === "kit" && <KitPanel
               kit={kit}
               context={characterContext}
               updateKit={updateKit}
               baseline={baselineKit}
-              onEditSkill={(slot) => {setActiveSkill(slot); setActivePanel("skills");}}
+              onEditSkill={(slot) => {
+                selectCombatSkill(slot);
+                setActivePanel("skills");
+                if (!legacyCombinedMode) navigateToModule("skill_editor", {skill: slot, focus: null});
+              }}
               onAskAi={(slot) => {
                 setActiveSkill(slot);
                 setActivePanel("skills");
+                if (!legacyCombinedMode) navigateToModule("generation", {skill: slot, focus: null});
                 setAiMode("scoped");
                 setAiScope(`skills.${slot}`);
                 setNotice(`已选择 ${SLOTS.find((item) => item.id === slot)?.label ?? "技能"} 作为 AI 修改范围。其它技能不会被替换。`);
                 window.requestAnimationFrame(() => document.getElementById("combat-ai-brief")?.focus({preventScroll: true}));
               }}
             />}
-            {activePanel === "skills" && <SkillPanel kit={kit} activeSkill={selectedActiveSkill} setActiveSkill={selectActiveSkill} updateKit={updateKit} onEditorValidityChange={updateEditorValidity} />}
-            {activePanel === "growth" && <GrowthPanel kit={kit} activeSkill={selectedActiveSkill} setActiveSkill={selectActiveSkill} updateKit={updateKit} onEditorValidityChange={updateEditorValidity} />}
-            {activePanel === "logic" && <LogicPanel kit={kit} activeSkill={selectedActiveSkill} setActiveSkill={selectActiveSkill} updateKit={updateKit} onEditorValidityChange={updateEditorValidity} />}
+            {activePanel === "skills" && <SkillPanel kit={kit} activeSkill={activeSkill} setActiveSkill={selectCombatSkill} updateKit={updateKit} onEditorValidityChange={updateEditorValidity} />}
+            {activePanel === "growth" && <GrowthPanel kit={kit} activeSkill={activeSkill} setActiveSkill={selectCombatSkill} updateKit={updateKit} onEditorValidityChange={updateEditorValidity} />}
+            {activePanel === "logic" && <LogicPanel kit={kit} activeSkill={activeSkill} setActiveSkill={selectCombatSkill} updateKit={updateKit} onEditorValidityChange={updateEditorValidity} />}
             {activePanel === "simulation" && <SimulationPanel roster={roster} teamCharacterIds={teamCharacterIds} setTeamCharacterIds={setTeamCharacterIds} kit={kit} eventsJson={eventsJson} setEventsJson={setEventsJson} teamRulesJson={teamRulesJson} setTeamRulesJson={setTeamRulesJson} initialMeter={initialMeter} setInitialMeter={setInitialMeter} simulation={simulation} busy={busy} runSimulation={runSimulation} />}
-            {activePanel === "evaluation" && <EvaluationPanel kit={kit} evaluation={evaluation} busy={busy} onEvaluate={() => void evaluate()} draft={draftRecord} hasUnsavedChanges={hasEdits || hasInvalidEditor} onPersistReview={() => void persistReview()} onPreview={() => void previewWriteback()} preview={writebackPreview} confirmed={writebackConfirmed} setConfirmed={setWritebackConfirmed} onWriteback={() => void confirmWriteback()} />}
-             </>}
-             </div>
-           </>}
-         </section>
-         <section hidden={moduleRoute.view !== "review"} aria-label="V6 候选审核工作区" data-testid="combat-v6-review-workspace">
-           <h2>V6 候选审核</h2>
-           {v6CandidateState === "loading" && <p role="status">正在读取当前角色和 Draft 的 V6 候选…</p>}
-           {v6CandidateState === "error" && <p role="alert">{v6CandidateError}</p>}
-           {v6CandidateState === "idle" && <p role="status">请先选择角色并打开已保存的 Authoring Draft。</p>}
-           {v6CandidateState === "loaded" && !v6CandidateRun && <p role="status">当前 Draft 暂无 V6 候选；可在“生成”中启动一份绑定当前修订的候选。</p>}
-           {v6CandidateRun && v6CandidateRun.status !== "SUCCEEDED" && <p role="status">Run {v6CandidateRun.run_id}：{generationRunStatusLabel(v6CandidateRun)}；原始任务记录仍保留。</p>}
-           {v6CandidateIsStale && <p role="alert" data-testid="combat-v6-candidate-stale">候选基于旧 Draft 修订或来源；保留历史供查看，不能写入当前 Draft。</p>}
-           {v6CandidateRun?.status === "SUCCEEDED" && directAuthoringDraft && <V6CandidateAcceptancePanel run={v6CandidateRun} expectedDraftId={directAuthoringDraft.draft_id} expectedDraftRevision={directAuthoringDraft.revision} hasUnboundAuthoringDrafts={false} numericTargets={directAuthoringDraft.numeric_target_catalog?.targets ?? []} currentDraft={directAuthoringDraft.draft} currentDraftIssues={directAuthoringDraft.validation?.issues ?? []} disabled={v6WritesDisabled || v6CandidateIsStale} onBusyChange={setV6CandidateBusy} onLocateNumericTarget={(location) => {const focus = location.fieldPath ?? location.targetId ?? location.authoringId ?? null; setActivePanel("skills"); navigateModuleView("skill_editor", focus);}} onApplied={(saved, run) => {void acceptV6Candidate(saved, run);}} onActivateRun={() => setGenerationRun(v6CandidateRun)} />}
-         </section>
-         <section hidden={moduleRoute.view !== "skill_editor"} aria-label="V6 Typed 技能修订" data-testid="combat-v6-view-skill-revision">
-           {v6RunForCurrentDraft && directAuthoringDraft ? <V6SkillRevisionWorkspace draft={directAuthoringDraft} run={v6RunForCurrentDraft} preferredSlot={moduleRoute.skill ?? activeSkill} providerReady={providerReady} disabled={v6WritesDisabled} onBusyChange={setV6RevisionBusy} onSaved={(saved) => {void openAuthoringDraft(saved.draft_id, saved.character_id);}} onRunRefresh={refreshGenerationRun} /> : <p role="status">Typed 修订仅在成功采纳的 V6 Run 与当前 Draft 角色、来源和审计匹配时显示。</p>}
-         </section>
-       </div>
+            {activePanel === "evaluation" && <EvaluationPanel
+              kit={kit}
+              evaluation={evaluation}
+              busy={busy}
+              onEvaluate={() => void evaluate()}
+              draft={draftRecord}
+              hasUnsavedChanges={hasEdits || hasInvalidEditor}
+              onPersistReview={() => void persistReview()}
+              onSaveDraft={() => void saveDraft()}
+              onOpenSimulation={() => navigateToModule("simulation")}
+              onLocateFinding={locateEvaluationFinding}
+              onPreview={() => void previewWriteback()}
+              preview={writebackPreview}
+              confirmed={writebackConfirmed}
+              setConfirmed={setWritebackConfirmed}
+              onWriteback={() => void confirmWriteback()}
+            />}
+            </div>}
+          </>}
+        </section>
+      </div>
+      {unsavedDialogOpen && <div className="combat-product-dialog-backdrop" data-testid="unsaved-work-dialog-backdrop">
+        <section className="combat-product-dialog" role="dialog" aria-modal="true" aria-labelledby="combat-unsaved-dialog-title" data-testid="unsaved-work-dialog">
+          <header><p className="section-label">离开当前内容</p><h2 id="combat-unsaved-dialog-title">有未保存的修改</h2></header>
+          <p>保存会将编辑写入当前 Draft；Design-first 策划会按当前确认操作保存。放弃只丢弃本次尚未保存的编辑。</p>
+          {error && <p role="alert">{error}</p>}
+          <div className="combat-product-dialog-actions">
+            <button className="button-primary" type="button" disabled={unsavedDialogSaving || busy} onClick={() => void saveUnsavedWorkAndContinue()}>
+              {unsavedDialogSaving ? "正在保存…" : "保存并继续"}
+            </button>
+            <button className="button-secondary" type="button" disabled={unsavedDialogSaving} onClick={discardUnsavedWorkAndContinue}>放弃修改并继续</button>
+            <button className="button-secondary" type="button" disabled={unsavedDialogSaving} onClick={() => finishUnsavedDecision(false)}>取消</button>
+          </div>
+        </section>
+      </div>}
+      {deleteDraftTarget && <div className="combat-product-dialog-backdrop" data-testid="delete-draft-dialog-backdrop">
+        <section className="combat-product-dialog" role="dialog" aria-modal="true" aria-labelledby="combat-delete-draft-title" data-testid="delete-draft-dialog">
+          <header><p className="section-label">删除设计方案</p><h2 id="combat-delete-draft-title">删除“{deleteDraftTarget.displayName}”？</h2></header>
+          <p>这份 Draft 会被删除；关联的历史生成 Run、Artifact、Canon 和其他 Draft 会保留。</p>
+          <div className="combat-product-dialog-actions">
+            <button className="button-danger" type="button" disabled={busy || generationActive} onClick={() => void confirmDeleteAuthoringDraft()}>
+              {busy ? "正在删除…" : "删除这份草稿"}
+            </button>
+            <button className="button-secondary" type="button" disabled={busy} onClick={() => setDeleteDraftTarget(null)}>取消</button>
+          </div>
+        </section>
+      </div>}
       {inspectorOpen && kit && <div className="combat-inspector-backdrop">
         <button className="combat-inspector-scrim" type="button" aria-label="关闭设计详情" onClick={() => setInspectorOpen(false)} />
         <aside className="combat-inspector-drawer" id="combat-design-inspector" aria-label="设计详情">
@@ -8187,7 +14412,7 @@ export function CombatDesigner() {
           <section className="combat-inspector-section"><h3>机制验证</h3><p>{kit.validation_metadata.mechanism_verification ? String(asRecord(kit.validation_metadata.mechanism_verification)?.status ?? "状态未知") : "未运行"}</p>{evaluation && <p>{evaluation.summary}</p>}</section>
           {draftRecord?.review?.findings && <section className="combat-inspector-section"><h3>设计评估</h3><p>{draftRecord.review.findings.length} 项发现</p><ul>{draftRecord.review.findings.slice(0, 8).map((finding, index) => <li key={`${String(finding.code ?? "finding")}:${index}`}>{String(finding.message ?? finding.code ?? "待查看")}</li>)}</ul></section>}
           <details className="combat-inspector-section"><summary>角色上下文与来源</summary><pre className="combat-json-readonly">{JSON.stringify(characterContext, null, 2)}</pre></details>
-          {generationRun?.character_id === selectedCharacterId && <details className="combat-inspector-section"><summary>生成任务</summary><p>{generationStageLabel(generationRun.current_stage)} · {generationRunStatusLabel(generationRun)}</p><p>{generationRun.provider} / {generationRun.model}</p></details>}
+          {generationRun?.character_id === selectedCharacterId && <details className="combat-inspector-section"><summary>生成任务</summary><p>{generationStageLabel(generationRun.current_stage, generationRun.generation_contract)} · {generationRunStatusLabel(generationRun)}</p><p>{generationRun.provider} / {generationRun.model}</p></details>}
         </aside>
       </div>}
       {pdfExportOpen && <PDFExportDialog
@@ -8200,6 +14425,7 @@ export function CombatDesigner() {
         onClose={() => setPdfExportOpen(false)}
       />}
     </main>
+    </div>
   );
 }
 
@@ -8270,9 +14496,9 @@ function KitPanel({kit, context, updateKit, baseline, onEditSkill, onAskAi}: {ki
       <summary>角色身份、来源与修改记录</summary>
       <div className="combat-form-grid">
         <label className="skill-field"><span>角色名称</span><input value={kit.display_name} onChange={(event) => updateKit((current) => ({...current, display_name: event.target.value}))} /></label>
-        <label className="skill-field"><span>属性</span><select value={kit.combat_identity.element} onChange={(event) => updateKit((current) => ({...current, combat_identity: {...current.combat_identity, element: event.target.value}}))}>{[["kinetic","动能"],["heat","灼热"],["frost","凝霜"],["electromagnetic","电磁"],["sonic","声振"],["interference","干涉"],["unresolved","待确定"]].map(([id,label]) => <option key={id} value={id}>{label}</option>)}</select></label>
-        <label className="skill-field"><span>六职业</span><select value={kit.combat_identity.combat_profession} onChange={(event) => updateKit((current) => ({...current, combat_identity: {...current.combat_identity, combat_profession: event.target.value}}))}>{[["assault","强袭"],["breaker","破势"],["catalyst","触媒"],["coordinator","协击"],["amplifier","增幅"],["guard","防护"],["unresolved","待确定"]].map(([id,label]) => <option key={id} value={id}>{label}</option>)}</select></label>
-        <label className="skill-field"><span>队伍职责</span><input value={kit.combat_identity.team_role} onChange={(event) => updateKit((current) => ({...current, combat_identity: {...current.combat_identity, team_role: event.target.value}}))} placeholder="main_dps / sub_dps / support…" /></label>
+        <label className="skill-field"><span>属性</span><select data-diagnostic-path="combat_identity.element" value={kit.combat_identity.element} onChange={(event) => updateKit((current) => ({...current, combat_identity: {...current.combat_identity, element: event.target.value}}))}>{Object.entries(COMBAT_IDENTITY_LABELS.element).map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select></label>
+        <label className="skill-field"><span>六职业</span><select data-diagnostic-path="combat_identity.combat_profession" value={kit.combat_identity.combat_profession} onChange={(event) => updateKit((current) => ({...current, combat_identity: {...current.combat_identity, combat_profession: event.target.value}}))}>{Object.entries(COMBAT_IDENTITY_LABELS.combat_profession).map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select></label>
+        <label className="skill-field"><span>队伍职责</span><input data-diagnostic-path="combat_identity.team_role" value={kit.combat_identity.team_role} onChange={(event) => updateKit((current) => ({...current, combat_identity: {...current.combat_identity, team_role: event.target.value}}))} placeholder="main_dps / sub_dps / support…" /></label>
       </div>
       <p className="combat-source-meta">{kit.character_id} · {kit.source_world === "local_canon" ? `本地世界观版本 ${kit.source_fingerprint.slice(0, 12)}` : "本地角色草稿 · 尚无正式世界观来源"}</p>
       <details className="combat-technical-context"><summary>查看角色上下文技术详情</summary><pre className="combat-json-readonly">{JSON.stringify(context, null, 2)}</pre></details>
@@ -8320,14 +14546,14 @@ function SkillPanel({kit, activeSkill, setActiveSkill, updateKit, onEditorValidi
       <section className="combat-skill-editor-card">
         <header className="combat-skill-editor-heading"><div><p className="section-label">技能详情</p><h2>{skill.status === "DEFINED" ? skill.name : SLOTS.find((slot) => slot.id === activeSkill)?.label}</h2></div><span className="combat-status-pill" data-status={activeSkill === "r" && skill.status === "NO_SKILL" ? "optional" : skill.status === "DEFINED" ? "complete" : "incomplete"}>{skillStatusLabel(activeSkill, skill)}</span></header>
         <div className="combat-skill-quick-fields">
-          <label className="skill-field"><span>状态</span><select value={skill.status} onChange={(event) => changeStatus(event.target.value)}><option value="DEFINED">已生成</option><option value="UNRESOLVED">待补全</option>{activeSkill === "r" && <option value="NO_SKILL">不配置技能</option>}</select></label>
-          <label className="skill-field"><span>技能名称</span><input aria-label="技能名称" value={skill.name ?? ""} disabled={skill.status !== "DEFINED"} onChange={(event) => mutateSkill("name", event.target.value || null)} /></label>
-          <label className="skill-field"><span>输入类型</span><input value={skill.input_type ?? ""} onChange={(event) => mutateSkill("input_type", event.target.value || null)} placeholder="tap / hold / support_switch" /></label>
-          <label className="skill-field"><span>冷却时间（秒）</span><input type="number" min="0" step="0.1" value={skill.cooldown_seconds ?? ""} onChange={(event) => mutateSkill("cooldown_seconds", event.target.value === "" ? null : Number(event.target.value))} /></label>
-          <label className="skill-field"><span>充能次数</span><input type="number" min="1" step="1" value={skill.charges ?? ""} onChange={(event) => mutateSkill("charges", event.target.value === "" ? null : Number(event.target.value))} /></label>
-          <label className="skill-field"><span>基础等级</span><input type="number" min="1" max="12" step="1" value={skill.base_level} onChange={(event) => mutateSkill("base_level", Number(event.target.value))} /></label>
+          <label className="skill-field"><span>状态</span><select data-diagnostic-path={`skills.${activeSkill}.status`} value={skill.status} onChange={(event) => changeStatus(event.target.value)}><option value="DEFINED">已生成</option><option value="UNRESOLVED">待补全</option>{activeSkill === "r" && <option value="NO_SKILL">不配置技能</option>}</select></label>
+          <label className="skill-field"><span>技能名称</span><input aria-label="技能名称" data-diagnostic-path={`skills.${activeSkill}.name`} value={skill.name ?? ""} disabled={skill.status !== "DEFINED"} onChange={(event) => mutateSkill("name", event.target.value || null)} /></label>
+          <label className="skill-field"><span>输入类型</span><input data-diagnostic-path={`skills.${activeSkill}.input_type`} value={skill.input_type ?? ""} onChange={(event) => mutateSkill("input_type", event.target.value || null)} placeholder="tap / hold / support_switch" /></label>
+          <label className="skill-field"><span>冷却时间（秒）</span><input data-diagnostic-path={`skills.${activeSkill}.cooldown_seconds`} type="number" min="0" step="0.1" value={skill.cooldown_seconds ?? ""} onChange={(event) => mutateSkill("cooldown_seconds", event.target.value === "" ? null : Number(event.target.value))} /></label>
+          <label className="skill-field"><span>充能次数</span><input data-diagnostic-path={`skills.${activeSkill}.charges`} type="number" min="1" step="1" value={skill.charges ?? ""} onChange={(event) => mutateSkill("charges", event.target.value === "" ? null : Number(event.target.value))} /></label>
+          <label className="skill-field"><span>基础等级</span><input data-diagnostic-path={`skills.${activeSkill}.base_level`} type="number" min="1" max="12" step="1" value={skill.base_level} onChange={(event) => mutateSkill("base_level", Number(event.target.value))} /></label>
         </div>
-        <label className="skill-field combat-skill-description-field"><span>设计描述</span><textarea aria-label="技能描述" rows={5} value={skill.description} onChange={(event) => mutateSkill("description", event.target.value)} /></label>
+        <label className="skill-field combat-skill-description-field"><span>设计描述</span><textarea aria-label="技能描述" data-diagnostic-path={`skills.${activeSkill}.description`} rows={5} value={skill.description} onChange={(event) => mutateSkill("description", event.target.value)} /></label>
       </section>
       {Object.keys(skill.modes).length > 0 && <details className="combat-skill-advanced"><summary>技能模式 · {Object.keys(skill.modes).length}</summary>{Object.entries(skill.modes).map(([modeId, mode]) => {const editorId=`skills.${activeSkill}.modes.${modeId}`; return <article className="combat-mode-card" key={modeId}><strong>{modeLabel(modeId)} · {mode.name}</strong><p>{mode.description}</p><RuleEditor key={editorKey(editorId,mode.source_details)} editorId={editorId} onValidityChange={onEditorValidityChange} title={`${modeLabel(modeId)} 参数`} value={mode.source_details} object onChange={(value) => {if (isObject(value)) updateMode(modeId, value);}} /></article>;})}</details>}
       <details className="combat-skill-advanced"><summary>触发条件与目标选择</summary>
@@ -8363,7 +14589,7 @@ function RuleEditor({title, value, onChange, object = false, editorId, onValidit
       if (editorId) onValidityChange?.(editorId, true);
     }
   };
-  return <section className="field-card full"><p className="field-name">{title}</p><textarea className="combat-structured-editor" aria-label={title} value={text} onChange={(event) => commit(event.target.value)} rows={Math.min(12, Math.max(3, text.split("\n").length))} />{invalid && <small className="error-text">请输入合法的{object ? "JSON 对象" : "JSON 数组"}。</small>}</section>;
+  return <section className="field-card full" data-editor-id={editorId} data-diagnostic-path={editorId}><p className="field-name">{title}</p><textarea className="combat-structured-editor" aria-label={title} value={text} onChange={(event) => commit(event.target.value)} rows={Math.min(12, Math.max(3, text.split("\n").length))} />{invalid && <small className="error-text">请输入合法的{object ? "JSON 对象" : "JSON 数组"}。</small>}</section>;
 }
 
 function GrowthPanel({kit, activeSkill, setActiveSkill, updateKit, onEditorValidityChange}: {kit: CombatSkillKitV2; activeSkill: CombatSkillSlotV2; setActiveSkill: (slot: CombatSkillSlotV2) => void; updateKit: (fn: (kit: CombatSkillKitV2) => CombatSkillKitV2) => void; onEditorValidityChange: EditorValidityChange}) {
@@ -8398,13 +14624,13 @@ function GrowthPanel({kit, activeSkill, setActiveSkill, updateKit, onEditorValid
           return <details className="combat-constellation-card" key={`${id}:${index}`}>
             <summary><span><strong>{id}</strong> · {name || "未命名"}</span><span>{effect ? "已填写" : "待补全"}</span></summary>
             <div className="combat-constellation-fields">
-              <label>命座名称<input aria-label={`${id}名称`} value={name} onChange={(event) => updateKit((current) => ({...current, constellations: current.constellations.map((item, itemIndex) => itemIndex === index ? {...item, name: event.target.value} : item)}))} /></label>
-              <label>设计效果<textarea aria-label={`${id}效果`} rows={4} value={effect} onChange={(event) => updateKit((current) => ({...current, constellations: current.constellations.map((item, itemIndex) => itemIndex === index ? {...item, effect: event.target.value} : item)}))} /></label>
+              <label>命座名称<input aria-label={`${id}名称`} data-diagnostic-path={`constellations.${id}.name`} value={name} onChange={(event) => updateKit((current) => ({...current, constellations: current.constellations.map((item, itemIndex) => itemIndex === index ? {...item, name: event.target.value} : item)}))} /></label>
+              <label>设计效果<textarea aria-label={`${id}效果`} data-diagnostic-path={`constellations.${id}.effect`} rows={4} value={effect} onChange={(event) => updateKit((current) => ({...current, constellations: current.constellations.map((item, itemIndex) => itemIndex === index ? {...item, effect: event.target.value} : item)}))} /></label>
             </div>
           </details>;
         })}
     </section>
-    <details className="combat-skill-advanced"><summary>成长曲线规则与来源</summary><RuleEditor key={editorKey("level_scaling",kit.level_scaling)} editorId="level_scaling" onValidityChange={onEditorValidityChange} title="成长规则与来源" value={kit.level_scaling} onChange={(value) => {if (isObject(value)) updateKit((current) => ({...current, level_scaling: value}));}} object /></details>
+    <details className="combat-skill-advanced"><summary>成长曲线规则与来源</summary><RuleEditor key={editorKey(`skills.${activeSkill}.level_scaling`,kit.level_scaling)} editorId={`skills.${activeSkill}.level_scaling`} onValidityChange={onEditorValidityChange} title="成长规则与来源" value={kit.level_scaling} onChange={(value) => {if (isObject(value)) updateKit((current) => ({...current, level_scaling: value}));}} object /></details>
   </section>;
 }
 
@@ -8433,11 +14659,33 @@ function GraphNode({editorId, title, kind, value, field, onChange, onEditorValid
 function SimulationPanel(props: {roster: CombatDesignerRosterResponse | null; teamCharacterIds: string[]; setTeamCharacterIds: (ids: string[]) => void; kit: CombatSkillKitV2; eventsJson: string; setEventsJson: (value: string) => void; teamRulesJson: string; setTeamRulesJson: (value: string) => void; initialMeter: string; setInitialMeter: (value: string) => void; simulation: Record<string, unknown> | null; busy: boolean; runSimulation: () => Promise<void>}) {
   const toggleTeam = (characterId: string) => props.setTeamCharacterIds(props.teamCharacterIds.includes(characterId) ? props.teamCharacterIds.filter((item) => item !== characterId) : [...props.teamCharacterIds, characterId]);
   const genericTrace = props.simulation && isObject(props.simulation.generic_mechanic) ? props.simulation.generic_mechanic : null;
+  const traceStatus = typeof genericTrace?.status === "string" ? genericTrace.status : null;
+  const traceStatusLabel = traceStatus === "EXECUTABLE_WITH_GAPS"
+    ? "部分机制超出当前推演能力"
+    : traceStatus === "EXECUTED" || traceStatus === "COMPLETED"
+      ? "已按本次事件输入完成推演"
+      : traceStatus === "REJECTED"
+        ? "部分事件未满足推演条件"
+        : traceStatus ? "已生成推演结果" : "未运行";
+
   return <div className="combat-panel-grid"><section className="field-card full"><p className="section-label">队伍角色</p><div className="tag-row">{props.roster?.characters.map((item) => <label className="combat-team-check" key={item.character_id}><input type="checkbox" checked={props.teamCharacterIds.includes(item.character_id)} onChange={() => toggleTeam(item.character_id)} />{item.display_name}</label>)}</div><label className="skill-field"><span className="section-label">初始支援条</span><input type="number" min="0" value={props.initialMeter} onChange={(event) => props.setInitialMeter(event.target.value)} /></label></section>
     <RuleEditor key={editorKey("simulation.events",parseJson(props.eventsJson, []))} title="离散事件序列（at_ms 单调；命中必须引用真实 use_skill。可用 mechanic_event_type 输入 resource_changed、state_changed、object_invalidated 情景事件；它们不构成正式战斗事实）" value={parseJson(props.eventsJson, [])} onChange={(value) => props.setEventsJson(JSON.stringify(value, null, 2))} />
     <section className="field-card full"><p className="field-name">实验规则（可选）</p><p>Support 消耗和反应规则没有正式契约时保持 null。实验反应需要版本号、白名单规则 ID、真实前置动作和 cause_damage_id。</p><textarea className="combat-structured-editor" aria-label="实验推演规则" value={props.teamRulesJson} onChange={(event) => props.setTeamRulesJson(event.target.value)} rows={7} /></section>
     <RuleEditor title="预期行为（feature_id、kind、reference_id、expected_value；负控使用 forbidden_effect）" value={isObject(parseJson(props.teamRulesJson, {})) ? (parseJson(props.teamRulesJson, {}) as Record<string, unknown>).expected_behaviors ?? [] : []} onChange={(value) => props.setTeamRulesJson(JSON.stringify({...parseJson(props.teamRulesJson, {}) as Record<string, unknown>, expected_behaviors: value}, null, 2))} />
-    <div className="field-card full"><button className="button-primary" disabled={props.busy} onClick={() => void props.runSimulation()}>{props.busy ? "正在推演…" : "运行确定性推演"}</button>{genericTrace && <section data-testid="generic-mechanic-trace"><p className="section-label">通用机制推演：{String(genericTrace.status ?? "未知")}</p><p>这里显示由已接受的离散事件驱动的规则轨迹；结构校验本身不会被标为执行通过。</p><pre className="combat-json-readonly">{JSON.stringify(genericTrace, null, 2)}</pre></section>}{props.simulation && <pre className="combat-json-readonly">{JSON.stringify(props.simulation, null, 2)}</pre>}</div>
+    <div className="field-card full">
+      <button className="button-primary" disabled={props.busy} onClick={() => void props.runSimulation()}>{props.busy ? "正在推演…" : "运行确定性推演"}</button>
+      {props.busy && <p role="status">推演正在执行；完成前请勿重复提交。</p>}
+      {genericTrace && <section data-testid="generic-mechanic-trace">
+        <h3>机制推演：{traceStatusLabel}</h3>
+        <p>结果只适用于你提供的离散事件序列。运行推演不会写入已保存草稿或 Canon，也不等于正式 Runtime 验证。</p>
+        <details><summary>技术详情 · 完整机制轨迹</summary><pre className="combat-json-readonly">{JSON.stringify(genericTrace, null, 2)}</pre></details>
+      </section>}
+      {props.simulation && <section aria-label="推演结果摘要">
+        <h3>离散事件推演已完成</h3>
+        <p>推演范围：当前事件脚本、所选角色和实验规则。结果不代表正式 Runtime 已验证，也不会单独改变草稿或 Canon。</p>
+        <details><summary>技术详情 · 完整推演结果</summary><pre className="combat-json-readonly">{JSON.stringify(props.simulation, null, 2)}</pre></details>
+      </section>}
+    </div>
   </div>;
 }
 
@@ -8449,54 +14697,128 @@ function EvaluationPanel(props: {
   draft: CombatSkillKitDraftRecord | null;
   hasUnsavedChanges: boolean;
   onPersistReview: () => void;
+  onSaveDraft: () => void;
+  onOpenSimulation: () => void;
+  onLocateFinding: (finding: EvaluationFinding) => void;
   onPreview: () => void;
   preview: Record<string, unknown> | null;
   confirmed: boolean;
   setConfirmed: (value: boolean) => void;
   onWriteback: () => void;
 }) {
+  const evaluation = props.evaluation;
+  const verification = evaluation?.mechanism_verification;
+  const coverage = verification?.feature_coverage ?? [];
+  const verifiedCount = coverage.filter((item) => item.status === "VERIFIED").length;
+  const reviewAlreadySaved = Boolean(props.draft?.review);
+  const canPersistReview = Boolean(props.draft && evaluation && !props.hasUnsavedChanges && !props.busy && !reviewAlreadySaved);
+
+  let reviewGateReason: string | null = null;
+  if (reviewAlreadySaved) reviewGateReason = `当前修订 ${props.draft?.revision} 已有审核记录；修改并保存草稿后可重新生成记录。`;
+  else if (!props.draft) reviewGateReason = "先保存技能草稿，才能把检查结果保存为审核记录。";
+  else if (props.hasUnsavedChanges) reviewGateReason = "当前有未保存修改；先保存草稿，再为已保存修订保存审核记录。";
+  else if (!evaluation) reviewGateReason = "先运行设计检查，确认当前版本的检查结果。";
+  else if (props.busy) reviewGateReason = "当前操作正在执行；完成后再保存审核记录。";
+
+  let writebackGateReason: string | null = null;
+  if (props.busy) writebackGateReason = "当前操作正在执行；完成后再继续。";
+  else if (props.hasUnsavedChanges) writebackGateReason = "草稿存在未保存修改。先保存草稿并重新运行设计检查。";
+  else if (!props.draft) writebackGateReason = "当前没有已保存的技能草稿。先保存草稿并保存审核记录。";
+  else if (props.draft.review_state !== "VALIDATED") writebackGateReason = "当前修订还没有通过并保存正式审核记录。完成检查后，点击“保存本次审核记录”。";
+  else if (verification?.verified !== true) writebackGateReason = "还缺少与当前草稿匹配的机制推演证据。前往“配队推演”录入预期行为并运行推演。";
+  else if (props.kit.source_world !== "local_canon") writebackGateReason = "当前是本地草稿或测试角色，没有可写入的正式 Canon 角色记录。";
+
   return <div className="combat-panel-grid">
     <div className="field-card full">
-      <p className="section-label">确定性检查</p>
-      <p>检查必备技能、NO_SKILL、资源金额、状态生命周期、事件来源、动作去重、命座数量、职业/队伍职责分离与 1–15 级表。</p>
-      <button className="button-primary" disabled={props.busy} onClick={props.onEvaluate}>运行设计检查</button>
-      {props.evaluation && <>
-        <h3>{props.evaluation.summary}</h3>
-        <p>结构：{props.evaluation.structure_status ?? "尚未报告"} · 机制推演：{props.evaluation.mechanism_verification?.status ?? "NOT_RUN"} · 人工审核：{props.evaluation.human_review_state ?? "REVIEW_REQUIRED"} · 设计门禁：{props.evaluation.review_state}</p>
+      <p className="section-label">设计检查预览</p>
+      <p>检查必备技能、资源数值、状态生命周期、事件来源、动作去重、命座、职业职责和等级成长。</p>
+      <p role="note">运行检查只读取当前页面内容，不保存技能、命座或数值，不改变草稿修订，也不写入 Canon。</p>
+      <button className="button-primary" disabled={props.busy} onClick={props.onEvaluate}>
+        {props.busy ? "正在检查…" : "运行设计检查"}
+      </button>
+      {props.busy && <p role="status">正在处理当前操作，请等待完成后再继续。</p>}
+
+      {evaluation && <>
+        <h3 data-testid="design-check-summary">{evaluation.findings.length > 0
+          ? `设计检查：发现 ${evaluation.findings.length} 项待处理问题`
+          : "设计检查：没有待处理问题"}</h3>
+        <p>结构检查：{evaluation.structure_status === "STRUCTURE_VALID" ? "通过" : "需要处理"} · 机制推演：{mechanismStatusLabel(verification?.status)} · 人工审核：{evaluation.review_state === "VALIDATED" ? "待定稿确认" : "仍需处理或人工确认"}</p>
+        {props.draft && <p>本次预览不会改变已保存草稿修订 {props.draft.revision}。</p>}
         <section data-testid="mechanism-verification">
-          <p>机制覆盖：{props.evaluation.mechanism_verification?.feature_coverage.filter((item) => item.status === "VERIFIED").length ?? 0} / {props.evaluation.mechanism_verification?.feature_coverage.length ?? 0}</p>
-          <pre className="combat-json-readonly">{JSON.stringify(props.evaluation.mechanism_verification ?? {status: "NOT_RUN"}, null, 2)}</pre>
+          <h4>机制推演结果</h4>
+          <p>{mechanismStatusLabel(verification?.status)}</p>
+          <p>已观察到 {verifiedCount} / {coverage.length} 项预期行为。</p>
+          {verification?.capability_gaps.length ? <div className="combat-finding warning">
+            <strong>当前推演能力限制</strong>
+            <p>这表示工作台暂时无法验证部分机制，不一定是设计错误。</p>
+            <RuntimeGapList gaps={verification.capability_gaps} />
+          </div> : null}
+          {coverage.length > 0 && <ul aria-label="机制验证覆盖">
+            {coverage.map((item, index) => <li key={`${String(item.feature_id ?? "feature")}:${index}`}>
+              {String(item.label ?? item.description ?? item.feature_id ?? "预期行为")}：{item.status === "VERIFIED" ? "已观察到" : item.status === "GAP" ? "当前能力无法覆盖" : "尚未验证"}
+            </li>)}
+          </ul>}
+          <details>
+            <summary>技术详情 · 机制验证原始证据</summary>
+            <pre className="combat-json-readonly">{JSON.stringify(verification ?? {status: "NOT_RUN"}, null, 2)}</pre>
+          </details>
         </section>
-        {props.evaluation.findings.map((finding, index) => <article className={`combat-finding ${finding.blocking ? "blocking" : "warning"}`} key={`${finding.code}-${index}`}>
-          <strong>{finding.code} · {finding.field_path}</strong>
-          <p>{finding.message}</p>
-          <small>建议：{finding.suggestion}</small>
-        </article>)}
+
+        {evaluation.findings.length > 0 ? <section aria-label="待处理问题">
+          {evaluation.findings.map((finding, index) => {
+            const presented = presentEvaluationFinding(finding);
+            const target = evaluationEditTarget(finding.field_path);
+            return <article className={`combat-finding ${finding.blocking ? "blocking" : "warning"}`} key={`${finding.code}-${index}`}>
+              <strong>{presented.category} · {presented.title}</strong>
+              <p>{presented.explanation}</p>
+              <p><b>对后续操作的影响：</b>{presented.impact}</p>
+              <p><b>建议：</b>{presented.action}</p>
+              {target
+                ? <button className="button-secondary" type="button" disabled={props.busy} onClick={() => props.onLocateFinding(finding)}>前往{target.label}</button>
+                : <p role="note">当前没有安全的字段级跳转入口；不会跳转到无关编辑框。</p>}
+              <details>
+                <summary>技术详情</summary>
+                <dl>
+                  <dt>错误代码</dt><dd>{finding.code}</dd>
+                  <dt>字段位置</dt><dd>{finding.field_path}</dd>
+                  <dt>原始说明</dt><dd>{finding.message}</dd>
+                  <dt>原始建议</dt><dd>{finding.suggestion}</dd>
+                  <dt>是否阻断当前 SkillKit 审核</dt><dd>{finding.blocking ? "是" : "否"}</dd>
+                  <dt>是否仅需人工确认</dt><dd>{finding.approval_only ? "是" : "否"}</dd>
+                  <pre className="combat-json-readonly">{JSON.stringify(finding, null, 2)}</pre>
+                </dl>
+              </details>
+            </article>;
+          })}
+        </section> : <p role="status">确定性结构检查通过。该结果不等于 Runtime 已验证，也不代替人工创作定稿。</p>}
+
+        <section className="field-card" aria-label="保存审核记录">
+          <h4>正式审核记录</h4>
+          <p>普通检查只预览结果。此操作会把对已保存修订的审核证据写入工作台，并将修订号增加一次；它不会修改设计内容或写入 Canon。</p>
+          <button className="button-secondary" type="button" disabled={!canPersistReview} onClick={props.onPersistReview}>
+            {props.busy ? "正在保存审核记录…" : "保存本次审核记录"}
+          </button>
+          {reviewGateReason && <p role="status">{reviewGateReason}</p>}
+          {!props.draft && <button className="button-secondary" type="button" disabled={props.busy} onClick={props.onSaveDraft}>保存当前草稿</button>}
+          {props.hasUnsavedChanges && <button className="button-secondary" type="button" disabled={props.busy} onClick={props.onSaveDraft}>保存未保存修改</button>}
+        </section>
       </>}
     </div>
-    <section className="field-card full" aria-label="保存审核记录">
-      <p className="section-label">正式审核记录</p>
-      <p>这会把检查结果保存到当前草稿修订并更新审核状态；它不会写入 Canon。</p>
-      <button
-        className="button-secondary"
-        type="button"
-        disabled={!props.draft || !props.evaluation || props.hasUnsavedChanges || props.busy}
-        onClick={props.onPersistReview}
-      >
-        保存本次审核记录
-      </button>
-      {props.draft?.review_state === "VALIDATED" && <p role="status">审核记录已保存 · 修订 {props.draft.revision}</p>}
-    </section>
+
     <div className="field-card full">
       <p className="section-label">正式世界观写回</p>
-      <p>草稿保存和 Canon 写回分开。写回仅接受 allowlist 中的既有角色记录；不会创建角色 Registry 条目。</p>
-      <button className="button-secondary" disabled={!props.draft || props.draft.review_state !== "VALIDATED" || props.evaluation?.mechanism_verification?.verified !== true || props.busy || props.kit.source_world !== "local_canon"} onClick={props.onPreview}>预览正式写回差异</button>
+      <p>写回是独立且明确的操作，仅适用于已有本地 Canon 角色。Studio 创作定稿、Runtime 编译与 Runtime 验证状态分别展示。</p>
+      <button className="button-secondary" disabled={Boolean(writebackGateReason)} onClick={props.onPreview}>预览正式写回差异</button>
+      {writebackGateReason && <div role="status">
+        <p>{writebackGateReason}</p>
+        {writebackGateReason.includes("配队推演") && <button className="button-secondary" type="button" onClick={props.onOpenSimulation}>前往配队推演</button>}
+      </div>}
       {props.preview && <>
-        <pre className="combat-json-readonly">{JSON.stringify({target_section: props.preview.target_section, source_fingerprint: props.preview.source_fingerprint, previous_v2_kit: props.preview.previous_v2_kit, proposed_v2_kit: props.preview.proposed_v2_kit}, null, 2)}</pre>
-        <label className="combat-confirm-writeback">
-          <input type="checkbox" checked={props.confirmed} onChange={(event) => props.setConfirmed(event.target.checked)} />我已检查差异，确认写入正式角色战斗资料
-        </label>
-        <button className="button-primary" disabled={!props.confirmed || props.busy} onClick={props.onWriteback}>确认写入世界观</button>
+        <p role="status">写回差异已生成；尚未修改正式 Canon。</p>
+        <details><summary>查看完整写回数据</summary><pre className="combat-json-readonly">{JSON.stringify({target_section: props.preview.target_section, source_fingerprint: props.preview.source_fingerprint, previous_v2_kit: props.preview.previous_v2_kit, proposed_v2_kit: props.preview.proposed_v2_kit}, null, 2)}</pre></details>
+        <label className="combat-confirm-writeback"><input type="checkbox" checked={props.confirmed} onChange={(event) => props.setConfirmed(event.target.checked)} />我已检查差异，确认写入正式角色战斗资料</label>
+        <button className="button-primary" disabled={!props.confirmed || props.busy} onClick={props.onWriteback}>{props.busy ? "正在写入…" : "确认写入世界观"}</button>
+        {!props.confirmed && <p role="status">请先勾选上方确认框，再执行正式写回。</p>}
       </>}
     </div>
   </div>;
