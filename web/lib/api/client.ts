@@ -71,6 +71,9 @@ import type {
 } from "./types";
 import type {
   CombatAuthoringDraftCreateResponse,
+  CombatDesignerFailureIssue,
+  CombatDesignerFailureSummary,
+  CombatDesignerRunStatusEvidence,
   CombatDesignFirstHistoryResponse,
   CombatDesignerGenerationRun,
   CombatProviderBudgetStatus,
@@ -1013,6 +1016,138 @@ function isIntegratedNumericDesign(value: unknown): boolean {
     && Object.values(value.fingerprints).every((item) => typeof item === "string");
 }
 
+function isCombatGenerationStatus(
+  value: unknown,
+): value is CombatDesignerGenerationRun["status"] {
+  return value === "QUEUED"
+    || value === "RUNNING"
+    || value === "FAILED"
+    || value === "CANCELLED"
+    || value === "SUCCEEDED"
+    || value === "INTERRUPTED_UNKNOWN";
+}
+
+function isCombatDesignerRunStatusEvidence(value: unknown): value is CombatDesignerRunStatusEvidence {
+  if (!isRecord(value)) return false;
+  const terminal = value.terminal_failure_diagnostic;
+  const terminalDiagnosticValid = terminal === undefined
+    || (isRecord(terminal)
+      && typeof terminal.diagnostic_reference === "string"
+      && typeof terminal.terminal_write_attempt_id === "string"
+      && (typeof terminal.provider_attempt_id === "string" || terminal.provider_attempt_id === null)
+      && typeof terminal.stage === "string"
+      && typeof terminal.reason_code === "string"
+      && (terminal.persisted_status === "QUEUED" || terminal.persisted_status === "RUNNING")
+      && typeof terminal.persisted_revision === "number"
+      && (typeof terminal.terminal_write_exception_type === "string" || terminal.terminal_write_exception_type === null)
+      && terminal.terminal_state_persisted === false
+      && terminal.terminalization_outcome === "TERMINAL_WRITE_FAILED");
+
+  return value.schema_version === "combat-generation-status-evidence/1"
+    && typeof value.run_id === "string"
+    && (value.source === "DATABASE" || value.source === "TERMINAL_WRITE_DIAGNOSTIC")
+    && (value.confidence === "AUTHORITATIVE" || value.confidence === "PERSISTED_ONLY"
+      || value.confidence === "VERIFIED" || value.confidence === "UNCONFIRMED")
+    && ["MISSING", "UNREADABLE", "INVALID", "STALE", "MATCHED", "SUPERSEDED_BY_DATABASE_TERMINAL"]
+      .includes(String(value.diagnostic_status))
+    && isCombatGenerationStatus(value.persisted_status)
+    && isCombatGenerationStatus(value.effective_status)
+    && typeof value.persisted_revision === "number"
+    && typeof value.database_updated_at === "string"
+    && typeof value.database_terminal_state_exists === "boolean"
+    && typeof value.terminal_state_persisted === "boolean"
+    && terminalDiagnosticValid;
+}
+
+function isCombatDesignerFailureIssue(value: unknown): value is CombatDesignerFailureIssue {
+  return isRecord(value)
+    && (value.source === "INITIAL_RESPONSE" || value.source === "AUTO_REPAIR")
+    && typeof value.field_path === "string"
+    && typeof value.label === "string"
+    && typeof value.rule_code === "string"
+    && typeof value.error_type === "string"
+    && typeof value.reason === "string"
+    && (typeof value.expected_type === "string" || value.expected_type === null)
+    && (typeof value.actual_type === "string" || value.actual_type === null);
+}
+
+function isCombatDesignerFailureSummary(value: unknown): value is CombatDesignerFailureSummary {
+  if (!isRecord(value)) return false;
+  const repair = value.repair;
+  const impact = value.impact;
+  const nextAction = value.next_action;
+  const providerUsage = value.provider_usage;
+  const diagnostics = value.diagnostics;
+  const validProviderUsage = (usage: unknown): boolean => isRecord(usage)
+    && (typeof usage.calls === "number" || usage.calls === null)
+    && (typeof usage.transport_attempts === "number" || usage.transport_attempts === null)
+    && (typeof usage.transport_retries === "number" || usage.transport_retries === null)
+    && (typeof usage.input_tokens === "number" || usage.input_tokens === null)
+    && (typeof usage.output_tokens === "number" || usage.output_tokens === null)
+    && (typeof usage.total_tokens === "number" || usage.total_tokens === null)
+    && typeof usage.usage_complete === "boolean";
+
+  return value.schema_version === "combat-generation-failure-summary/1"
+    && (value.status === "FAILED" || value.status === "INTERRUPTED_UNKNOWN")
+    && ["TERMINAL_STATUS_UNKNOWN", "CAS_CONFLICT", "DATABASE_WRITE_FAILED", "PROVIDER_TIMEOUT",
+      "PROVIDER_RATE_LIMITED", "PROVIDER_UNAVAILABLE", "PROVIDER_NETWORK_FAILURE",
+      "PROVIDER_AUTHENTICATION_FAILED", "PROVIDER_CONTEXT_LIMIT", "PROVIDER_REFUSAL",
+      "PROVIDER_CONFIGURATION_INVALID", "PROVIDER_REQUEST_FAILED", "PROVIDER_HTTP_ERROR",
+      "OUTPUT_TRUNCATED", "NUMERIC_CALIBRATION_FAILED", "MECHANISM_CONTRACT_INVALID",
+      "OUTPUT_SCHEMA_INVALID", "CANON_VALIDATION_FAILED", "DESIGN_STAGE_FAILED", "UNKNOWN"]
+      .includes(String(value.category))
+    && typeof value.title === "string"
+    && typeof value.stage === "string"
+    && typeof value.stage_label === "string"
+    && typeof value.reason === "string"
+    && typeof value.progress_text === "string"
+    && Array.isArray(value.affected_fields)
+    && value.affected_fields.every(isCombatDesignerFailureIssue)
+    && isRecord(repair)
+    && ["SUCCEEDED", "FAILED", "NOT_ATTEMPTED", "SKIPPED", "UNKNOWN"].includes(String(repair.status))
+    && (typeof repair.attempts === "number" || repair.attempts === null)
+    && Array.isArray(repair.remaining_issues)
+    && repair.remaining_issues.every(isCombatDesignerFailureIssue)
+    && typeof repair.text === "string"
+    && isRecord(impact)
+    && ["SKILL_CANDIDATE_AVAILABLE", "NUMERIC_CANDIDATE_AVAILABLE", "CORE_CONCEPT_ONLY", "NO_CANDIDATE"]
+      .includes(String(impact.candidate_status))
+    && ["NOT_WRITTEN", "ACCEPTANCE_RECORDED", "UNKNOWN"].includes(String(impact.draft_write_status))
+    && (typeof impact.draft_id === "string" || impact.draft_id === null)
+    && (typeof impact.draft_revision === "number" || impact.draft_revision === null)
+    && ["NOT_PUBLISHED", "UNKNOWN"].includes(String(impact.canon_write_status))
+    && (typeof impact.last_successful_stage === "string" || impact.last_successful_stage === null)
+    && (typeof impact.last_successful_stage_label === "string" || impact.last_successful_stage_label === null)
+    && Array.isArray(impact.not_started_stages)
+    && impact.not_started_stages.every((item) => typeof item === "string")
+    && typeof impact.text === "string"
+    && isRecord(nextAction)
+    && ["CHECK_STATUS", "CHECK_PROVIDER_STATUS", "EXPLICIT_RESUME", "CHECK_CURRENT_DRAFT",
+      "CHECK_PERSISTENCE_STATE", "REVIEW_BEFORE_NEW_RUN"].includes(String(nextAction.kind))
+    && typeof nextAction.text === "string"
+    && typeof nextAction.provider_call_may_occur === "boolean"
+    && validProviderUsage(providerUsage)
+    && isRecord(diagnostics)
+    && typeof diagnostics.run_id === "string"
+    && typeof diagnostics.provider === "string"
+    && typeof diagnostics.model === "string"
+    && typeof diagnostics.stage === "string"
+    && (typeof diagnostics.error_code === "string" || diagnostics.error_code === null)
+    && (typeof diagnostics.reason_code === "string" || diagnostics.reason_code === null)
+    && (typeof diagnostics.response_contract === "string" || diagnostics.response_contract === null)
+    && (typeof diagnostics.provider_http_status === "number" || diagnostics.provider_http_status === null)
+    && (typeof diagnostics.provider_call_status === "string" || diagnostics.provider_call_status === null)
+    && (typeof diagnostics.diagnostic_reference === "string" || diagnostics.diagnostic_reference === null)
+    && Array.isArray(diagnostics.field_errors)
+    && diagnostics.field_errors.every(isCombatDesignerFailureIssue)
+    && Array.isArray(diagnostics.repair_field_errors)
+    && diagnostics.repair_field_errors.every(isCombatDesignerFailureIssue)
+    && isRecord(diagnostics.status_evidence)
+    && validProviderUsage(diagnostics.provider_usage)
+    && (typeof diagnostics.artifact_status === "string" || diagnostics.artifact_status === null)
+    && typeof value.copy_text === "string";
+}
+
 function isCombatSkillKitGenerationRun(value: unknown): value is CombatDesignerGenerationRun {
   return isRecord(value)
     && value.schema_version === "combat-skillkit-generation-run/2.0"
@@ -1098,7 +1233,13 @@ function isCombatSkillKitGenerationRun(value: unknown): value is CombatDesignerG
       ))
     && value.manual_resume_call_limit === (value.generation_mode === "design_first" ? 0 : 1)
     && typeof value.created_at === "string"
-    && typeof value.updated_at === "string";
+    && typeof value.updated_at === "string"
+    && (!Object.hasOwn(value, "persisted_status") || isCombatGenerationStatus(value.persisted_status))
+    && (!Object.hasOwn(value, "effective_status") || isCombatGenerationStatus(value.effective_status))
+    && (!Object.hasOwn(value, "status_evidence") || isCombatDesignerRunStatusEvidence(value.status_evidence))
+    && (!Object.hasOwn(value, "failure_summary")
+      || value.failure_summary === null
+      || isCombatDesignerFailureSummary(value.failure_summary));
 }
 
 function isStageBRepairWorkspace(value: unknown): value is CombatSkillKitStageBRepairWorkspace {

@@ -14784,7 +14784,7 @@ function EvaluationPanel(props: {
                   <dt>原始说明</dt><dd>{finding.message}</dd>
                   <dt>原始建议</dt><dd>{finding.suggestion}</dd>
                   <dt>是否阻断当前 SkillKit 审核</dt><dd>{finding.blocking ? "是" : "否"}</dd>
-                  <dt>是否仅需人工确认</dt><dd>{finding.approval_only ? "是" : "否"}</dd>
+                  <dt>是否仅需人工确认</dt><dd>{"approval_only" in finding && finding.approval_only === true ? "是" : "否"}</dd>
                   <pre className="combat-json-readonly">{JSON.stringify(finding, null, 2)}</pre>
                 </dl>
               </details>

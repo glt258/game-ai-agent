@@ -70,6 +70,126 @@ export interface CombatProviderBudgetStatus {
   cost_estimate: "UNKNOWN";
 }
 
+export interface CombatDesignerRunStatusEvidence {
+  schema_version: "combat-generation-status-evidence/1";
+  run_id: string;
+  source: "DATABASE" | "TERMINAL_WRITE_DIAGNOSTIC";
+  confidence: "AUTHORITATIVE" | "PERSISTED_ONLY" | "VERIFIED" | "UNCONFIRMED";
+  diagnostic_status: "MISSING" | "UNREADABLE" | "INVALID" | "STALE" | "MATCHED" | "SUPERSEDED_BY_DATABASE_TERMINAL";
+  persisted_status: BaseCombatGenerationRun["status"];
+  effective_status: BaseCombatGenerationRun["status"];
+  persisted_revision: number;
+  database_updated_at: string;
+  database_terminal_state_exists: boolean;
+  terminal_state_persisted: boolean;
+  terminal_failure_diagnostic?: {
+    diagnostic_reference: string;
+    terminal_write_attempt_id: string;
+    provider_attempt_id: string | null;
+    stage: string;
+    reason_code: string;
+    persisted_status: "QUEUED" | "RUNNING";
+    persisted_revision: number;
+    terminal_write_exception_type: string | null;
+    terminal_state_persisted: false;
+    terminalization_outcome: "TERMINAL_WRITE_FAILED";
+  };
+}
+
+export type CombatDesignerFailureCategory =
+  | "TERMINAL_STATUS_UNKNOWN"
+  | "CAS_CONFLICT"
+  | "DATABASE_WRITE_FAILED"
+  | "PROVIDER_TIMEOUT"
+  | "PROVIDER_RATE_LIMITED"
+  | "PROVIDER_UNAVAILABLE"
+  | "PROVIDER_NETWORK_FAILURE"
+  | "PROVIDER_AUTHENTICATION_FAILED"
+  | "PROVIDER_CONTEXT_LIMIT"
+  | "PROVIDER_REFUSAL"
+  | "PROVIDER_CONFIGURATION_INVALID"
+  | "PROVIDER_REQUEST_FAILED"
+  | "PROVIDER_HTTP_ERROR"
+  | "OUTPUT_TRUNCATED"
+  | "NUMERIC_CALIBRATION_FAILED"
+  | "MECHANISM_CONTRACT_INVALID"
+  | "OUTPUT_SCHEMA_INVALID"
+  | "CANON_VALIDATION_FAILED"
+  | "DESIGN_STAGE_FAILED"
+  | "UNKNOWN";
+
+export interface CombatDesignerFailureIssue {
+  source: "INITIAL_RESPONSE" | "AUTO_REPAIR";
+  field_path: string;
+  label: string;
+  rule_code: string;
+  error_type: string;
+  reason: string;
+  expected_type: string | null;
+  actual_type: string | null;
+}
+
+export interface CombatDesignerFailureSummary {
+  schema_version: "combat-generation-failure-summary/1";
+  status: "FAILED" | "INTERRUPTED_UNKNOWN";
+  category: CombatDesignerFailureCategory;
+  title: string;
+  stage: string;
+  stage_label: string;
+  reason: string;
+  progress_text: string;
+  affected_fields: CombatDesignerFailureIssue[];
+  repair: {
+    status: "SUCCEEDED" | "FAILED" | "NOT_ATTEMPTED" | "SKIPPED" | "UNKNOWN";
+    attempts: number | null;
+    remaining_issues: CombatDesignerFailureIssue[];
+    text: string;
+  };
+  impact: {
+    candidate_status: "SKILL_CANDIDATE_AVAILABLE" | "NUMERIC_CANDIDATE_AVAILABLE" | "CORE_CONCEPT_ONLY" | "NO_CANDIDATE";
+    draft_write_status: "NOT_WRITTEN" | "ACCEPTANCE_RECORDED" | "UNKNOWN";
+    draft_id: string | null;
+    draft_revision: number | null;
+    canon_write_status: "NOT_PUBLISHED" | "UNKNOWN";
+    last_successful_stage: string | null;
+    last_successful_stage_label: string | null;
+    not_started_stages: string[];
+    text: string;
+  };
+  next_action: {
+    kind: "CHECK_STATUS" | "CHECK_PROVIDER_STATUS" | "EXPLICIT_RESUME" | "CHECK_CURRENT_DRAFT" | "CHECK_PERSISTENCE_STATE" | "REVIEW_BEFORE_NEW_RUN";
+    text: string;
+    provider_call_may_occur: boolean;
+  };
+  provider_usage: {
+    calls: number | null;
+    transport_attempts: number | null;
+    transport_retries: number | null;
+    input_tokens: number | null;
+    output_tokens: number | null;
+    total_tokens: number | null;
+    usage_complete: boolean;
+  };
+  diagnostics: {
+    run_id: string;
+    provider: string;
+    model: string;
+    stage: string;
+    error_code: string | null;
+    reason_code: string | null;
+    response_contract: string | null;
+    provider_http_status: number | null;
+    provider_call_status: string | null;
+    diagnostic_reference: string | null;
+    field_errors: CombatDesignerFailureIssue[];
+    repair_field_errors: CombatDesignerFailureIssue[];
+    status_evidence: Record<string, unknown>;
+    provider_usage: CombatDesignerFailureSummary["provider_usage"];
+    artifact_status: string | null;
+  };
+  copy_text: string;
+}
+
 export interface CombatAuthoringStructuredMechanicContract {
   combinations: Array<{
     kind: string[];
@@ -139,10 +259,9 @@ type BaseSkillProposal = NonNullable<BaseCombatGenerationRun["authoring_skill_pr
 
 export type CombatDesignerSkillProposal = Omit<
   BaseSkillProposal,
-  "before" | "skill" | "compatibility_status" | "status"
+  "skill" | "compatibility_status" | "status"
 > & {
   skill: CombatAuthoringDraftSkill;
-  before?: CombatAuthoringDraftSkill | null;
   compatibility_status?: BaseSkillProposal["compatibility_status"];
   status?: BaseSkillProposal["status"];
   typed_text_review?: CombatV6TypedTextReview;
@@ -151,6 +270,10 @@ export type CombatDesignerSkillProposal = Omit<
 
 export type CombatDesignerGenerationRun = Omit<BaseCombatGenerationRun, "authoring_skill_proposals"> & {
   authoring_skill_proposals?: CombatDesignerSkillProposal[];
+  persisted_status?: BaseCombatGenerationRun["status"];
+  effective_status?: BaseCombatGenerationRun["status"];
+  status_evidence?: CombatDesignerRunStatusEvidence;
+  failure_summary?: CombatDesignerFailureSummary | null;
 };
 
 declare module "./types" {

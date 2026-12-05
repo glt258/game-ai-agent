@@ -1,6 +1,6 @@
 import {useState} from "react";
 import {ApiClientError, apiClient} from "../../lib/api/client";
-import type {CombatV6CandidateImpact, CombatV6CandidateSelection} from "../../lib/api/types";
+import type {CombatSkillSlotV2, CombatV6CandidateImpact, CombatV6CandidateSelection} from "../../lib/api/types";
 import type {CombatDesignerGenerationRun} from "../../lib/api/combat-designer-types";
 import {presentCombatDiagnosticMessage, skillLabel, skillSlotFromDiagnosticPath, type CurrentDraftValidation} from "./diagnostics";
 import {numericGroupId, presentAuthoringAction} from "./presentation";
@@ -109,7 +109,7 @@ function V6CandidateAcceptancePanelState({
   const [mode, setMode] = useState<"FULL" | "PARTIAL">(
     bridge || acceptanceCoverage.status === "PARTIAL" || acceptedScopeUnknown ? "PARTIAL" : "FULL",
   );
-  const [skillSlots, setSkillSlots] = useState<string[]>([]);
+  const [skillSlots, setSkillSlots] = useState<CombatSkillSlotV2[]>([]);
   const [constellationIds, setConstellationIds] = useState<string[]>([]);
   const [numericTargetIds, setNumericTargetIds] = useState<string[]>([]);
   const [numericSourceDefault, setNumericSourceDefault] = useState<"INITIAL" | "CALIBRATED">("INITIAL");
@@ -441,7 +441,7 @@ function V6CandidateAcceptancePanelState({
     }
   };
 
-  const setChoice = (list: string[], item: string, checked: boolean): string[] =>
+  const setChoice = <T extends string>(list: T[], item: T, checked: boolean): T[] =>
     checked ? [...list, item] : list.filter((value) => value !== item);
 
   const historyOnly = stageBOnly || readOnly || acceptedScopeUnknown;
