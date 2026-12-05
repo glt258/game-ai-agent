@@ -10565,6 +10565,14 @@ export function CombatDesigner() {
     try {
       const record = await apiClient.getCombatSkillKitDraft(draftId);
       if (!isCurrentOperation()) return;
+      const runtimeAuthoringSource = asRecord(record.kit.authoring_source);
+      const isCompiledRuntimeCandidate = typeof runtimeAuthoringSource?.authoring_draft_id === "string";
+      if (isCompiledRuntimeCandidate) {
+        // WHY: A compiled Runtime candidate is a separate SkillKit Draft, not
+        // the generation Run that produced its Authoring Draft. Clear the old
+        // tab-local Run pointer before the restore effect can select it again.
+        sessionStorage.removeItem(`combat-skillkit-generation:${record.character_id}`);
+      }
       if (expectedCharacter && record.character_id !== expectedCharacter) {
         throw new Error("所选草稿与当前角色不匹配；已阻止读取其他角色的草稿。");
       }
@@ -10708,14 +10716,6 @@ export function CombatDesigner() {
         ? linkedRun.final_kit
         : null;
 
-      const runtimeAuthoringSource = asRecord(record.kit.authoring_source);
-      const isCompiledRuntimeCandidate = typeof runtimeAuthoringSource?.authoring_draft_id === "string";
-      if (isCompiledRuntimeCandidate) {
-        // WHY: A compiled Runtime candidate is a separate SkillKit Draft, not
-        // the generation Run that produced its Authoring Draft. Clear the old
-        // tab-local Run pointer before the restore effect can select it again.
-        sessionStorage.removeItem(`combat-skillkit-generation:${record.character_id}`);
-      }
       selectedCharacterIdRef.current = record.character_id;
       kitEditRevisionRef.current += 1;
       setDraftRecord(null);
