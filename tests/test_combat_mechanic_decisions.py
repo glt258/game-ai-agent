@@ -379,6 +379,19 @@ def test_manual_wording_rejection_and_conflicts_do_not_accept_other_policies(tmp
         client.__exit__(None, None, None)
 
 
+def _mark_run_legacy_full_for_browser(service, run_id):
+    """Model a completed synthetic Run with the legacy review scope."""
+    with PersistenceUnitOfWork(service.database_path) as unit:
+        run = unit.combat_skillkit_generation_runs.get(run_id)
+        legacy_scope = [item for item in run.scope if item != "product_workbench_vnext"]
+        assert legacy_scope != run.scope
+        unit.combat_skillkit_generation_runs.update(
+            run_id,
+            expected_revision=run.revision,
+            scope=legacy_scope,
+        )
+
+
 @pytest.mark.combat_browser
 @pytest.mark.skipif(os.environ.get('COMBAT_MECHANIC_DECISION_BROWSER') != '1', reason='Requires original port 3000')
 def test_decisions_are_reviewed_by_real_clicks_without_accepting_the_whole_numeric_proposal(tmp_path):
@@ -386,6 +399,7 @@ def test_decisions_are_reviewed_by_real_clicks_without_accepting_the_whole_numer
     from playwright.sync_api import expect, sync_playwright
 
     service, provider, client, run_id, fixture = seeded_decision_service(tmp_path)
+    _mark_run_legacy_full_for_browser(service, run_id)
     try:
         before = client.get(_url(run_id)).json()
         mutations = []

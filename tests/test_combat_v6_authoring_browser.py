@@ -132,7 +132,7 @@ def test_v6_candidate_revision_and_typed_review_by_browser(tmp_path, combat_brow
             review_page = review_context.new_page()
             review_page.route("**/api/**", route_api)
             review_page.goto(browser_url(
-                f"/skills?character_id={CHARACTER_ID}&draft_id={source.draft_id}"
+                f"/skills?character_id={CHARACTER_ID}&draft_id={source.draft_id}&run_id={run['run_id']}"
                 "&view=review&skill=sk-e"
             ))
             candidate_panel = review_page.get_by_test_id("v6-candidate-acceptance")

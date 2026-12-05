@@ -165,7 +165,7 @@ def test_complete_authoring_to_runtime_writeback_by_real_browser_clicks(tmp_path
             route.fulfill(status=response.status_code, body=response.content, content_type="application/json")
 
         page.route("**/api/**", route_api)
-        authoring_url = combat_browser_url(f"/skills?character_id={character.character_id}&draft_id={record.draft_id}&run_id={run_id}")
+        authoring_url = combat_browser_url(f"/skills?character_id={character.character_id}&draft_id={record.draft_id}")
         page.goto(authoring_url)
         editor = page.get_by_label("可编辑创作草稿")
         expect(editor).to_be_visible(timeout=30000)
@@ -206,7 +206,13 @@ def test_complete_authoring_to_runtime_writeback_by_real_browser_clicks(tmp_path
         review.get_by_text("高级操作 · Runtime 候选", exact=True).click()
         review.get_by_role("button", name="编译为 Runtime 候选", exact=True).click()
         expect(review).to_contain_text("候选已编译，尚未验证", timeout=15000)
+        runtime_draft_id = client.get(draft_url).json()["runtime_candidate"]["draft_id"]
         review.get_by_role("button", name="打开 Runtime 验证").click()
+        page.wait_for_function(
+            "draftId => new URL(window.location.href).searchParams.get('draft_id') === draftId",
+            runtime_draft_id,
+            timeout=15_000,
+        )
         page.get_by_role("tab", name="配队推演", exact=True).click()
         page.get_by_label("离散事件序列", exact=False).fill(json.dumps([{"kind": "use_skill", "actor_id": character.character_id, "skill_id": "e", "at_ms": 0, "source_action_id": "e_setup", "target_id": "enemy_1"}]))
         page.get_by_label("实验推演规则").fill(json.dumps({"expected_behaviors": [{"expectation_id": "ready_created", "feature_id": "state_lifecycle", "kind": "state_exists", "reference_id": "ready", "expected_value": True}]}))

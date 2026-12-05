@@ -83,6 +83,19 @@ def _seed_numeric_draft(client, run_id):
     return response.json()
 
 
+def _mark_run_legacy_full_for_browser(service, run_id):
+    """Model a completed synthetic Run with the legacy review scope."""
+    with PersistenceUnitOfWork(service.database_path) as unit:
+        run = unit.combat_skillkit_generation_runs.get(run_id)
+        legacy_scope = [item for item in run.scope if item != "product_workbench_vnext"]
+        assert legacy_scope != run.scope
+        unit.combat_skillkit_generation_runs.update(
+            run_id,
+            expected_revision=run.revision,
+            scope=legacy_scope,
+        )
+
+
 def _seed_pending_numeric_audit(service, run_id, revision, values, attempt_id):
     """Keep a synthetic pending numeric proposal in the isolated run audit."""
     payload = {
@@ -641,6 +654,7 @@ def test_group_numeric_issue_requires_action_choice_then_reuses_pending_value_in
     service, _ = _service(tmp_path, provider)
     with TestClient(create_app(database_path=service.database_path, combat_designer_service=service)) as client:
         run_id = _start_authoring(client)
+        _mark_run_legacy_full_for_browser(service, run_id)
         before = _seed_numeric_draft(client, run_id)
         # Seed two real typed damage actions. Free-text edits must not create
         # NumericTargets, so this fixture establishes the controlled source
@@ -886,6 +900,7 @@ def test_partial_failure_is_visible_editable_revalidated_and_accepted_in_browser
     service, _ = _service(tmp_path, provider)
     with TestClient(create_app(database_path=service.database_path, combat_designer_service=service)) as client:
         run_id = _start_authoring(client)
+        _mark_run_legacy_full_for_browser(service, run_id)
         before = _seed_numeric_draft(client, run_id)
         mutations = []
         original_states = copy.deepcopy(before['draft']['states'])
