@@ -716,7 +716,7 @@ def test_group_numeric_issue_requires_action_choice_then_reuses_pending_value_in
             page.on("dialog", lambda dialog: (dialogs.append(dialog.message), dialog.dismiss()))
             page.on("request", lambda request: requests.append(request.post_data_json)
                     if request.method == "POST" and request.url.endswith("/authoring-draft/propose-numeric") else None)
-            page.goto(combat_browser_url(f"/skills?character_id=test_striker&draft_id={before_repair['draft_id']}"))
+            page.goto(combat_browser_url(f"/skills?character_id=test_striker&draft_id={before_repair['draft_id']}&run_id={run_id}"))
             editor = page.get_by_label("可编辑创作草稿")
             expect(editor).to_be_visible(timeout=30000)
             editor.locator('[data-product-step="review"]').click()
@@ -946,7 +946,7 @@ def test_partial_failure_is_visible_editable_revalidated_and_accepted_in_browser
 
             page.route('**/api/**', route_api)
             page.on('dialog', lambda dialog: dialog.accept())
-            page.goto(combat_browser_url('/skills?character_id=test_striker&draft_id=' + before['draft_id']))
+            page.goto(combat_browser_url('/skills?character_id=test_striker&draft_id=' + before['draft_id'] + '&run_id=' + run_id))
             editor = page.get_by_label('可编辑创作草稿')
             expect(editor).to_be_visible(timeout=30000)
             editor.locator('[data-product-step="numbers"]').click()

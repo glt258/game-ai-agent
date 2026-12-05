@@ -165,7 +165,7 @@ def test_complete_authoring_to_runtime_writeback_by_real_browser_clicks(tmp_path
             route.fulfill(status=response.status_code, body=response.content, content_type="application/json")
 
         page.route("**/api/**", route_api)
-        authoring_url = combat_browser_url(f"/skills?character_id={character.character_id}&draft_id={record.draft_id}")
+        authoring_url = combat_browser_url(f"/skills?character_id={character.character_id}&draft_id={record.draft_id}&run_id={run_id}")
         page.goto(authoring_url)
         editor = page.get_by_label("可编辑创作草稿")
         expect(editor).to_be_visible(timeout=30000)

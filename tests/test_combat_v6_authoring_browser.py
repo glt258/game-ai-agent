@@ -128,7 +128,8 @@ def test_v6_candidate_revision_and_typed_review_by_browser(tmp_path, combat_brow
             assert client.get(draft_path).json()["draft"] == original_draft
 
             # Keep the local editor value intact while a clean page checks the persisted candidate.
-            review_page = page.context.new_page()
+            review_context = browser.new_context(viewport={"width": 1600, "height": 1100})
+            review_page = review_context.new_page()
             review_page.route("**/api/**", route_api)
             review_page.goto(browser_url(
                 f"/skills?character_id={CHARACTER_ID}&draft_id={source.draft_id}"

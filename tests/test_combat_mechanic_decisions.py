@@ -427,7 +427,7 @@ def test_decisions_are_reviewed_by_real_clicks_without_accepting_the_whole_numer
                 route.fulfill(status=response.status_code, body=response.content, content_type='application/json')
 
             page.route('**/api/**', route_api)
-            page.goto('http://127.0.0.1:3000/skills?character_id=test_striker&draft_id=' + before['draft_id'])
+            page.goto('http://127.0.0.1:3000/skills?character_id=test_striker&draft_id=' + before['draft_id'] + '&run_id=' + run_id)
             editor = page.get_by_label('可编辑创作草稿')
             expect(editor).to_be_visible(timeout=30000)
             editor.locator('[data-product-step="numbers"]').click()
