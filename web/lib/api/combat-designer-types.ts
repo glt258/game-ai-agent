@@ -137,9 +137,14 @@ export interface CombatMechanicRecoveryProposal {
 
 type BaseSkillProposal = NonNullable<BaseCombatGenerationRun["authoring_skill_proposals"]>[number];
 
-export type CombatDesignerSkillProposal = Omit<BaseSkillProposal, "before" | "skill"> & {
+export type CombatDesignerSkillProposal = Omit<
+  BaseSkillProposal,
+  "before" | "skill" | "compatibility_status" | "status"
+> & {
   skill: CombatAuthoringDraftSkill;
   before?: CombatAuthoringDraftSkill | null;
+  compatibility_status?: BaseSkillProposal["compatibility_status"];
+  status?: BaseSkillProposal["status"];
   typed_text_review?: CombatV6TypedTextReview;
   typed_source_mechanics?: {reactive_damage?: Array<Record<string, unknown>>};
 };

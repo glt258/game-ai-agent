@@ -905,8 +905,10 @@ function isCombatAuthoringSkillProposal(
     || (Object.hasOwn(value, "typed_text_review") && !isCombatV6TypedTextReview(value.typed_text_review))) return false;
 
   const typedSource = value.typed_source_mechanics;
-  return (value.compatibility_status === "CURRENT" || value.compatibility_status === "STALE")
-    && (value.status === "REVIEW_REQUIRED" || value.status === "STALE")
+  return (!Object.hasOwn(value, "compatibility_status")
+    || value.compatibility_status === "CURRENT" || value.compatibility_status === "STALE")
+    && (!Object.hasOwn(value, "status")
+      || value.status === "REVIEW_REQUIRED" || value.status === "STALE")
     && (!Object.hasOwn(value, "typed_source_mechanics")
     || (isRecord(typedSource)
       && (!Object.hasOwn(typedSource, "reactive_damage")
