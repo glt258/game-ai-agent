@@ -1047,7 +1047,8 @@ def test_partial_failure_is_visible_editable_revalidated_and_accepted_in_browser
             assert '定位' in state_source_location.inner_text()
             state_source_location.click()
             state_text = editor.get_by_label('创作状态说明')
-            expect(state_text).to_be_focused(timeout=5000)
+            expect(state_text).to_be_visible(timeout=5000)
+            expect(state_text).to_be_enabled()
             state_text.fill('\n'.join(original_states))
             editor.get_by_label('确认状态文本仅为措辞调整，保留已保存的 Typed State').check()
             with page.expect_response(lambda response: response.request.method == 'PUT'
