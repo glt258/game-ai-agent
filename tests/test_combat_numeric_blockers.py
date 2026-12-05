@@ -901,9 +901,11 @@ def test_partial_failure_is_visible_editable_revalidated_and_accepted_in_browser
         mutations = []
         original_states = copy.deepcopy(before['draft']['states'])
         incomplete = copy.deepcopy(before['draft'])
-        # Simulate a stale binding fingerprint while preserving the historical
-        # source and Typed State data for the structured recovery workflow.
-        incomplete['typed_states_binding_fingerprint'] = '0' * 64
+        source_resources = before['draft']['core_concept']['resources']
+        assert source_resources
+        resource_id = source_resources[0]['resource_id']
+        resource_source_text = f'资源来源：{resource_id}'
+        incomplete['states'][0] = resource_source_text
         seeded = client.put(_url(run_id), json={'expected_revision': before['revision'], 'base_draft': before['draft'], 'draft': incomplete})
         assert seeded.status_code == 200
         before = seeded.json()
@@ -1054,8 +1056,8 @@ def test_partial_failure_is_visible_editable_revalidated_and_accepted_in_browser
                 '.combat-structured-state-row[data-state-source-index="0"]'
             )
             expect(bound_state).to_have_count(1)
-            confirmed_purpose = '人工复核后确认状态作用'
-            bound_state.get_by_label('状态作用').fill(confirmed_purpose)
+            bound_state.get_by_label('这条来源是什么').select_option('RESOURCE')
+            bound_state.get_by_label('对应的既有资源').select_option(resource_id)
             with page.expect_response(lambda response: response.request.method == 'PUT'
                 and response.url.endswith('/authoring-draft'), timeout=15000) as state_save:
                 state_editor.get_by_role(
@@ -1065,17 +1067,29 @@ def test_partial_failure_is_visible_editable_revalidated_and_accepted_in_browser
             restored_states = client.get(_url(run_id)).json()
             assert restored_states['typed_mechanic_sync']['states'] == 'CURRENT'
             restored_draft = restored_states['draft']
-            confirmed_state = restored_draft['typed_states'][0]
-            assert confirmed_state['purpose'] == confirmed_purpose
-            assert restored_draft['typed_states_binding_fingerprint'] != '0' * 64
-            expected_source_prefix = ' · '.join((
-                confirmed_state['state_id'],
-                confirmed_state['name'],
-                confirmed_purpose,
-                confirmed_state['lifecycle'],
+            assert restored_draft['states'][0] == resource_source_text
+            assert restored_draft['states'][1:len(original_states)] == original_states[1:]
+            assert [
+                state['state_id'] for state in restored_draft['typed_states']
+            ] == [
+                state['state_id'] for state in before['draft']['typed_states']
+            ]
+            source_decision = restored_draft['approved_mechanic_decisions'][
+                'historical_state_source:0'
+            ]
+            assert source_decision['kind'] == 'resource'
+            assert source_decision['resource_id'] == resource_id
+            preserved_state = before['draft']['typed_states'][0]
+            preserved_state_prefix = ' · '.join((
+                preserved_state['state_id'],
+                preserved_state['name'],
+                preserved_state['purpose'],
+                preserved_state['lifecycle'],
             ))
-            assert restored_draft['states'][0].startswith(expected_source_prefix)
-            assert restored_draft['states'][1:] == original_states[1:]
+            assert any(
+                state_text.startswith(preserved_state_prefix)
+                for state_text in restored_draft['states'][len(original_states):]
+            )
             editor.locator('[data-product-step="numbers"]').click()
             expect(panel.get_by_test_id('numeric-task-status')).to_be_visible(timeout=15000)
             panel.get_by_test_id('numeric-task-status').get_by_role('button', name='免费重新验证', exact=True).click()
