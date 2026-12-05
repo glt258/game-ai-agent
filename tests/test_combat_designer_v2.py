@@ -969,6 +969,7 @@ def test_authoring_finalization_and_runtime_status_are_distinct_in_browser(tmp_p
             expect(status).to_contain_text("创作已定稿")
             expect(status).to_contain_text("Runtime 状态：尚未编译或验证")
             assert canon_path.read_bytes() == canon_before
+            status.get_by_text("高级操作 · Runtime 候选", exact=True).click()
 
             with page.expect_response(
                 lambda response: response.request.method == "POST"

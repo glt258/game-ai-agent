@@ -152,6 +152,27 @@ def _route_browser_api_to_test_client(page, client, run_id):
                 "error_code": None,
             })
             return
+        if path == "/api/combat-designer/provider-budget":
+            route.fulfill(json={
+                "schema_version": "combat-provider-budget-status/1.0",
+                "guard_version": "combat-provider-transport-budget/1.0",
+                "guard_enabled": True,
+                "ready": True,
+                "provider": "fake",
+                "model": "offline-fake",
+                "configuration_error": None,
+                "max_transport_attempts": 6,
+                "max_attempts_per_logical_call": 3,
+                "stage_b_max_auto_repairs": 1,
+                "output_token_budgets": {
+                    "stage_a": 3072,
+                    "stage_b_mechanics": 8192,
+                    "stage_b_initial_values": 8192,
+                    "stage_c": 8192,
+                },
+                "cost_estimate": "UNKNOWN",
+            })
+            return
         response = client.request(
             request.method,
             path,
@@ -898,6 +919,27 @@ def test_partial_failure_is_visible_editable_revalidated_and_accepted_in_browser
                     return
                 if path == '/api/settings/llm':
                     route.fulfill(json={'schema_version': 'web-llm-provider-settings/0.1', 'configuration_source': 'user_settings', 'configuration_status': 'ready', 'provider': 'deepseek', 'model': 'deepseek-flash', 'base_url': 'https://api.deepseek.com', 'api_key_configured': True, 'api_key_masked': '••••••••', 'credential_source': 'user_settings', 'providers': [], 'error_code': None})
+                    return
+                if path == '/api/combat-designer/provider-budget':
+                    route.fulfill(json={
+                        'schema_version': 'combat-provider-budget-status/1.0',
+                        'guard_version': 'combat-provider-transport-budget/1.0',
+                        'guard_enabled': True,
+                        'ready': True,
+                        'provider': 'fake',
+                        'model': 'offline-fake',
+                        'configuration_error': None,
+                        'max_transport_attempts': 6,
+                        'max_attempts_per_logical_call': 3,
+                        'stage_b_max_auto_repairs': 1,
+                        'output_token_budgets': {
+                            'stage_a': 3072,
+                            'stage_b_mechanics': 8192,
+                            'stage_b_initial_values': 8192,
+                            'stage_c': 8192,
+                        },
+                        'cost_estimate': 'UNKNOWN',
+                    })
                     return
                 response = client.request(request.method, path, content=request.post_data_buffer, headers={'Content-Type': 'application/json'})
                 route.fulfill(status=response.status_code, body=response.content, content_type='application/json')

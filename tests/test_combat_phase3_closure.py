@@ -140,6 +140,27 @@ def test_complete_authoring_to_runtime_writeback_by_real_browser_clicks(tmp_path
             if path == "/api/settings/llm":
                 route.fulfill(json={"schema_version": "web-llm-provider-settings/0.1", "configuration_source": "user_settings", "configuration_status": "ready", "provider": "deepseek", "model": "deepseek-flash", "base_url": "https://api.deepseek.com", "api_key_configured": True, "api_key_masked": "••••••••", "credential_source": "user_settings", "providers": [], "error_code": None})
                 return
+            if path == "/api/combat-designer/provider-budget":
+                route.fulfill(json={
+                    "schema_version": "combat-provider-budget-status/1.0",
+                    "guard_version": "combat-provider-transport-budget/1.0",
+                    "guard_enabled": True,
+                    "ready": True,
+                    "provider": "fake",
+                    "model": "offline-fake",
+                    "configuration_error": None,
+                    "max_transport_attempts": 6,
+                    "max_attempts_per_logical_call": 3,
+                    "stage_b_max_auto_repairs": 1,
+                    "output_token_budgets": {
+                        "stage_a": 3072,
+                        "stage_b_mechanics": 8192,
+                        "stage_b_initial_values": 8192,
+                        "stage_c": 8192,
+                    },
+                    "cost_estimate": "UNKNOWN",
+                })
+                return
             response = client.request(request.method, path, content=request.post_data_buffer, headers={"Content-Type": "application/json"})
             route.fulfill(status=response.status_code, body=response.content, content_type="application/json")
 
@@ -182,6 +203,7 @@ def test_complete_authoring_to_runtime_writeback_by_real_browser_clicks(tmp_path
         expect(review).to_contain_text("创作设计已在 Studio 内定稿", timeout=15000)
         expect(review.get_by_label("Canon 发布状态")).to_contain_text("尚未发布")
         assert canon_path.read_bytes() == canon_before
+        review.get_by_text("高级操作 · Runtime 候选", exact=True).click()
         review.get_by_role("button", name="编译为 Runtime 候选", exact=True).click()
         expect(review).to_contain_text("候选已编译，尚未验证", timeout=15000)
         review.get_by_role("button", name="打开 Runtime 验证").click()
@@ -262,6 +284,27 @@ def test_design_check_preview_is_read_only_and_repairs_the_selected_skill_by_rea
             if request.method == "POST" and path == "/api/combat-designer/evaluate" and fail_next_evaluation:
                 fail_next_evaluation = False
                 route.fulfill(status=503, json={"error": {"code": "SYNTHETIC_CHECK_FAILURE", "message": "合成检查服务暂时不可用。", "stage": "evaluation", "retryable": False, "details": {}, "audit": None}})
+                return
+            if path == "/api/combat-designer/provider-budget":
+                route.fulfill(json={
+                    "schema_version": "combat-provider-budget-status/1.0",
+                    "guard_version": "combat-provider-transport-budget/1.0",
+                    "guard_enabled": True,
+                    "ready": True,
+                    "provider": "fake",
+                    "model": "offline-fake",
+                    "configuration_error": None,
+                    "max_transport_attempts": 6,
+                    "max_attempts_per_logical_call": 3,
+                    "stage_b_max_auto_repairs": 1,
+                    "output_token_budgets": {
+                        "stage_a": 3072,
+                        "stage_b_mechanics": 8192,
+                        "stage_b_initial_values": 8192,
+                        "stage_c": 8192,
+                    },
+                    "cost_estimate": "UNKNOWN",
+                })
                 return
             response = client.request(request.method, path, content=request.post_data_buffer, headers={"Content-Type": "application/json"})
             route.fulfill(status=response.status_code, body=response.content, content_type="application/json")

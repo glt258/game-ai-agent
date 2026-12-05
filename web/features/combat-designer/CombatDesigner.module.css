@@ -352,9 +352,22 @@
   min-width: 0;
 }
 
-.combatDesignerRoot :global(.combat-workspace-unified .combat-header-identity > .section-label),
-.combatDesignerRoot :global(.combat-workspace-unified .combat-header-identity > h1) {
+.combatDesignerRoot :global(.combat-workspace-unified .combat-header-identity > .section-label) {
   display: none;
+}
+
+/* Keep the page title available to assistive technology in the compact shell. */
+.combatDesignerRoot :global(.combat-workspace-unified .combat-header-identity > h1) {
+  display: block;
+  position: absolute;
+  left: -10000px;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  border: 0;
 }
 
 .combatDesignerRoot :global(.combat-workspace-unified .combat-current-draft) {
@@ -408,7 +421,7 @@
 
 .combatDesignerRoot :global(.combat-workspace-unified .combat-module-tab) { min-height: 34px; padding: 6px 10px; }
 .combatDesignerRoot :global(.combat-workspace-unified .combat-module-boundary) { display: none; }
-.combatDesignerRoot :global(.combat-workspace-unified > .combat-current-task) { display: none !important; }
+.combatDesignerRoot :global(.combat-workspace-unified > .combat-current-task:not([hidden])) { display: grid !important; }
 .combatDesignerRoot :global(.combat-workspace-unified > [data-testid="persisted-v6-candidate"]) { display: none !important; }
 .combatDesignerRoot :global(.combat-workspace-unified > .combat-candidate-discovery-error),
 .combatDesignerRoot :global(.combat-workspace-unified > .combat-feedback),
