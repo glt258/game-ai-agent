@@ -645,9 +645,10 @@ def test_group_numeric_issue_requires_action_choice_then_reuses_pending_value_in
     ])
     service, _ = _service(tmp_path, provider)
     with TestClient(create_app(database_path=service.database_path, combat_designer_service=service)) as client:
-        run_id = _start_authoring(client)
-        run_id = _clone_completed_run_as_legacy_full(client, run_id)
-        before = _seed_numeric_draft(client, run_id)
+        source_run_id = _start_authoring(client)
+        before = _seed_numeric_draft(client, source_run_id)
+        run_id = _clone_completed_run_as_legacy_full(client, source_run_id)
+        before = client.get(_url(run_id)).json()
         # Seed two real typed damage actions. Free-text edits must not create
         # NumericTargets, so this fixture establishes the controlled source
         # through the temporary repository rather than forging it through API.
@@ -893,9 +894,10 @@ def test_partial_failure_is_visible_editable_revalidated_and_accepted_in_browser
     ])
     service, _ = _service(tmp_path, provider)
     with TestClient(create_app(database_path=service.database_path, combat_designer_service=service)) as client:
-        run_id = _start_authoring(client)
-        run_id = _clone_completed_run_as_legacy_full(client, run_id)
-        before = _seed_numeric_draft(client, run_id)
+        source_run_id = _start_authoring(client)
+        before = _seed_numeric_draft(client, source_run_id)
+        run_id = _clone_completed_run_as_legacy_full(client, source_run_id)
+        before = client.get(_url(run_id)).json()
         mutations = []
         original_states = copy.deepcopy(before['draft']['states'])
         incomplete = copy.deepcopy(before['draft'])

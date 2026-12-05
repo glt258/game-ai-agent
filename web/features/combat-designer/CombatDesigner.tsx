@@ -10612,7 +10612,11 @@ export function CombatDesigner() {
       setAiResult(null);
       setWritebackPreview(null);
       setWritebackConfirmed(false);
-      replaceCombatContextQuery(record.character_id, record.draft_id);
+      replaceCombatContextQuery(
+        record.character_id,
+        record.draft_id,
+        isCompiledRuntimeCandidate ? null : undefined,
+      );
       setStaleRememberedDraft(null);
       rememberLastSavedDraft(record.character_id, {kind: "skillkit", draftId: record.draft_id});
       setDraftLoadFailure(null);
@@ -10704,6 +10708,14 @@ export function CombatDesigner() {
         ? linkedRun.final_kit
         : null;
 
+      const runtimeAuthoringSource = asRecord(record.kit.authoring_source);
+      const isCompiledRuntimeCandidate = typeof runtimeAuthoringSource?.authoring_draft_id === "string";
+      if (isCompiledRuntimeCandidate) {
+        // WHY: A compiled Runtime candidate is a separate SkillKit Draft, not
+        // the generation Run that produced its Authoring Draft. Clear the old
+        // tab-local Run pointer before the restore effect can select it again.
+        sessionStorage.removeItem(`combat-skillkit-generation:${record.character_id}`);
+      }
       selectedCharacterIdRef.current = record.character_id;
       kitEditRevisionRef.current += 1;
       setDraftRecord(null);

@@ -151,6 +151,7 @@ def test_v6_candidate_revision_and_typed_review_by_browser(tmp_path, combat_brow
             # Keep the local editor value intact while a clean page checks the persisted candidate.
             review_context = browser.new_context(viewport={"width": 1600, "height": 1100})
             review_page = review_context.new_page()
+            review_page.on("dialog", lambda dialog: dialog.accept())
             review_page.route("**/api/**", route_api)
             review_page.goto(browser_url(
                 f"/skills?character_id={CHARACTER_ID}&draft_id={source.draft_id}&run_id={run['run_id']}"
@@ -200,7 +201,16 @@ def test_v6_candidate_revision_and_typed_review_by_browser(tmp_path, combat_brow
             revision_workspace.get_by_test_id("v6-skill-revision-instruction").fill(
                 "只改写 E 的技能说明，不增加或删除 Typed 效果。"
             )
-            revision_workspace.get_by_test_id("v6-propose-skill-revision").click()
+            with page.expect_response(
+                lambda response: response.request.method == "POST"
+                and urlsplit(response.url).path.endswith("/authoring-draft/propose-skill"),
+                timeout=15_000,
+            ) as proposal_response:
+                revision_workspace.get_by_test_id("v6-propose-skill-revision").click()
+            assert proposal_response.value.status == 200, proposal_response.value.text()
+            response_body = proposal_response.value.json()
+            assert response_body.get("draft_id") == accepted["draft_id"]
+            assert response_body.get("slot") == "e"
             proposal = revision_workspace.get_by_test_id("v6-skill-revision-proposal")
             expect(proposal).to_be_visible(timeout=15_000)
             assert len(provider.requests) == 5
