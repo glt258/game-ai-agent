@@ -80,3 +80,93 @@ test("V6 run parser validates persisted skill-revision proposals", async () => {
     skill: {...proposal.skill, actions: [{kind: "unexpected-object"}]},
   })), (error: unknown) => error instanceof ApiClientError);
 });
+
+test("V6 run parser validates persisted status evidence and failure summaries", async () => {
+  const runId = "run-v6-contract";
+  const providerUsage = {
+    calls: 1,
+    transport_attempts: 1,
+    transport_retries: 0,
+    input_tokens: null,
+    output_tokens: null,
+    total_tokens: null,
+    usage_complete: false,
+  };
+  const statusEvidence = {
+    schema_version: "combat-generation-status-evidence/1",
+    run_id: runId,
+    source: "DATABASE",
+    confidence: "AUTHORITATIVE",
+    diagnostic_status: "MISSING",
+    persisted_status: "FAILED",
+    effective_status: "FAILED",
+    persisted_revision: 2,
+    database_updated_at: "2026-12-04T00:00:00+00:00",
+    database_terminal_state_exists: true,
+    terminal_state_persisted: true,
+  };
+  const failureSummary = {
+    schema_version: "combat-generation-failure-summary/1",
+    status: "FAILED",
+    category: "PROVIDER_TIMEOUT",
+    title: "模型请求超时",
+    stage: "skill_mechanics",
+    stage_label: "技能机制",
+    reason: "请求超时",
+    progress_text: "生成未完成",
+    affected_fields: [],
+    repair: {status: "NOT_ATTEMPTED", attempts: null, remaining_issues: [], text: "未尝试修复"},
+    impact: {
+      candidate_status: "NO_CANDIDATE",
+      draft_write_status: "NOT_WRITTEN",
+      draft_id: null,
+      draft_revision: null,
+      canon_write_status: "NOT_PUBLISHED",
+      last_successful_stage: null,
+      last_successful_stage_label: null,
+      not_started_stages: [],
+      text: "没有写入草稿",
+    },
+    next_action: {kind: "CHECK_STATUS", text: "检查任务状态", provider_call_may_occur: false},
+    provider_usage: providerUsage,
+    diagnostics: {
+      run_id: runId,
+      provider: "fake",
+      model: "offline",
+      stage: "skill_mechanics",
+      error_code: "TIMEOUT",
+      reason_code: "PROVIDER_TIMEOUT",
+      response_contract: null,
+      provider_http_status: null,
+      provider_call_status: "UNKNOWN",
+      diagnostic_reference: null,
+      field_errors: [],
+      repair_field_errors: [],
+      status_evidence: {source: "DATABASE"},
+      provider_usage: providerUsage,
+      artifact_status: null,
+    },
+    copy_text: "安全的失败摘要",
+  };
+  const response = {
+    ...v6Run(6),
+    status: "FAILED",
+    persisted_status: "FAILED",
+    effective_status: "FAILED",
+    status_evidence: statusEvidence,
+    failure_summary: failureSummary,
+  };
+
+  const run = await getLatestRun(response);
+  assert.equal(run?.status_evidence?.confidence, "AUTHORITATIVE");
+  assert.equal(run?.failure_summary?.category, "PROVIDER_TIMEOUT");
+
+  await assert.rejects(getLatestRun({
+    ...response,
+    status_evidence: {...statusEvidence, confidence: "UNRECOGNIZED"},
+  }), (error: unknown) => error instanceof ApiClientError);
+  await assert.rejects(getLatestRun({
+    ...response,
+    failure_summary: {...failureSummary, affected_fields: "not-an-array"},
+  }), (error: unknown) => error instanceof ApiClientError);
+});

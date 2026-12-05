@@ -1,3 +1,5 @@
+import type {CombatSkillKitV2, CombatSkillSlotV2, CombatSkillV2} from "../../lib/api/types";
+
 export type ActionPresentation = {
   title: string;
   facts: string[];
@@ -62,6 +64,19 @@ const EVENT_LABELS: Record<string, string> = {
   create_after_direct_hit: "直接命中后生成",
   consume_on_direct_hit: "直接命中时消耗",
   frost_momentum: "凝霜动势",
+  // Machine events emitted by the canonical SkillKit serializer
+  // (src/character_intelligence/combat_skillkit_creative_ir.py _MACHINE_EVENT_IDS);
+  // wording reused from STRUCTURED_EVENT_LABELS in CombatDesigner.tsx.
+  legal_support_switch: "合法支援切入时",
+  state_consumed: "状态被消耗时",
+  next_actor_legal_direct_hit: "下一位行动者合法命中时",
+  target_invalidated: "目标失效时",
+  axis_first_beat_bonus: "Q 首拍加成时",
+  axis_second_beat_bonus: "Q 二拍加成时",
+  // Serializer sentinel for an action with no bound machine event
+  // (combat_skillkit_creative_ir.py: event=machine_event or "proposal_only",
+  // execution_status DESIGN_INTENT_ONLY). Not an unreadable enum.
+  proposal_only: "仅设计意图（未绑定执行事件）",
 };
 
 const TARGET_LABELS: Record<string, string> = {
@@ -70,14 +85,27 @@ const TARGET_LABELS: Record<string, string> = {
   all_enemies: "所有敌人",
   self: "角色自身",
   team: "全队",
+  ally: "队友",
+  next_ally: "下一位队友",
+  partner: "协同角色",
 };
 
+// Known operations are exactly STRUCTURED_ACTION_OPTIONS in CombatDesigner.tsx
+// plus the serializer aliases ("deal_damage" for damage, emitted by
+// src/character_intelligence/combat_skillkit_creative_ir.py).
 const OPERATION_LABELS: Record<string, string> = {
   damage: "造成伤害",
+  deal_damage: "造成伤害",
+  heal: "治疗",
+  shield: "提供护盾",
   resource_gain: "获得资源",
+  grant_resource: "获得资源",
   resource_spend: "消耗资源",
   state_apply: "施加状态",
   state_consume: "消耗状态",
+  state_clear: "清除状态",
+  team_followup: "触发队伍追击",
+  interrupt: "打断意图",
   trigger: "触发效果",
   create: "生成",
   extend: "延长",
@@ -88,7 +116,242 @@ const UNIT_LABELS: Record<string, string> = {
   percent: "百分比",
   seconds: "秒",
   charges: "次充能",
+  flat: "固定数值",
 };
+
+export type SkillComparisonSide = {
+  state: "DEFINED" | "UNRESOLVED" | "NO_SKILL" | "MISSING";
+  name: string | null;
+  description: string;
+  effectLines: string[];
+  parameterLines: string[];
+};
+
+export type SkillSlotComparison = {
+  slot: CombatSkillSlotV2;
+  kind: "unchanged" | "changed" | "only_before" | "only_after";
+  changedFields: string[];
+  parameterChanges: Array<{label: string; before: string; after: string}>;
+  before: SkillComparisonSide;
+  after: SkillComparisonSide;
+  technicalText: {before: string; after: string};
+};
+
+export type SkillKitComparison = {
+  status: "COMPARABLE" | "CHARACTER_MISMATCH";
+  characterName: string;
+  designVersions: {before: string | null; after: string | null};
+  slots: SkillSlotComparison[];
+};
+
+const COMPARISON_SLOT_IDS: CombatSkillSlotV2[] = ["basic_attack", "passive", "e", "q", "support", "r"];
+
+/** Key-order-independent JSON so equal objects never compare as different. Array order is kept. */
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record).sort().filter((key) => record[key] !== undefined)
+      .map((key) => `${JSON.stringify(key)}:${stableJson(record[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+function comparisonParam(value: number | null, unit: string): string {
+  if (value === null) return "未设置";
+  return unit ? `${value} ${unit}` : String(value);
+}
+
+function comparisonSide(skill: CombatSkillV2 | undefined): SkillComparisonSide {
+  if (!skill) return {state: "MISSING", name: null, description: "", effectLines: [], parameterLines: []};
+  const defined = skill.status === "DEFINED";
+  const effectLines = defined
+    ? skill.effects.map((effect, index) => {
+      const presentation = presentStructuredEffect(effect);
+      return `${index + 1}. ${presentation.title}${presentation.facts.length ? `｜${presentation.facts.join("；")}` : ""}`
+        + (presentation.hasUntranslatedMechanics ? "（机制说明不完整，见技术详情）" : "");
+    })
+    : [];
+  const parameterLines: string[] = [];
+  if (defined) {
+    if (skill.cooldown_seconds !== null) parameterLines.push(`冷却 ${skill.cooldown_seconds} 秒`);
+    if (skill.charges !== null) parameterLines.push(`充能 ${skill.charges}`);
+    if (skill.effects.length) parameterLines.push(`技能效果 ${skill.effects.length} 项`);
+    if (skill.resource_rules.length) parameterLines.push(`资源规则 ${skill.resource_rules.length} 项`);
+    if (skill.state_transitions.length) parameterLines.push(`状态规则 ${skill.state_transitions.length} 项`);
+    const modeCount = Object.keys(skill.modes ?? {}).length;
+    if (modeCount) parameterLines.push(`技能模式 ${modeCount} 个`);
+    if (skill.conditions.length) parameterLines.push(`触发条件 ${skill.conditions.length} 条`);
+  }
+  return {
+    state: skill.status,
+    name: skill.name,
+    description: skill.description ?? "",
+    effectLines,
+    parameterLines,
+  };
+}
+
+/**
+ * Deterministic field comparison of one character's current kit against a
+ * proposed kit. It reports facts only (which fields changed, which side has the
+ * skill); it never claims a proposal is stronger or better to play.
+ */
+export function compareSkillKits(before: CombatSkillKitV2, after: CombatSkillKitV2): SkillKitComparison {
+  const slots = COMPARISON_SLOT_IDS.map((slot): SkillSlotComparison => {
+    const current = before.skills?.[slot];
+    const proposed = after.skills?.[slot];
+    const beforeSide = comparisonSide(current);
+    const afterSide = comparisonSide(proposed);
+    const bothDefined = current?.status === "DEFINED" && proposed?.status === "DEFINED";
+    const changedFields: string[] = [];
+    const parameterChanges: SkillSlotComparison["parameterChanges"] = [];
+    if (bothDefined && current && proposed) {
+      if ((current.name ?? "") !== (proposed.name ?? "")) changedFields.push("名称");
+      if ((current.description ?? "") !== (proposed.description ?? "")) changedFields.push("说明");
+      if (stableJson(current.effects) !== stableJson(proposed.effects)) changedFields.push("技能效果");
+      if (stableJson([current.cooldown_seconds, current.charges, current.resource_rules, current.state_transitions, current.conditions, current.target, current.input_type])
+        !== stableJson([proposed.cooldown_seconds, proposed.charges, proposed.resource_rules, proposed.state_transitions, proposed.conditions, proposed.target, proposed.input_type])) {
+        changedFields.push("使用条件");
+      }
+      if (stableJson(current.modes ?? {}) !== stableJson(proposed.modes ?? {})) changedFields.push("技能模式");
+      if (current.cooldown_seconds !== proposed.cooldown_seconds) {
+        parameterChanges.push({label: "冷却", before: comparisonParam(current.cooldown_seconds, "秒"), after: comparisonParam(proposed.cooldown_seconds, "秒")});
+      }
+      if (current.charges !== proposed.charges) {
+        parameterChanges.push({label: "充能", before: comparisonParam(current.charges, ""), after: comparisonParam(proposed.charges, "")});
+      }
+      const countChanges: Array<[string, number, number, string]> = [
+        ["技能效果", current.effects.length, proposed.effects.length, "项"],
+        ["资源规则", current.resource_rules.length, proposed.resource_rules.length, "项"],
+        ["状态规则", current.state_transitions.length, proposed.state_transitions.length, "项"],
+      ];
+      for (const [label, beforeCount, afterCount, unit] of countChanges) {
+        if (beforeCount !== afterCount) parameterChanges.push({label, before: `${beforeCount} ${unit}`, after: `${afterCount} ${unit}`});
+      }
+    }
+    const kind: SkillSlotComparison["kind"] = bothDefined
+      ? (changedFields.length ? "changed" : "unchanged")
+      : beforeSide.state === "DEFINED" ? "only_before" : afterSide.state === "DEFINED" ? "only_after" : "unchanged";
+    return {
+      slot,
+      kind,
+      changedFields,
+      parameterChanges,
+      before: beforeSide,
+      after: afterSide,
+      technicalText: {before: stableJson(current ?? null), after: stableJson(proposed ?? null)},
+    };
+  });
+  return {
+    status: before.character_id === after.character_id ? "COMPARABLE" : "CHARACTER_MISMATCH",
+    characterName: after.display_name || before.display_name,
+    designVersions: {before: before.design_version ?? null, after: after.design_version ?? null},
+    slots,
+  };
+}
+
+export type SkillNamingReview = {
+  code: "NAME_PLACEHOLDER" | "NAME_DUPLICATE" | "NAME_SERIES";
+  title: string;
+  message: string;
+  suggestion: string;
+};
+
+const SKILL_NAME_PLACEHOLDERS = new Set(["todo", "tbd", "placeholder", "待命名", "未命名", "测试技能", "技能名称"]);
+
+function normalizedSkillName(name: string): string {
+  return name.normalize("NFKC").replace(/\s+/g, " ").trim().toLocaleLowerCase();
+}
+
+/** First and last two-character fragment; single-character overlap is too weak to report. */
+function skillNameEdgeFragments(name: string): string[] {
+  const han = name.match(/\p{Script=Han}+/gu) ?? [];
+  return [...new Set(han.flatMap((run) => {
+    if (run.length < 2) return [];
+    if (run.length === 2) return [run];
+    return [run.slice(0, 2), run.slice(-2)];
+  }))];
+}
+
+/**
+ * Deterministic, non-blocking naming hints for one saved skill group. It never
+ * rewrites names and never infers taste: repeated structures are reported as a
+ * question for the designer, not as a defect. Names are not mutated.
+ */
+export function presentSkillNamingReview(
+  skills: ReadonlyArray<{label: string; name: string | null}>,
+): SkillNamingReview[] {
+  const entries = skills.flatMap((skill) => {
+    const name = typeof skill.name === "string" ? skill.name.trim() : "";
+    return name ? [{label: skill.label, name, key: normalizedSkillName(name)}] : [];
+  });
+  const notices: SkillNamingReview[] = [];
+
+  const placeholders = entries.filter((entry) => SKILL_NAME_PLACEHOLDERS.has(entry.key)
+    || /^(?:技能|命座|名称|技能名)\s*[0-9一二三四五六]+$/.test(entry.key));
+  if (placeholders.length > 0) {
+    notices.push({
+      code: "NAME_PLACEHOLDER",
+      title: "可能是占位名称",
+      message: `${placeholders.map((entry) => `${entry.label}「${entry.name}」`).join("、")} 仍像占位符。`,
+      suggestion: "请确认是否还需要改成可展示的技能名；系统不会自动改名。",
+    });
+  }
+
+  const byName = new Map<string, typeof entries>();
+  for (const entry of entries) byName.set(entry.key, [...(byName.get(entry.key) ?? []), entry]);
+  const duplicates = [...byName.values()].filter((group) => group.length > 1);
+  if (duplicates.length > 0) {
+    notices.push({
+      code: "NAME_DUPLICATE",
+      title: "名称完全相同",
+      message: duplicates.map((group) => `${group.map((entry) => entry.label).join("、")} 都叫「${group[0].name}」`).join("；"),
+      suggestion: "可以检查是否为有意共用同一个名字。",
+    });
+  }
+
+  // ponytail: edge bigrams only and >=3 names carrying them; add interior
+  // fragments or fuzzy ratio only after real drafts show missed series.
+  if (entries.length >= 3) {
+    const fragmentSlots = new Map<string, string[]>();
+    for (const entry of entries) {
+      for (const fragment of skillNameEdgeFragments(entry.name)) {
+        fragmentSlots.set(fragment, [...(fragmentSlots.get(fragment) ?? []), entry.label]);
+      }
+    }
+    const threshold = Math.max(3, Math.ceil(entries.length / 2));
+    const series = [...fragmentSlots.entries()]
+      .filter(([, labels]) => labels.length >= threshold)
+      .sort((left, right) => right[1].length - left[1].length)[0];
+    if (series) {
+      notices.push({
+        code: "NAME_SERIES",
+        title: "命名结构高度相似",
+        message: `${series[1].join("、")} 的名称都含「${series[0]}」。`,
+        suggestion: "可以检查是否为有意设计的系列化命名；若不是，可换一个不同意象。",
+      });
+    }
+  }
+
+  return notices;
+}
+
+/**
+ * Format one SkillKit effect magnitude. The SkillKit schema only defines
+ * percent_atk (percent of ATK) and flat; "percent" carries no declared basis,
+ * so it stays a bare percentage instead of claiming a life/ATK/damage base.
+ */
+function presentEffectAmount(amount: number, unit: string | null): {text: string; unknownUnit: boolean} {
+  if (unit === "percent_atk") return {text: `攻击力的 ${amount}%`, unknownUnit: false};
+  if (unit === "percent" || unit === "%") return {text: `${amount}%`, unknownUnit: false};
+  if (unit === "flat") return {text: `${amount}（固定值）`, unknownUnit: false};
+  if (unit === "seconds") return {text: `${amount} 秒`, unknownUnit: false};
+  if (unit === "charges") return {text: `${amount} 次充能`, unknownUnit: false};
+  if (!unit) return {text: `${amount}（未声明单位）`, unknownUnit: false};
+  if (isMachineIdentifier(unit)) return {text: `${amount}（单位待确认）`, unknownUnit: true};
+  return {text: `${amount} ${unit}`, unknownUnit: false};
+}
 
 const SLOT_GROUPS: Array<{id: NumericGroupId; label: string}> = [
   {id: "basic_attack", label: "普通攻击"},
@@ -223,7 +486,7 @@ function humanToken(
   stateNames: Readonly<Record<string, string>>,
 ): {text: string | null; category: "event" | "target" | "unit" | "resource" | "text" | "unknown"} {
   if (EVENT_LABELS[value]) return {text: `时机：${EVENT_LABELS[value]}`, category: "event"};
-  if (TARGET_LABELS[value]) return {text: `目标：${TARGET_LABELS[value]}`, category: "target"};
+  if (TARGET_LABELS[value]) return {text: `作用目标：${TARGET_LABELS[value]}`, category: "target"};
   if (UNIT_LABELS[value]) return {text: `计量：${UNIT_LABELS[value]}`, category: "unit"};
   if (resourceNames[value]) return {text: `资源：${resourceNames[value]}`, category: "resource"};
   if (stateNames[value]) return {text: `状态：${stateNames[value]}`, category: "resource"};
@@ -291,32 +554,46 @@ export function presentStructuredEffect(
     : "效果说明待完善";
   const facts: string[] = [];
   const event = safeText(effect.event);
-  if (event) {
-    const mapped = EVENT_LABELS[event];
-    if (mapped) appendUnique(facts, `时机：${mapped}`);
-  }
+  const details = safeRecord(effect.details);
+  // trigger_text is the human-readable sentence authored for the same machine
+  // event; show it in full and fall back to the enum label only when absent.
+  // Some generated fixtures put a machine id into trigger_text; that must not
+  // leak an internal enum into the readable layer.
+  const triggerText = safeText(details?.trigger_text);
+  const triggerIsMachine = Boolean(triggerText && isMachineIdentifier(triggerText));
+  if (triggerText && !triggerIsMachine) appendUnique(facts, `触发：${triggerText}`);
+  else if (event && event !== "proposal_only" && EVENT_LABELS[event]) appendUnique(facts, `时机：${EVENT_LABELS[event]}`);
+
+  // Serializer sentinel: machine_event is null, the action is design intent only.
+  if (event === "proposal_only") appendUnique(facts, "限制：仅设计意图（未绑定执行事件）");
 
   const target = safeText(effect.target);
   if (target) {
     const mapped = TARGET_LABELS[target] ?? resourceNames[target] ?? stateNames[target];
-    if (mapped) appendUnique(facts, `目标：${mapped}`);
+    if (mapped) appendUnique(facts, `作用目标：${mapped}`);
   }
 
   const amount = effect.amount;
   const unit = safeText(effect.unit);
+  let unknownUnit = false;
   if (typeof amount === "number" && Number.isFinite(amount)) {
-    const unitLabel = unit ? UNIT_LABELS[unit] ?? (isMachineIdentifier(unit) ? null : unit) : null;
-    if (unitLabel) appendUnique(facts, `数值：${amount} ${unitLabel}`);
+    const formatted = presentEffectAmount(amount, unit);
+    unknownUnit = formatted.unknownUnit;
+    appendUnique(facts, `数值：${formatted.text}`);
   }
 
-  const details = safeRecord(effect.details);
+  if (effect.once_per_action === true) appendUnique(facts, "限制：每次动作至多生效一次");
+
   const description = safeText(details?.description) ?? safeText(details?.detail) ?? safeText(effect.detail);
-  if (description) appendUnique(facts, `说明：${description}`);
+  // The authoring schema invites similar prose in trigger_text and detail;
+  // repeating the same sentence under two labels adds noise, not information.
+  if (description && description !== triggerText) appendUnique(facts, `说明：${description}`);
 
   const hasUntranslatedMechanics = !operation || !OPERATION_LABELS[operation]
     || Boolean(event && !EVENT_LABELS[event])
+    || Boolean(triggerIsMachine && !(event && EVENT_LABELS[event]))
     || Boolean(target && !TARGET_LABELS[target] && !resourceNames[target] && !stateNames[target])
-    || Boolean(unit && isMachineIdentifier(unit) && !UNIT_LABELS[unit]);
+    || unknownUnit;
 
   return {
     title,

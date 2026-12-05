@@ -1,14 +1,20 @@
 import type {CombatSkillSlotV2} from "../../lib/api/types";
 
+/**
+ * Canonical Studio slot names. Mirrors COMBAT_SKILLKIT_SLOT_LABELS in
+ * src/character_intelligence/combat_skillkit_creative_ir.py.
+ */
+export const SKILL_SLOT_LABELS: Record<CombatSkillSlotV2, string> = {
+  basic_attack: "普通攻击",
+  passive: "被动技能",
+  e: "E 技能",
+  q: "Q 技能",
+  support: "Support 技能",
+  r: "R 技能",
+};
+
 /** Compact labels used in skill selectors and candidate review controls. */
-export const COMBAT_SKILL_SLOTS: Array<{id: CombatSkillSlotV2; label: string}> = [
-  {id: "basic_attack", label: "普通攻击"},
-  {id: "passive", label: "被动"},
-  {id: "e", label: "E"},
-  {id: "q", label: "Q"},
-  {id: "support", label: "Support"},
-  {id: "r", label: "R"},
-];
+export {COMBAT_SKILL_SLOTS} from "./NumericReviewWorkspace";
 
 export const STRUCTURED_TARGET_OPTIONS = [
   ["self", "自身"], ["enemy", "敌方目标"], ["selected_enemy", "选中敌人"],

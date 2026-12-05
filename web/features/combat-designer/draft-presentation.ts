@@ -1,6 +1,6 @@
 import {skillLabel} from "./diagnostics";
 import {COMBAT_SKILL_SLOTS} from "./combat-labels";
-import type {CombatAuthoringNumericTarget} from "../../lib/api/types";
+import type {AuthoringNumericTarget} from "./draft-types";
 import {presentAuthoringAction} from "./presentation";
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -15,7 +15,7 @@ function asText(value: unknown): string | null {
 
 /** Resolve a numeric target to saved Draft language without guessing its owner. */
 export function numericTargetReadablePurpose(
-  target: CombatAuthoringNumericTarget,
+  target: AuthoringNumericTarget,
   draft: unknown,
 ): string {
   const draftRecord = asRecord(draft) ?? {};
@@ -82,7 +82,7 @@ export function numericTargetReadablePurpose(
 }
 
 export function numericTargetReadableLabel(
-  target: CombatAuthoringNumericTarget,
+  target: AuthoringNumericTarget,
   draft: unknown,
 ): string {
   const purposeParts = target.purpose.split(" · ");

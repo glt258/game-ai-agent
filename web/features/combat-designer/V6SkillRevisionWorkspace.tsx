@@ -6,16 +6,21 @@ import {ApiClientError, apiClient} from "../../lib/api/client";
 import type {
   CombatAuthoringDraftRecord,
   CombatAuthoringDraftSkill,
-  CombatSkillKitGenerationRunV2,
   CombatSkillSlotV2,
   CombatV6TypedReviewStatus,
   CombatV6TypedTextReview,
 } from "../../lib/api/types";
-import {COMBAT_SKILL_SLOTS} from "./combat-labels";
+import type {CombatDesignerGenerationRun} from "../../lib/api/combat-designer-types";
+import {COMBAT_SKILL_SLOTS} from "./NumericReviewWorkspace";
 import {skillLabel} from "./diagnostics";
+import {
+  COMBAT_V6_TYPED_REVIEW_STATUSES,
+  isCombatV6TypedReviewStatus,
+  typedReviewStatusLabel,
+} from "./v6-review-presentation";
 
 type V6SkillRevisionProposal = Omit<NonNullable<
-  CombatSkillKitGenerationRunV2["authoring_skill_proposals"]
+  CombatDesignerGenerationRun["authoring_skill_proposals"]
 >[number], "slot"> & {slot: CombatSkillSlotV2};
 
 type TypedReviewMapping = CombatV6TypedTextReview["typed_mappings"][number];
@@ -28,22 +33,15 @@ type TypedReviewDraft = {
 
 export interface V6SkillRevisionWorkspaceProps {
   draft: CombatAuthoringDraftRecord;
-  run: CombatSkillKitGenerationRunV2;
+  run: CombatDesignerGenerationRun;
   preferredSlot: CombatSkillSlotV2;
   providerReady: boolean;
+  providerLabel: string;
   disabled: boolean;
   onBusyChange: (busy: boolean) => void;
-  onSaved: (saved: {draft_id: string; revision: number; character_id: string}) => void;
-  onRunRefresh: (run: CombatSkillKitGenerationRunV2) => void;
+  onSaved: (saved: CombatAuthoringDraftRecord) => void;
+  onRunRefresh: (run: CombatDesignerGenerationRun) => void;
 }
-
-const REVIEW_STATUS_LABELS: Record<CombatV6TypedReviewStatus, string> = {
-  PENDING: "待审核",
-  MAPPED: "玩法效果已映射到 Typed 机制",
-  PRESENTATION_ONLY: "仅表现或叙事描述",
-  UNVERIFIED: "仍有未验证效果",
-  UNSUPPORTED: "当前 Typed/Runtime 不支持",
-};
 
 const REVIEWABLE_STATUSES = new Set<CombatV6TypedReviewStatus>([
   "MAPPED",
@@ -103,7 +101,7 @@ function isRevisionProposal(value: unknown): value is V6SkillRevisionProposal {
 }
 
 function pendingProposalFor(
-  run: CombatSkillKitGenerationRunV2,
+  run: CombatDesignerGenerationRun,
   draftId: string,
   slot: CombatSkillSlotV2,
 ): V6SkillRevisionProposal | null {
@@ -115,7 +113,7 @@ function pendingProposalFor(
 }
 
 function acceptedDraftRunMatches(
-  run: CombatSkillKitGenerationRunV2,
+  run: CombatDesignerGenerationRun,
   draft: CombatAuthoringDraftRecord,
 ): boolean {
   if (
@@ -139,7 +137,7 @@ function acceptedDraftRunMatches(
 
 function reviewMatchesProposal(
   review: CombatV6TypedTextReview | undefined,
-  run: CombatSkillKitGenerationRunV2,
+  run: CombatDesignerGenerationRun,
   draft: CombatAuthoringDraftRecord,
   proposal: V6SkillRevisionProposal,
 ): review is CombatV6TypedTextReview {
@@ -245,12 +243,13 @@ function V6SkillRevisionWorkspaceState({
   run,
   preferredSlot,
   providerReady,
+  providerLabel,
   disabled,
   onBusyChange,
   onSaved,
   onRunRefresh,
 }: V6SkillRevisionWorkspaceProps) {
-  const [runAuditOverride, setRunAuditOverride] = useState<CombatSkillKitGenerationRunV2 | null>(null);
+  const [runAuditOverride, setRunAuditOverride] = useState<CombatDesignerGenerationRun | null>(null);
   const runAudit = runAuditOverride
     && runAuditOverride.run_id === run.run_id
     && (runAuditOverride.revision ?? 0) >= (run.revision ?? 0)
@@ -357,7 +356,7 @@ function V6SkillRevisionWorkspaceState({
     }));
   };
 
-  const refreshRunAudit = useCallback(async (attemptId?: string): Promise<CombatSkillKitGenerationRunV2> => {
+  const refreshRunAudit = useCallback(async (attemptId?: string): Promise<CombatDesignerGenerationRun> => {
     const latest = await apiClient.getCombatSkillKitGenerationRun(run.run_id);
     setRunAuditOverride(latest);
     onRunRefresh(latest);
@@ -373,7 +372,7 @@ function V6SkillRevisionWorkspaceState({
   const proposeRevision = async (): Promise<void> => {
     if (inFlight.current || !revisionCanBeProposed || !instruction.trim()) return;
     const slotLabel = skillLabel(slot);
-    if (!window.confirm(`为${slotLabel}生成 V6 Typed 修订提案？最多使用本 Run 的 2 次逻辑调用（包含一次有界纠错）。费用按 Provider 实际用量结算。`)) return;
+    if (!window.confirm(`为${slotLabel}生成 V6 Typed 修订提案？${providerLabel}。最多使用本 Run 的 2 次逻辑调用（包含一次有界纠错）。费用按 Provider 实际用量结算。`)) return;
 
     inFlight.current = true;
     markBusy(true);
@@ -462,7 +461,7 @@ function V6SkillRevisionWorkspaceState({
       setProposalOverride((previous) => previous?.attempt_id === saved.attempt_id
         ? {...previous, typed_text_review: saved.typed_text_review}
         : previous);
-      setMessage({text: `审核记录已保存：${REVIEW_STATUS_LABELS[saved.typed_text_review.status]}。`});
+      setMessage({text: `审核记录已保存：${typedReviewStatusLabel(saved.typed_text_review.status)}。`});
     } catch (error) {
       setMessage({text: safeMessage(error, "Typed 审核未能保存；Draft 未改变。"), error: true});
     } finally {
@@ -500,11 +499,7 @@ function V6SkillRevisionWorkspaceState({
       }
       setProposalOverride(null);
       setMessage({text: `技能修订已保存到 Draft r${saved.revision}。`});
-      onSaved({
-        draft_id: saved.draft_id,
-        revision: saved.revision,
-        character_id: saved.character_id ?? draft.character_id ?? run.character_id,
-      });
+      onSaved(saved);
     } catch (error) {
       setMessage({text: safeMessage(error, "技能修订未能确认。正在恢复 Run 状态。"), error: true});
     } finally {
@@ -657,8 +652,8 @@ function V6SkillRevisionWorkspaceState({
             value={reviewDraft?.status ?? "PENDING"}
             disabled={proposalMutationBlocked || !bindingCurrent}
             onChange={(event) => {
-              const value = event.target.value as CombatV6TypedReviewStatus;
-              if (!Object.hasOwn(REVIEW_STATUS_LABELS, value)) return;
+              const value = event.target.value;
+              if (!isCombatV6TypedReviewStatus(value)) return;
               updateReviewDraft((previous) => ({
                 ...previous,
                 status: value,
@@ -668,7 +663,7 @@ function V6SkillRevisionWorkspaceState({
               }));
             }}
           >
-            {Object.entries(REVIEW_STATUS_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            {COMBAT_V6_TYPED_REVIEW_STATUSES.map((value) => <option key={value} value={value}>{typedReviewStatusLabel(value)}</option>)}
           </select>
         </label>
         {reviewDraft?.status === "MAPPED" && <div data-testid="v6-typed-review-mappings">

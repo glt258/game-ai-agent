@@ -8,7 +8,12 @@ from pathlib import Path
 import pytest
 from combat_typed_fixtures import bound_draft, typed_damage, typed_skill
 from fastapi.testclient import TestClient
-from test_combat_authoring_names import _authoring_response, _start_authoring, _url
+from test_combat_authoring_names import (
+    _authoring_response,
+    _clone_completed_run_as_legacy_full,
+    _start_authoring,
+    _url,
+)
 from test_combat_designer_staged_generation import FakeProvider, _service
 from test_combat_skillkit_compact_generation import _concept_v2
 
@@ -386,6 +391,7 @@ def test_decisions_are_reviewed_by_real_clicks_without_accepting_the_whole_numer
     from playwright.sync_api import expect, sync_playwright
 
     service, provider, client, run_id, fixture = seeded_decision_service(tmp_path)
+    run_id = _clone_completed_run_as_legacy_full(client, run_id)
     try:
         before = client.get(_url(run_id)).json()
         mutations = []
@@ -402,11 +408,32 @@ def test_decisions_are_reviewed_by_real_clicks_without_accepting_the_whole_numer
                 if path == '/api/settings/llm':
                     route.fulfill(json={'schema_version': 'web-llm-provider-settings/0.1', 'configuration_source': 'user_settings', 'configuration_status': 'ready', 'provider': 'deepseek', 'model': 'deepseek-flash', 'base_url': 'https://api.deepseek.com', 'api_key_configured': True, 'api_key_masked': '••••••••', 'credential_source': 'user_settings', 'providers': [], 'error_code': None})
                     return
+                if path == '/api/combat-designer/provider-budget':
+                    route.fulfill(json={
+                        'schema_version': 'combat-provider-budget-status/1.0',
+                        'guard_version': 'combat-provider-transport-budget/1.0',
+                        'guard_enabled': True,
+                        'ready': True,
+                        'provider': 'fake',
+                        'model': 'offline-fake',
+                        'configuration_error': None,
+                        'max_transport_attempts': 6,
+                        'max_attempts_per_logical_call': 3,
+                        'stage_b_max_auto_repairs': 1,
+                        'output_token_budgets': {
+                            'stage_a': 3072,
+                            'stage_b_mechanics': 8192,
+                            'stage_b_initial_values': 8192,
+                            'stage_c': 8192,
+                        },
+                        'cost_estimate': 'UNKNOWN',
+                    })
+                    return
                 response = client.request(request.method, path, content=request.post_data_buffer, headers={'Content-Type': 'application/json'})
                 route.fulfill(status=response.status_code, body=response.content, content_type='application/json')
 
             page.route('**/api/**', route_api)
-            page.goto('http://127.0.0.1:3000/skills?character_id=test_striker&draft_id=' + before['draft_id'])
+            page.goto('http://127.0.0.1:3000/skills?character_id=test_striker&draft_id=' + before['draft_id'] + '&run_id=' + run_id)
             editor = page.get_by_label('可编辑创作草稿')
             expect(editor).to_be_visible(timeout=30000)
             editor.locator('[data-product-step="numbers"]').click()

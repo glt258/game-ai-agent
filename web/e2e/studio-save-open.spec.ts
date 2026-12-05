@@ -101,7 +101,7 @@ test("offline Character Studio shows the Chinese planner result and technical de
 });
 
 test("Skills route opens the whole-character Combat Designer V2", async ({page}) => {
-  await page.goto("/skills");
+  await page.goto("/skills?view=overview");
   await expect(page.getByRole("heading", {name: "战斗技能设计台"})).toBeVisible();
   await expect(page.getByRole("region", {name: "当前任务"})).toBeVisible();
   await expect(page.getByRole("button", {name: "新建角色草稿"})).toBeEnabled();

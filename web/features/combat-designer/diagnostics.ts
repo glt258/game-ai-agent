@@ -1,4 +1,6 @@
-import type {CombatAuthoringDraftValidation, CombatSkillKitGenerationRunV2, CombatSkillSlotV2} from "../../lib/api/types";
+import type {CombatSkillSlotV2} from "../../lib/api/types";
+import type {CombatDesignerGenerationRun} from "../../lib/api/combat-designer-types";
+import {SKILL_SLOT_LABELS} from "./combat-labels";
 
 export type RepairCenterSection = "open" | "automatic" | "gaps" | "history";
 export type RepairCenterStatus =
@@ -35,6 +37,20 @@ export type RepairDiagnostic = {
   technicalDetails: Record<string, unknown>;
 };
 
+export function presentCombatDiagnosticMessage(message: string | null | undefined, ruleCode?: string | null): string {
+  if (!message) return "";
+  message = decodeNumericHtmlEntities(message);
+  if (ruleCode?.startsWith("RUNTIME_GAP")) return message;
+
+  if (message === "an unmapped skill action requires an explicit Runtime gap") {
+    return "动作缺少可映射的触发时机，也没有说明 Runtime 能力缺口。请先选择当前支持的触发时机；若 Runtime 无法表达，请填写具体缺口。此 Schema 错误本身不能证明 Runtime 不支持或机制已验证。";
+  }
+  if (message === "a Runtime-mapped action cannot also declare a mapping gap") {
+    return "该动作已有可映射的触发时机，不能同时声明 Runtime 缺口。请保留支持的触发时机，或移除与它矛盾的缺口声明。";
+  }
+  return message;
+}
+
 export type RepairDiagnosticGroup = {
   id: string;
   title: string;
@@ -43,7 +59,32 @@ export type RepairDiagnosticGroup = {
   issueIds: string[];
 };
 
-export type CurrentDraftValidation = CombatAuthoringDraftValidation;
+export type CurrentDraftValidation = {
+  contract: "combat_authoring_draft_v1";
+  status: "PASSED" | "INCOMPLETE";
+  revision: number;
+  issues: Array<{
+    field_path: string;
+    rule_code: string;
+    message: string;
+    authoring_id?: string;
+    target_id?: string;
+    source_path?: string;
+    unit?: string;
+    parameter_label?: string;
+    decision_id?: string;
+    decision_status?: string;
+    decision_skill_slot?: string;
+    decision_constellation_id?: string;
+  }>;
+};
+
+export type CurrentDraftIssueGroup = {
+  id: string;
+  title: string;
+  summary: string;
+  issues: CurrentDraftValidation["issues"];
+};
 
 export type RepairCenterModel = {
   issues: RepairDiagnostic[];
@@ -52,23 +93,113 @@ export type RepairCenterModel = {
   hasSystemFailure: boolean;
 };
 
-const SLOT_LABELS: Record<CombatSkillSlotV2, string> = {
-  basic_attack: "普通攻击",
-  passive: "被动技能",
-  e: "E 技能",
-  q: "Q 技能",
-  support: "Support 支援技能",
-  r: "R 技能",
+const SLOT_LABELS = SKILL_SLOT_LABELS;
+
+const CURRENT_DRAFT_RULE_LABELS: Record<string, string> = {
+  FIELD_REQUIRED: "必需设计内容未填写",
+  NUMERIC_RESOURCE_CAP_REQUIRED: "资源容量目标未覆盖",
+  NUMERIC_DECLARED_FIELD_REQUIRED: "声明的数值参数未填写",
+  NUMERIC_MECHANIC_COVERAGE_REQUIRED: "技能机制缺少数值目标",
+  NUMERIC_TARGET_DEFINITION_REQUIRED: "缺少可验证的 Typed 机制",
+  NUMERIC_TARGET_UNKNOWN: "已保存数值未匹配机制目标",
+  NUMERIC_TARGET_SOURCE_CHANGED: "数值来源已变化",
+  NUMERIC_TARGET_UNIT_MISMATCH: "数值单位不匹配",
 };
+
+export function skillSlotFromDiagnosticPath(fieldPath: string): CombatSkillSlotV2 | null {
+  const skillPath = /^skills\.(basic_attack|passive|e|q|support|r)(?:\.|$)/.exec(fieldPath);
+  if (skillPath) return skillPath[1] as CombatSkillSlotV2;
+
+  const numericPath = /^numeric\.values\.(?:skill_)?(basic_attack|passive|e|q|support|r)(?:[._]|$)|^numeric\.values\.resource_(basic_attack|passive|e|q|support|r)_/.exec(fieldPath);
+  const slot = numericPath?.[1] ?? numericPath?.[2];
+  return slot ? slot as CombatSkillSlotV2 : null;
+}
+
+/**
+ * Group only validation results with a shared skill and rule, or a shared
+ * constellation rule. Other fields stay separate because their relationship
+ * is not established by the validator's evidence.
+ */
+export function groupCurrentDraftIssues(
+  issues: CurrentDraftValidation["issues"],
+): CurrentDraftIssueGroup[] {
+  const groups = new Map<string, CurrentDraftValidation["issues"]>();
+  const decisionTargetsByAuthoringId = new Map<string, Set<string>>();
+
+  for (const issue of issues) {
+    if (!issue.target_id || !issue.decision_status || !issue.authoring_id) continue;
+    const targets = decisionTargetsByAuthoringId.get(issue.authoring_id) ?? new Set<string>();
+    targets.add(issue.target_id);
+    decisionTargetsByAuthoringId.set(issue.authoring_id, targets);
+  }
+
+  for (const issue of issues) {
+    const constellation = /^numeric\.constellations\[(\d+)\]/.exec(issue.field_path);
+    const sourceConstellation = /^numeric\.constellations\.(C[1-6])(?:\.|$)/.exec(issue.source_path ?? "");
+    const decisionConstellation = issue.decision_constellation_id ?? sourceConstellation?.[1];
+    const slot = issue.decision_skill_slot && SLOT_LABELS[issue.decision_skill_slot as CombatSkillSlotV2]
+      ? issue.decision_skill_slot as CombatSkillSlotV2
+      : skillSlotFromDiagnosticPath(issue.field_path);
+    const numericPathId = /^numeric\.values\.([a-z][a-z0-9_]{1,119})(?:\.|$)/.exec(issue.field_path)?.[1];
+    const numericId = issue.authoring_id ?? numericPathId;
+    const relatedDecisionTargets = numericId ? decisionTargetsByAuthoringId.get(numericId) : undefined;
+    const decisionTargetId = issue.target_id && issue.decision_status
+      ? issue.target_id
+      : relatedDecisionTargets?.size === 1 ? [...relatedDecisionTargets][0] : undefined;
+    const key = decisionTargetId
+      ? `decision-target:${decisionTargetId}`
+      : numericId ? `numeric-value:${numericId}`
+      : constellation
+      ? `constellations:${issue.rule_code}`
+      : slot
+        ? `skill:${slot}:${issue.rule_code}`
+        : `field:${issue.field_path}:${issue.rule_code}`;
+    groups.set(key, [...(groups.get(key) ?? []), issue]);
+  }
+
+  return [...groups.entries()].map(([id, groupedIssues]) => {
+    const first = groupedIssues[0];
+    const constellationNumbers = groupedIssues.flatMap((issue) => {
+      const match = /^numeric\.constellations\[(\d+)\]/.exec(issue.field_path);
+      return match ? [Number(match[1]) + 1] : [];
+    });
+    const sourceConstellation = /^numeric\.constellations\.(C[1-6])(?:\.|$)/.exec(first.source_path ?? "");
+    const decisionConstellation = first.decision_constellation_id ?? sourceConstellation?.[1];
+    const slot = first.decision_skill_slot && SLOT_LABELS[first.decision_skill_slot as CombatSkillSlotV2]
+      ? first.decision_skill_slot as CombatSkillSlotV2
+      : skillSlotFromDiagnosticPath(first.field_path);
+    const ruleLabel = CURRENT_DRAFT_RULE_LABELS[first.rule_code] ?? "校验未通过";
+    const numericId = first.authoring_id
+      ?? /^numeric\.values\.([a-z][a-z0-9_]{1,119})(?:\.|$)/.exec(first.field_path)?.[1];
+    const numericConstellation = numericId ? /^c([1-6])_/i.exec(numericId) : null;
+    const numericLabel = first.parameter_label ?? numericId;
+    const title = decisionConstellation
+      ? `${decisionConstellation} · ${numericLabel ?? "机制决定关联数值"} · ${ruleLabel}`
+      : numericConstellation
+      ? `C${numericConstellation[1]} · ${numericLabel} · ${ruleLabel}`
+      : numericId
+        ? `${numericLabel} · ${ruleLabel}`
+        : constellationNumbers.length > 0
+      ? `${constellationNumbers.length === 6 ? "C1–C6" : constellationNumbers.map((number) => `C${number}`).join("、")} · ${ruleLabel}`
+      : slot
+        ? `${SLOT_LABELS[slot]} · ${ruleLabel}`
+        : first.field_path.startsWith("states.")
+          ? `状态来源 · ${ruleLabel}`
+          : first.field_path.startsWith("numeric.values.resource_")
+            ? `资源数值 · ${ruleLabel}`
+            : `设计字段 · ${ruleLabel}`;
+    const messages = [...new Set(groupedIssues.map((issue) => issue.message))];
+    const summary = groupedIssues.length === 1
+      ? first.message
+      : `${groupedIssues.length} 条原始校验：${messages.join("；")}`;
+
+    return {id, title, summary, issues: groupedIssues};
+  });
+}
 
 const FIELD_LABELS: Record<string, string> = {
   skills: "技能组",
-  basic_attack: "普通攻击",
-  passive: "被动技能",
-  e: "E 技能",
-  q: "Q 技能",
-  support: "Support 支援技能",
-  r: "R 技能",
+  ...SKILL_SLOT_LABELS,
   actions: "技能动作",
   conditions: "触发条件",
   resource_gain: "资源获取",
@@ -102,6 +233,21 @@ const FIELD_LABELS: Record<string, string> = {
 };
 
 const RULE_EXPLANATIONS: Record<string, {title: string; explanation: string; cause: string}> = {
+  MECHANIC_ID_NAMESPACE_COLLISION: {
+    title: "Resource 与 State 标识冲突",
+    explanation: "State ID 与 Stage A Resource ID 重名；namespace 标签不同也不能共用同一标识。",
+    cause: "为该 State 使用独立 ID，并一致更新它的 State 引用；保持 Stage A Resource 与其他技能内容不变。",
+  },
+  STATE_CREATION_PATH_REQUIRED: {
+    title: "状态引用缺少创建来源",
+    explanation: "技能条件读取了已声明 State，但没有受支持、先于触发命中的创建动作。",
+    cause: "检查真实创建事件；若来源是当前 Runtime 无法表达的外部事件，保留完整效果为能力缺口，不要删掉机制或改成无条件伤害。",
+  },
+  VALID_CONTENT_CHANGED: {
+    title: "自动修复超出允许范围",
+    explanation: "自动修复改动了与诊断无关的内容，因此候选未被采用。",
+    cause: "保留原始技能与备注；只修复错误路径和明确授权的依赖引用。",
+  },
   FIELD_REQUIRED: {
     title: "缺少必需内容",
     explanation: "当前技能设计少了一项必需内容，因此系统无法按本阶段的规则继续校验。",
@@ -142,7 +288,58 @@ const RULE_EXPLANATIONS: Record<string, {title: string; explanation: string; cau
     explanation: "当前选项不属于此字段允许的取值。",
     cause: "可能是模型使用了未支持的动作类型或枚举值。",
   },
+  GROWTH_ANCHOR_LEVELS_INVALID: {
+    title: "成长锚点等级不完整",
+    explanation: "这条自定义成长曲线需要等级 6、12、15 各一个锚点；缺少或重复的等级会阻止数值提案校验。",
+    cause: "当前错误定位到具体曲线和锚点组；在可视化修复区补齐缺失等级，或删除多余锚点。",
+  },
+  GROWTH_ANCHOR_VALUE_INVALID: {
+    title: "成长锚点系数无效",
+    explanation: "成长锚点必须是有限的正数，当前曲线无法通过数值校验。",
+    cause: "请在对应等级输入有效系数，再重新校验。",
+  },
+  GROWTH_ANCHOR_LEVEL_1_INVALID: {
+    title: "等级 1 成长系数无效",
+    explanation: "等级 1 是成长基准，系数必须固定为 1。",
+    cause: "请保留等级 1 基准，并只编辑等级 6、12、15 的锚点。",
+  },
+  GROWTH_CURVE_ID_RESERVED: {
+    title: "自定义曲线标识与标准曲线冲突",
+    explanation: "自定义成长曲线不能占用项目标准曲线的标识。",
+    cause: "请为自定义曲线保留独立标识；数值和目标引用仍会保留。",
+  },
+  GROWTH_TARGET_ID_DUPLICATE: {
+    title: "成长曲线重复关联数值",
+    explanation: "同一条成长曲线不能重复关联同一个数值参数。",
+    cause: "请在该曲线的数值参数列表中删除重复项，再重新校验。",
+  },
 };
+
+function decodeNumericHtmlEntities(value: string): string {
+  return value.replace(/&#(?:x([0-9a-f]{1,6})|(\d{1,7}));/gi, (entity, hexadecimal: string | undefined, decimal: string | undefined) => {
+    const codePoint = Number.parseInt(hexadecimal ?? decimal ?? "", hexadecimal ? 16 : 10);
+    if (!Number.isInteger(codePoint) || codePoint <= 0 || codePoint > 0x10ffff || (codePoint >= 0xd800 && codePoint <= 0xdfff)) {
+      return entity;
+    }
+    return String.fromCodePoint(codePoint);
+  });
+}
+
+function decodeNumericHtmlEntitiesDeep<T>(value: T): T {
+  if (typeof value === "string") return decodeNumericHtmlEntities(value) as T;
+  if (Array.isArray(value)) return value.map((item) => decodeNumericHtmlEntitiesDeep(item)) as T;
+  if (typeof value === "object" && value !== null) {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [key, decodeNumericHtmlEntitiesDeep(item)]),
+    ) as T;
+  }
+  return value;
+}
+
+/** Decode numeric entities in the plain-text failure summary before React renders it. */
+export function normalizeGenerationFailureSummaryForDisplay<T>(summary: T): T {
+  return decodeNumericHtmlEntitiesDeep(summary);
+}
 
 const AUTOMATIC_REPAIR_REASONS: Record<string, string> = {
   PROVIDER_OR_INTERNAL_FAILURE_NOT_REPAIRABLE: "这是 Provider 或系统运行故障，不属于可安全改写的模型结构错误，因此自动修复未启动。",
@@ -173,7 +370,7 @@ function firstField(tokens: PathToken[], value: string): number {
   return tokens.findIndex((token) => token.kind === "field" && token.value === value);
 }
 
-function stageBRepairSource(run: CombatSkillKitGenerationRunV2): DiagnosticTarget["source"] {
+function stageBRepairSource(run: CombatDesignerGenerationRun): DiagnosticTarget["source"] {
   const responseContract = typeof run.error?.details.response_contract === "string"
     ? run.error.details.response_contract
     : null;
@@ -186,7 +383,7 @@ function stageBRepairSource(run: CombatSkillKitGenerationRunV2): DiagnosticTarge
   return "task";
 }
 
-function targetForPath(path: string, run: CombatSkillKitGenerationRunV2): {
+function targetForPath(path: string, run: CombatDesignerGenerationRun): {
   target: DiagnosticTarget;
   location: string;
 } {
@@ -252,6 +449,19 @@ function targetForPath(path: string, run: CombatSkillKitGenerationRunV2): {
     };
   }
 
+  const growthMatch = /^growth_curve_overrides\[(\d+)\](?:\.anchors(?:\[(\d+)\])?(?:\.factor)?)?/.exec(path);
+  if (growthMatch) {
+    const curveNumber = Number(growthMatch[1]) + 1;
+    const anchorIndex = growthMatch[2] === undefined ? null : Number(growthMatch[2]);
+    const anchorLevel = anchorIndex !== null ? [6, 12, 15][anchorIndex] : undefined;
+    return {
+      target: {kind: "number", source, fieldPath: path},
+      location: anchorLevel === undefined
+        ? `自定义成长曲线 ${curveNumber} · 成长锚点组`
+        : `自定义成长曲线 ${curveNumber} · 等级 ${anchorLevel} 锚点系数`,
+    };
+  }
+
   const valuesIndex = firstField(tokens, "values");
   if (valuesIndex >= 0 || /(^|\.)(numeric|values)(\.|\[|$)/.test(path)) {
     return {
@@ -271,7 +481,7 @@ function targetForPath(path: string, run: CombatSkillKitGenerationRunV2): {
   return {target: {kind: "task", source: "task", fieldPath: path}, location: "任务响应结构"};
 }
 
-function isSystemFailure(run: CombatSkillKitGenerationRunV2): boolean {
+function isSystemFailure(run: CombatDesignerGenerationRun): boolean {
   const code = run.error?.code ?? "";
   const reason = run.error?.reason_code ?? "";
   const failureCategory = typeof run.error?.details.failure_category === "string"
@@ -286,6 +496,13 @@ function ruleExplanation(ruleCode: string | null, path: string, location: string
   explanation: string;
   cause: string;
 } {
+  if (path.startsWith("growth_curve_overrides[") && path.includes(".anchors") && ruleCode === "COLLECTION_MINIMUM_NOT_MET") {
+    return {
+      title: "成长锚点等级不完整",
+      explanation: `${location}需要等级 6、12、15 各一个系数；当前曲线缺少必需锚点。`,
+      cause: "请在可视化修复区补齐缺失等级，再保存并重新校验。",
+    };
+  }
   if (ruleCode === "FIELD_REQUIRED" && location.includes("资源")) {
     return {
       title: "缺少资源引用",
@@ -329,7 +546,7 @@ function ruleExplanation(ruleCode: string | null, path: string, location: string
   };
 }
 
-function autoRepairStatus(run: CombatSkillKitGenerationRunV2): {status: string; reason: string} {
+function autoRepairStatus(run: CombatDesignerGenerationRun): {status: string; reason: string} {
   const details = run.error?.details ?? {};
   const status = typeof details.automatic_repair_status === "string"
     ? details.automatic_repair_status
@@ -371,7 +588,7 @@ function countSchemaOutliers(issues: RepairDiagnostic[]): boolean {
 }
 
 export function buildRepairCenterModel(
-  run: CombatSkillKitGenerationRunV2,
+  run: CombatDesignerGenerationRun,
   capabilityGaps: Array<Record<string, unknown>> = [],
   currentDraftValidation: CurrentDraftValidation | null = null,
 ): RepairCenterModel {
@@ -413,6 +630,9 @@ export function buildRepairCenterModel(
     const canEditStageB = !isSystemTarget && location.target.source === "stage_b" && Boolean(location.target.slot);
     const canEditAuthoring = !isSystemTarget && location.target.source === "authoring" && Boolean(location.target.slot);
     const canEditStageC = !isSystemTarget && location.target.source === "stage_c" && ["number", "constellation"].includes(location.target.kind);
+    const isGrowthAnchorIssue = (
+      typeof ruleCode === "string" && ruleCode.startsWith("GROWTH_ANCHOR")
+    ) || path.startsWith("growth_curve_overrides[") && path.includes(".anchors");
     const canRequestAi = !isSystemTarget && Boolean(location.target.slot)
       && ["stage_b", "authoring"].includes(location.target.source)
       && location.target.kind !== "condition";
@@ -440,7 +660,9 @@ export function buildRepairCenterModel(
           : canEditAuthoring
             ? ["定位到创作草稿中的对应技能", "按现有设计修改可编辑内容", "保存后重新读取并检查草稿"]
           : canEditStageC
-            ? ["定位到对应数值或命座", "查看修复差异", "重新运行严格结构校验"]
+            ? isGrowthAnchorIssue
+              ? ["打开对应自定义成长曲线", "补齐等级 6、12、15 锚点或删除重复项", "保存后重新运行严格结构校验"]
+              : ["定位到对应数值或命座", "查看修复差异", "重新运行严格结构校验"]
             : ["查看定位信息", "保留原有草稿", "查看安全技术详情"],
       repairEligibility: isSystemTarget
         ? "SYSTEM_ONLY"
@@ -583,16 +805,16 @@ export function buildRepairCenterModel(
     seenGaps.add(gapKey);
     gaps.push({
       id: `gap-${index}-${gapId}`,
-      title: "机制能力缺口（GAP）",
-      explanation: typeof gap.description === "string" ? gap.description : "当前机制能力缺口仍被保留；它不是已确认的错误设计。",
-      possibleCause: "现有机制解释器无法证明该行为，不代表角色设计应删除这项机制。",
-      draftImpact: "GAP 保持未验证状态；不会自动删除技能或机制，也不会伪装成通过。",
+      title: "当前工作台还无法验证这项机制",
+      explanation: typeof gap.description === "string" ? gap.description : "这项机制目前超出确定性推演的支持范围；系统保留它，不会删除，也不会标成已验证。",
+      possibleCause: "这是工作台的能力限制，不代表角色设计错误，也不代表技能应该被删除。",
+      draftImpact: "这项机制保持未验证状态；不会自动删除技能或机制，也不会伪装成通过。",
       severity: "GAP",
       scope: "MECHANISM_GAP",
       target: {kind: "task", source: "task"},
-      suggestedActions: ["查看机制验证说明", "保留该 GAP 并由系统评估能力支持情况"],
+      suggestedActions: ["查看机制验证说明", "保留这项机制，并由系统评估能力支持范围"],
       repairEligibility: "NONE",
-      repairStatus: "仍为 GAP · 未验证",
+      repairStatus: "尚未验证 · 能力限制",
       autoRepairReason: "能力缺口不进入自动格式纠错。",
       technicalDetails: {gap_id: gapId, feature_id: gap.feature_id ?? null, run_id: run.run_id},
     });
@@ -605,7 +827,7 @@ export function buildRepairCenterModel(
       const rawSlot = audit.target_slot;
       const slot = typeof rawSlot === "string" && rawSlot in SLOT_LABELS ? rawSlot as CombatSkillSlotV2 : null;
       const target = slot
-        ? `${SLOT_LABELS[slot]}技能`
+        ? SLOT_LABELS[slot]
         : typeof audit.target_authoring_id === "string"
           ? `数值 ${audit.target_authoring_id}`
           : typeof audit.target_constellation_id === "string"
@@ -661,7 +883,7 @@ export function buildRepairCenterModel(
   return {issues, groups, history, hasSystemFailure: systemFailure};
 }
 
-export function describeDiagnosticPath(path: string, run: CombatSkillKitGenerationRunV2): string {
+export function describeDiagnosticPath(path: string, run: CombatDesignerGenerationRun): string {
   return targetForPath(path, run).location;
 }
 

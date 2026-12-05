@@ -1,14 +1,43 @@
-import type {CombatSkillKitGenerationRunV2} from "../../lib/api/types";
+import type {CombatDesignerGenerationRun} from "../../lib/api/combat-designer-types";
+import type {CombatV6TypedReviewStatus} from "../../lib/api/types";
 
-type Run = CombatSkillKitGenerationRunV2;
+type Run = CombatDesignerGenerationRun;
 type NumericEntry = NonNullable<Run["integrated_numeric_design"]>["initial"]["proposal"]["values"][number];
 export type ConstellationEntry = NonNullable<Run["integrated_numeric_design"]>["initial"]["proposal"]["constellations"][number];
 const slots: Record<string, string> = {basic_attack: "普通攻击", passive: "被动技能", e: "E 技能", q: "Q 技能", support: "Support 技能", r: "R 技能"};
 const fields: Record<string, string> = {cooldown_seconds: "冷却时间", action_time_seconds: "动作时间", charges: "使用次数", duration_seconds: "持续时间", axis_duration_seconds: "有效持续时间", first_beat_window_seconds: "第一拍窗口", maximum_gap_after_first_beat_seconds: "两拍最大间隔", second_beat_gap_bonus_seconds: "第二拍窗口延长"};
 const kinds: Record<string, string> = {damage: "伤害倍率", heal: "治疗量", shield: "护盾量", resource_gain: "资源获取量", resource_spend: "资源消耗量"};
 const events: Record<string, string> = {skill_used: "使用技能时", direct_hit: "直接命中时", damage_settled: "伤害结算后", resource_changed: "资源变化时", state_changed: "状态变化时", actor_switched: "角色切换时", support_switch: "支援切入时", reaction: "合法反应发生时", time_advanced: "时间推进时", target_invalidated: "目标失效时", object_invalidated: "关联对象失效时", scheduled: "预定事件到达时"};
+const typedReviewStatuses: Record<CombatV6TypedReviewStatus, string> = {
+  PENDING: "待审核",
+  MAPPED: "玩法效果已映射到 Typed 机制",
+  PRESENTATION_ONLY: "仅表现或叙事描述",
+  UNVERIFIED: "仍有未验证效果",
+  UNSUPPORTED: "当前 Typed/Runtime 不支持",
+};
+export const COMBAT_V6_TYPED_REVIEW_STATUSES: readonly CombatV6TypedReviewStatus[] = [
+  "PENDING",
+  "MAPPED",
+  "PRESENTATION_ONLY",
+  "UNVERIFIED",
+  "UNSUPPORTED",
+];
+
+export function isCombatV6TypedReviewStatus(value: string): value is CombatV6TypedReviewStatus {
+  return value === "PENDING"
+    || value === "MAPPED"
+    || value === "PRESENTATION_ONLY"
+    || value === "UNVERIFIED"
+    || value === "UNSUPPORTED";
+}
+
+export function typedReviewStatusLabel(status: CombatV6TypedReviewStatus): string {
+  return typedReviewStatuses[status];
+}
+
 const record = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const rows = (value: unknown): Record<string, unknown>[] => Array.isArray(value) ? value.map(record) : [];
+const text = (value: unknown): string | null => typeof value === "string" && value.trim() ? value : null;
 const readable = (value: unknown): string | null => typeof value === "string" && /[\u3400-\u9fff]/.test(value) && !/[a-z]+_[a-z_]+/.test(value) ? value : null;
 
 function references(run: Run) {
