@@ -1043,7 +1043,9 @@ def test_partial_failure_is_visible_editable_revalidated_and_accepted_in_browser
             expect(review.get_by_role('button', name='接受并保存数值', exact=True)).to_be_disabled()
             state_issue = editor.get_by_label('当前草稿问题').get_by_role('listitem').filter(has_text='状态文本或 Typed State 已变化')
             expect(state_issue).to_have_count(1)
-            state_issue.get_by_role('button', name='查看字段', exact=True).click()
+            state_source_location = state_issue.locator('button').first
+            assert '定位' in state_source_location.inner_text()
+            state_source_location.click()
             state_text = editor.get_by_label('创作状态说明')
             expect(state_text).to_be_focused(timeout=5000)
             state_text.fill('\n'.join(original_states))
