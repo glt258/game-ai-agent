@@ -86,6 +86,27 @@ def test_v6_candidate_revision_and_typed_review_by_browser(tmp_path, combat_brow
                         "error_code": None,
                     })
                     return
+                if parsed.path == "/api/combat-designer/provider-budget":
+                    route.fulfill(json={
+                        "schema_version": "combat-provider-budget-status/1.0",
+                        "guard_version": "combat-provider-transport-budget/1.0",
+                        "guard_enabled": True,
+                        "ready": True,
+                        "provider": "fake",
+                        "model": "offline-fake",
+                        "configuration_error": None,
+                        "max_transport_attempts": 6,
+                        "max_attempts_per_logical_call": 3,
+                        "stage_b_max_auto_repairs": 1,
+                        "output_token_budgets": {
+                            "stage_a": 3072,
+                            "stage_b_mechanics": 8192,
+                            "stage_b_initial_values": 8192,
+                            "stage_c": 8192,
+                        },
+                        "cost_estimate": "UNKNOWN",
+                    })
+                    return
 
                 path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
                 response = client.request(

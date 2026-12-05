@@ -210,7 +210,7 @@ def test_complete_authoring_to_runtime_writeback_by_real_browser_clicks(tmp_path
         review.get_by_role("button", name="打开 Runtime 验证").click()
         page.wait_for_function(
             "draftId => new URL(window.location.href).searchParams.get('draft_id') === draftId",
-            runtime_draft_id,
+            arg=runtime_draft_id,
             timeout=15_000,
         )
         page.get_by_role("tab", name="配队推演", exact=True).click()

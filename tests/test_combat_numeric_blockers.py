@@ -6,7 +6,12 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from test_combat_authoring_names import _authoring_response, _start_authoring, _url
+from test_combat_authoring_names import (
+    _authoring_response,
+    _clone_completed_run_as_legacy_full,
+    _start_authoring,
+    _url,
+)
 from test_combat_designer_staged_generation import FakeProvider, _service
 from test_combat_numeric_generation_browser import (
     _complete_numeric_proposal,
@@ -81,19 +86,6 @@ def _seed_numeric_draft(client, run_id):
     response = client.put(url, json={"expected_revision": current["revision"], "base_draft": current["draft"], "draft": draft})
     assert response.status_code == 200, response.text
     return response.json()
-
-
-def _mark_run_legacy_full_for_browser(service, run_id):
-    """Model a completed synthetic Run with the legacy review scope."""
-    with PersistenceUnitOfWork(service.database_path) as unit:
-        run = unit.combat_skillkit_generation_runs.get(run_id)
-        legacy_scope = [item for item in run.scope if item != "product_workbench_vnext"]
-        assert legacy_scope != run.scope
-        unit.combat_skillkit_generation_runs.update(
-            run_id,
-            expected_revision=run.revision,
-            scope=legacy_scope,
-        )
 
 
 def _seed_pending_numeric_audit(service, run_id, revision, values, attempt_id):
@@ -654,7 +646,7 @@ def test_group_numeric_issue_requires_action_choice_then_reuses_pending_value_in
     service, _ = _service(tmp_path, provider)
     with TestClient(create_app(database_path=service.database_path, combat_designer_service=service)) as client:
         run_id = _start_authoring(client)
-        _mark_run_legacy_full_for_browser(service, run_id)
+        run_id = _clone_completed_run_as_legacy_full(client, run_id)
         before = _seed_numeric_draft(client, run_id)
         # Seed two real typed damage actions. Free-text edits must not create
         # NumericTargets, so this fixture establishes the controlled source
@@ -719,7 +711,9 @@ def test_group_numeric_issue_requires_action_choice_then_reuses_pending_value_in
                 "level_values": [],
             })
         source_attempt_id = "c" * 32
-        _seed_pending_numeric_audit(service, run_id, before_repair["revision"], pending_values, source_attempt_id)
+        _seed_pending_numeric_audit(service, run_id, before_repair["revision"] + 1, pending_values, source_attempt_id)
+        run_id = _clone_completed_run_as_legacy_full(client, run_id)
+        before_repair = client.get(_url(run_id)).json()
 
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch()
@@ -900,7 +894,7 @@ def test_partial_failure_is_visible_editable_revalidated_and_accepted_in_browser
     service, _ = _service(tmp_path, provider)
     with TestClient(create_app(database_path=service.database_path, combat_designer_service=service)) as client:
         run_id = _start_authoring(client)
-        _mark_run_legacy_full_for_browser(service, run_id)
+        run_id = _clone_completed_run_as_legacy_full(client, run_id)
         before = _seed_numeric_draft(client, run_id)
         mutations = []
         original_states = copy.deepcopy(before['draft']['states'])
@@ -909,6 +903,8 @@ def test_partial_failure_is_visible_editable_revalidated_and_accepted_in_browser
         seeded = client.put(_url(run_id), json={'expected_revision': before['revision'], 'base_draft': before['draft'], 'draft': incomplete})
         assert seeded.status_code == 200
         before = seeded.json()
+        run_id = _clone_completed_run_as_legacy_full(client, run_id)
+        before = client.get(_url(run_id)).json()
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch()
             page = browser.new_page(viewport={'width': 1600, 'height': 1100})
