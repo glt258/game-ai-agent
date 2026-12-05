@@ -1024,8 +1024,10 @@ def test_partial_failure_is_visible_editable_revalidated_and_accepted_in_browser
             expect(final_review.get_by_role('button', name='确认创作定稿', exact=True)).to_be_disabled()
             final_review.get_by_role('button', name='返回数值设计继续修改', exact=True).click()
             expect(panel.get_by_test_id('numeric-task-status')).to_be_visible(timeout=15000)
-            review.get_by_text('查看字段级验证详情', exact=True).click()
-            expect(review.get_by_role('table', name='数值提案具体问题')).to_contain_text('参数单位不符合该机制的量纲')
+            for summary in task_status.locator("details > summary").all():
+                if "原始字段诊断与技术路径" in summary.inner_text():
+                    summary.click()
+            expect(task_status.get_by_test_id("numeric-task-root-cause-groups")).to_contain_text('参数单位不符合该机制的量纲')
             assert review.locator('[data-numeric-id]').count() == len(complete['values'])
             expect(review.get_by_role('button', name='接受并保存数值', exact=True)).to_be_disabled()
             page.screenshot(path=str(evidence / 'partial-numeric-failure-review.png'), full_page=True)
