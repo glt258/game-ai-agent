@@ -977,6 +977,9 @@ def test_partial_failure_is_visible_editable_revalidated_and_accepted_in_browser
             expect(review.locator('[data-numeric-id]').first).to_be_in_viewport()
             missing_parameter = task_status.locator('li').filter(has_text='缺少必需参数').filter(has_text='冰棱突击')
             expect(missing_parameter).to_have_count(1)
+            for summary in task_status.locator("details > summary").all():
+                if "原始字段诊断与技术路径" in summary.inner_text():
+                    summary.click()
             missing_parameter.get_by_role('button', name='前往添加参数', exact=True).click()
             manual_target = editor.get_by_label('数值关联技能或命座')
             expect(manual_target).to_be_focused(timeout=5000)

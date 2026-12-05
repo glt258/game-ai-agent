@@ -5525,6 +5525,36 @@ function AuthoringDraftPanel({
       </nav>
       {(record.validation.issues.length > 0 || mechanicRecoverySourceCount > 0) && <section className="combat-authoring-current-issues" aria-label="当前草稿问题" data-validation-revision={record.validation.revision}>
         <header><div><p className="section-label">当前草稿校验</p><strong>待处理 {record.validation.issues.length} 项</strong><small>这些问题来自当前已保存修订；另有 {stageBPreviewSlots.length} 个当前 Stage B 候选待审核，以及 {mechanicRecoverySourceCount} 个没有候选的历史来源。</small></div></header>
+        <ul className="combat-authoring-current-issue-list">
+          {record.validation.issues.map((issue, index) => {
+            const issueKey = `${issue.field_path}:${issue.rule_code}`;
+            const repairable = issue.field_path.startsWith("skills.")
+              || /^numeric\.constellations\[\d+\]/.test(issue.field_path)
+              || /^numeric\.values\.[a-z0-9_]+/.test(issue.field_path);
+            return <li key={`${issue.field_path}:${issue.rule_code}:${index}`}>
+              <div><strong>{issue.message}</strong><small>{issue.field_path}</small></div>
+              {numericRepairFeedback?.issueKey === issueKey && <p className="combat-numeric-repair-feedback" role="status">{numericRepairFeedback.message}</p>}
+              {numericRepairChoice?.issueKey === issueKey && <div className="combat-numeric-repair-choices" role="group" aria-label="选择要修复的数值作用点">
+                <strong>请选择一个具体作用点</strong>
+                {numericRepairChoice.options.map((option, optionIndex) => <button
+                  key={`${option.target.key}:${option.sourceAuthoringId ?? optionIndex}`}
+                  className="button-secondary"
+                  type="button"
+                  disabled={busy}
+                  onClick={() => repairNumericTarget(issue, option)}
+                >
+                  <span>{option.label}</span><small>{option.detail}</small>
+                </button>)}
+              </div>}
+              <div className="combat-authoring-current-issue-actions">
+                <button className="button-ghost" type="button" onClick={() => locateCurrentIssue(issue)}>查看字段</button>
+                {issue.rule_code.startsWith("C3_FIXED_")
+                  ? <button className="button-secondary" type="button" disabled={busy || dirty.current} onClick={() => void upgradeC3()}>更新为当前 C3 等级规则</button>
+                  : repairable && <button className="button-ghost combat-inline-ai" type="button" disabled={busy} onClick={() => requestCurrentIssueRepair(issue)}>AI 修复此问题</button>}
+              </div>
+            </li>;
+          })}
+        </ul>
         {(mechanismSourceIssues.length > 0 || mechanicRecoverySourceCount > 0) && <section className="combat-authoring-issue-group" aria-label="技能机制来源需要确认" data-testid="diagnostic-group-mechanism-source">
           <header><h4>技能机制来源需要确认</h4><p>{mechanismSourceIssues.length} 条诊断，{stageBPreviewSlots.length} 个 Stage B 候选待审核，{mechanicRecoverySourceCount} 个历史来源可用 AI 补全。文字内容保留；不会从自然语言静默重建机制。</p></header>
           <section className="combat-mechanic-recovery" aria-label="AI 批量机制建议" data-testid="mechanic-recovery-entry">
@@ -9040,9 +9070,10 @@ function authoringDraftDisplayName(item: CombatAuthoringDraftListItem, legacyNam
   return `${item.character_name || "角色"} · 方案 · ${date}`;
 }
 
-function replaceCombatRunQuery(runId: string): void {
+function replaceCombatRunQuery(runId: string | null): void {
   const url = new URL(window.location.href);
-  url.searchParams.set("run_id", runId);
+  if (runId) url.searchParams.set("run_id", runId);
+  else url.searchParams.delete("run_id");
   window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
 }
 
@@ -9156,6 +9187,7 @@ export function CombatDesigner() {
   const autoDesignFirstRestoreScopeRef = useRef("");
   const autoDesignFirstRestoreRunRef = useRef("");
   const historicalRunLoadOperationRef = useRef(0);
+  const generationRunRestoreOperationRef = useRef(0);
   const activateV6Run = useCallback((runId: string) => {
     setSelectedV6RunId(runId);
     replaceCombatRunQuery(runId);
@@ -10228,6 +10260,7 @@ export function CombatDesigner() {
     const characterId = selectedCharacterId;
     const fingerprint = baselineKit.source_fingerprint;
     const revisionAtRestore = kitEditRevisionRef.current;
+    const restoreOperationId = generationRunRestoreOperationRef.current;
     const requestedAuthoringDraft = requestedDraftId
       ? authoringDrafts.some((item) => item.draft_id === requestedDraftId)
       : false;
@@ -10266,9 +10299,10 @@ export function CombatDesigner() {
         )));
     if (existingRunMatchesSelection) return;
     const isCurrentCharacter = () => mountedRef.current && selectedCharacterIdRef.current === characterId;
-    const isCurrentRestoreRequest = () => isCurrentCharacter() && (explicitRunSelection
-      ? new URLSearchParams(window.location.search).get("run_id") === savedRunId
-      : sessionStorage.getItem(key) === savedRunId);
+    const isCurrentRestoreRequest = () => generationRunRestoreOperationRef.current === restoreOperationId
+      && isCurrentCharacter() && (explicitRunSelection
+        ? new URLSearchParams(window.location.search).get("run_id") === savedRunId
+        : sessionStorage.getItem(key) === savedRunId);
     // A page reload should restore this tab's explicitly submitted legacy full
     // proposal alongside the independently restored draft. The Run stays read
     // only until the user accepts it; an explicit draft URL is never replaced.
@@ -10565,16 +10599,20 @@ export function CombatDesigner() {
     try {
       const record = await apiClient.getCombatSkillKitDraft(draftId);
       if (!isCurrentOperation()) return;
+      if (expectedCharacter && record.character_id !== expectedCharacter) {
+        throw new Error("所选草稿与当前角色不匹配；已阻止读取其他角色的草稿。");
+      }
       const runtimeAuthoringSource = asRecord(record.kit.authoring_source);
       const isCompiledRuntimeCandidate = typeof runtimeAuthoringSource?.authoring_draft_id === "string";
       if (isCompiledRuntimeCandidate) {
         // WHY: A compiled Runtime candidate is a separate SkillKit Draft, not
         // the generation Run that produced its Authoring Draft. Clear the old
         // tab-local Run pointer before the restore effect can select it again.
+        generationRunRestoreOperationRef.current += 1;
         sessionStorage.removeItem(`combat-skillkit-generation:${record.character_id}`);
-      }
-      if (expectedCharacter && record.character_id !== expectedCharacter) {
-        throw new Error("所选草稿与当前角色不匹配；已阻止读取其他角色的草稿。");
+        replaceCombatRunQuery(null);
+        setGenerationRun(null);
+        setSelectedV6RunId(null);
       }
       let characterContext: Record<string, unknown> = {};
       let creativeContextStatus: CharacterCreativeContextStatus | null = null;

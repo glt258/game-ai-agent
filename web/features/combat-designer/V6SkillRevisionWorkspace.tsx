@@ -389,7 +389,7 @@ function V6SkillRevisionWorkspaceState({
             expected_revision: draft.revision,
             slot,
             instruction: instruction.trim(),
-            request_id: crypto.randomUUID(),
+            request_id: crypto.randomUUID().replaceAll("-", ""),
             authorized_provider_call: true,
           }),
         },

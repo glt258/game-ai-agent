@@ -484,23 +484,23 @@ export function NumericTaskStatus({proposal, draft, currentRevision, selectedVal
       {!proposal && generationBlockers.length > 0 && <ul>{generationBlockers.map((blocker) => <li key={blocker}>{blocker}</li>)}</ul>}
       {proposal && invalid && issues.length > 0 && <div className="combat-numeric-root-cause-groups" aria-label="数值阻断根因分组" data-testid="numeric-task-root-cause-groups">
         {groupNumericProposalIssues(issues).map((group) => {
-          const singleSafeIssue = group.issues.length === 1 && group.issues[0].requires_design_confirmation !== true
-            ? group.issues[0]
-            : null;
-          const route = singleSafeIssue ? numericIssueRoute(singleSafeIssue, draft) : null;
           return <section key={group.id}>
             <h5>{group.title} · {group.issues.length} 项</h5>
             <p>{group.summary}</p>
-            {singleSafeIssue && route
-              ? <button className="button-secondary" type="button" disabled={busy} onClick={() => onInspectIssue(singleSafeIssue)}>{route.actionLabel ?? "定位对应字段"}</button>
-              : group.id === "mechanism-source"
-                ? <small>当前没有可直接确认的参数绑定入口；先恢复结构化机制来源。原始字段明细保留在技术详情中。</small>
-                : null}
+            {group.id === "mechanism-source" && <small>当前没有可直接确认的参数绑定入口；先恢复结构化机制来源。原始字段明细保留在技术详情中。</small>}
             <details><summary>原始字段诊断与技术路径（{group.issues.length} 项）</summary>
-              <ul>{group.issues.map((issue, index) => <li key={`${issue.field_path}:${index}`}>
-                <strong>{issue.parameter_label}</strong><p>{issue.message}</p>
-                <small>{issue.rule_code} · {issue.source_path ?? issue.field_path} · {issue.resolution}</small>
-              </li>)}</ul>
+              <ul>{group.issues.map((issue, index) => {
+                const route = issue.requires_design_confirmation === true
+                  ? null
+                  : numericIssueRoute(issue, draft);
+                return <li key={`${issue.field_path}:${index}`}>
+                  <strong>{issue.parameter_label}</strong><p>{issue.message}</p>
+                  <small>{issue.rule_code} · {issue.source_path ?? issue.field_path} · {issue.resolution}</small>
+                  {route && <button className="button-secondary" type="button" disabled={busy} onClick={() => onInspectIssue(issue)}>
+                    {route.actionLabel ?? "定位对应字段"}
+                  </button>}
+                </li>;
+              })}</ul>
             </details>
           </section>;
         })}

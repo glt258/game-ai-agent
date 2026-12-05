@@ -213,6 +213,7 @@ def test_complete_authoring_to_runtime_writeback_by_real_browser_clicks(tmp_path
             arg=runtime_draft_id,
             timeout=15_000,
         )
+        assert page.evaluate("new URL(window.location.href).searchParams.get('run_id')") is None
         page.get_by_role("tab", name="配队推演", exact=True).click()
         page.get_by_label("离散事件序列", exact=False).fill(json.dumps([{"kind": "use_skill", "actor_id": character.character_id, "skill_id": "e", "at_ms": 0, "source_action_id": "e_setup", "target_id": "enemy_1"}]))
         page.get_by_label("实验推演规则").fill(json.dumps({"expected_behaviors": [{"expectation_id": "ready_created", "feature_id": "state_lifecycle", "kind": "state_exists", "reference_id": "ready", "expected_value": True}]}))
