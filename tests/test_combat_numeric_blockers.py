@@ -901,7 +901,9 @@ def test_partial_failure_is_visible_editable_revalidated_and_accepted_in_browser
         mutations = []
         original_states = copy.deepcopy(before['draft']['states'])
         incomplete = copy.deepcopy(before['draft'])
-        incomplete['states'][0] = '未关联标记 · 定时效果 · timed'
+        # Simulate a stale binding fingerprint while preserving the historical
+        # source and Typed State data for the structured recovery workflow.
+        incomplete['typed_states_binding_fingerprint'] = '0' * 64
         seeded = client.put(_url(run_id), json={'expected_revision': before['revision'], 'base_draft': before['draft'], 'draft': incomplete})
         assert seeded.status_code == 200
         before = seeded.json()
@@ -1046,18 +1048,34 @@ def test_partial_failure_is_visible_editable_revalidated_and_accepted_in_browser
             state_source_location = state_issue.locator('button').first
             assert '定位' in state_source_location.inner_text()
             state_source_location.click()
-            state_text = editor.get_by_label('创作状态说明')
-            expect(state_text).to_be_visible(timeout=5000)
-            expect(state_text).to_be_enabled()
-            state_text.fill('\n'.join(original_states))
-            editor.get_by_label('确认状态文本仅为措辞调整，保留已保存的 Typed State').check()
+            state_editor = editor.get_by_test_id('structured-state-editor')
+            expect(state_editor).to_be_visible(timeout=5000)
+            bound_state = state_editor.locator(
+                '.combat-structured-state-row[data-state-source-index="0"]'
+            )
+            expect(bound_state).to_have_count(1)
+            confirmed_purpose = '人工复核后确认状态作用'
+            bound_state.get_by_label('状态作用').fill(confirmed_purpose)
             with page.expect_response(lambda response: response.request.method == 'PUT'
                 and response.url.endswith('/authoring-draft'), timeout=15000) as state_save:
-                editor.get_by_role('button', name='保存创作草稿', exact=True).click()
+                state_editor.get_by_role(
+                    'button', name='保存结构化规则并重新检查', exact=True
+                ).click()
             assert state_save.value.ok, state_save.value.text()
             restored_states = client.get(_url(run_id)).json()
             assert restored_states['typed_mechanic_sync']['states'] == 'CURRENT'
-            assert restored_states['draft']['states'] == original_states
+            restored_draft = restored_states['draft']
+            confirmed_state = restored_draft['typed_states'][0]
+            assert confirmed_state['purpose'] == confirmed_purpose
+            assert restored_draft['typed_states_binding_fingerprint'] != '0' * 64
+            expected_source_prefix = ' · '.join((
+                confirmed_state['state_id'],
+                confirmed_state['name'],
+                confirmed_purpose,
+                confirmed_state['lifecycle'],
+            ))
+            assert restored_draft['states'][0].startswith(expected_source_prefix)
+            assert restored_draft['states'][1:] == original_states[1:]
             editor.locator('[data-product-step="numbers"]').click()
             expect(panel.get_by_test_id('numeric-task-status')).to_be_visible(timeout=15000)
             panel.get_by_test_id('numeric-task-status').get_by_role('button', name='免费重新验证', exact=True).click()
@@ -1073,7 +1091,7 @@ def test_partial_failure_is_visible_editable_revalidated_and_accepted_in_browser
                 }, ensure_ascii=False)) from error
             assert len(provider.requests) == 3
             prior_to_accept = client.get(_url(run_id)).json()
-            assert prior_to_accept['draft']['states'] == original_states
+            assert prior_to_accept['draft']['states'] == restored_draft['states']
             expected_state_duration = next(item for item in complete['values']
                                             if item['authoring_id'] == 'state_frost_line_duration_seconds')['value']
             review.get_by_role('button', name='接受并保存数值', exact=True).click()
