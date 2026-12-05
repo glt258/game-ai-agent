@@ -140,6 +140,27 @@ def test_complete_authoring_to_runtime_writeback_by_real_browser_clicks(tmp_path
             if path == "/api/settings/llm":
                 route.fulfill(json={"schema_version": "web-llm-provider-settings/0.1", "configuration_source": "user_settings", "configuration_status": "ready", "provider": "deepseek", "model": "deepseek-flash", "base_url": "https://api.deepseek.com", "api_key_configured": True, "api_key_masked": "••••••••", "credential_source": "user_settings", "providers": [], "error_code": None})
                 return
+            if path == "/api/combat-designer/provider-budget":
+                route.fulfill(json={
+                    "schema_version": "combat-provider-budget-status/1.0",
+                    "guard_version": "combat-provider-transport-budget/1.0",
+                    "guard_enabled": True,
+                    "ready": True,
+                    "provider": "fake",
+                    "model": "offline-fake",
+                    "configuration_error": None,
+                    "max_transport_attempts": 6,
+                    "max_attempts_per_logical_call": 3,
+                    "stage_b_max_auto_repairs": 1,
+                    "output_token_budgets": {
+                        "stage_a": 3072,
+                        "stage_b_mechanics": 8192,
+                        "stage_b_initial_values": 8192,
+                        "stage_c": 8192,
+                    },
+                    "cost_estimate": "UNKNOWN",
+                })
+                return
             response = client.request(request.method, path, content=request.post_data_buffer, headers={"Content-Type": "application/json"})
             route.fulfill(status=response.status_code, body=response.content, content_type="application/json")
 
@@ -182,20 +203,38 @@ def test_complete_authoring_to_runtime_writeback_by_real_browser_clicks(tmp_path
         expect(review).to_contain_text("创作设计已在 Studio 内定稿", timeout=15000)
         expect(review.get_by_label("Canon 发布状态")).to_contain_text("尚未发布")
         assert canon_path.read_bytes() == canon_before
+        review.get_by_text("高级操作 · Runtime 候选", exact=True).click()
         review.get_by_role("button", name="编译为 Runtime 候选", exact=True).click()
         expect(review).to_contain_text("候选已编译，尚未验证", timeout=15000)
+        runtime_draft_id = client.get(draft_url).json()["runtime_candidate"]["draft_id"]
         review.get_by_role("button", name="打开 Runtime 验证").click()
+        page.wait_for_function(
+            "draftId => new URL(window.location.href).searchParams.get('draft_id') === draftId",
+            arg=runtime_draft_id,
+            timeout=15_000,
+        )
+        assert page.evaluate("new URL(window.location.href).searchParams.get('run_id')") is None
         page.get_by_role("tab", name="配队推演", exact=True).click()
         page.get_by_label("离散事件序列", exact=False).fill(json.dumps([{"kind": "use_skill", "actor_id": character.character_id, "skill_id": "e", "at_ms": 0, "source_action_id": "e_setup", "target_id": "enemy_1"}]))
         page.get_by_label("实验推演规则").fill(json.dumps({"expected_behaviors": [{"expectation_id": "ready_created", "feature_id": "state_lifecycle", "kind": "state_exists", "reference_id": "ready", "expected_value": True}]}))
         page.get_by_role("button", name="运行确定性推演", exact=True).click()
         expect(page.get_by_test_id("generic-mechanic-trace")).to_contain_text("grant_ready", timeout=15000)
-        page.get_by_role("tab", name="设计评估", exact=True).click()
+        design_tab = page.get_by_role("tab", name="设计评估", exact=True)
+        design_tab.click()
+        unsaved_dialog = page.get_by_role("dialog", name="有未保存的修改")
+        if unsaved_dialog.count():
+            save_and_continue = unsaved_dialog.get_by_role("button", name="保存并继续", exact=True)
+            expect(save_and_continue).to_be_enabled(timeout=15_000)
+            save_and_continue.click()
+        expect(design_tab).to_have_attribute("aria-selected", "true")
         page.get_by_role("button", name="运行设计检查", exact=True).click()
         expect(page.get_by_test_id("mechanism-verification")).to_contain_text("MECHANISM_VERIFIED", timeout=15000)
-        page.get_by_role("button", name="保存草稿", exact=True).click()
-        expect(page.locator(".combat-save-state")).to_contain_text("已保存 · 修订", timeout=15000)
-        page.get_by_role("button", name="运行设计检查", exact=True).click()
+        save_draft = page.get_by_role("button", name="保存草稿", exact=True)
+        if save_draft.is_enabled():
+            save_draft.click()
+            expect(page.locator(".combat-save-state")).to_have_attribute("data-status", "saved", timeout=15_000)
+            page.get_by_role("button", name="运行设计检查", exact=True).click()
+            expect(page.get_by_test_id("mechanism-verification")).to_contain_text("MECHANISM_VERIFIED", timeout=15_000)
         page.get_by_role("button", name="保存本次审核记录", exact=True).click()
         expect(page.locator(".combat-save-state")).to_contain_text("审核记录已保存", timeout=15000)
         expect(page.get_by_test_id("mechanism-verification")).to_contain_text("MECHANISM_VERIFIED", timeout=15000)
@@ -263,6 +302,27 @@ def test_design_check_preview_is_read_only_and_repairs_the_selected_skill_by_rea
                 fail_next_evaluation = False
                 route.fulfill(status=503, json={"error": {"code": "SYNTHETIC_CHECK_FAILURE", "message": "合成检查服务暂时不可用。", "stage": "evaluation", "retryable": False, "details": {}, "audit": None}})
                 return
+            if path == "/api/combat-designer/provider-budget":
+                route.fulfill(json={
+                    "schema_version": "combat-provider-budget-status/1.0",
+                    "guard_version": "combat-provider-transport-budget/1.0",
+                    "guard_enabled": True,
+                    "ready": True,
+                    "provider": "fake",
+                    "model": "offline-fake",
+                    "configuration_error": None,
+                    "max_transport_attempts": 6,
+                    "max_attempts_per_logical_call": 3,
+                    "stage_b_max_auto_repairs": 1,
+                    "output_token_budgets": {
+                        "stage_a": 3072,
+                        "stage_b_mechanics": 8192,
+                        "stage_b_initial_values": 8192,
+                        "stage_c": 8192,
+                    },
+                    "cost_estimate": "UNKNOWN",
+                })
+                return
             response = client.request(request.method, path, content=request.post_data_buffer, headers={"Content-Type": "application/json"})
             route.fulfill(status=response.status_code, body=response.content, content_type="application/json")
 
@@ -294,7 +354,7 @@ def test_design_check_preview_is_read_only_and_repairs_the_selected_skill_by_rea
         expect(r_status).to_be_focused()
         r_status.select_option("NO_SKILL")
         page.get_by_role("button", name="保存草稿", exact=True).click()
-        expect(page.locator(".combat-save-state")).to_contain_text("已保存 · 修订", timeout=15000)
+        expect(page.locator(".combat-save-state")).to_have_attribute("data-status", "saved", timeout=15000)
 
         page.get_by_role("tab", name="设计评估", exact=True).click()
         page.get_by_role("button", name="运行设计检查", exact=True).click()

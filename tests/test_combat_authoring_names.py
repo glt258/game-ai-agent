@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -93,6 +94,64 @@ def _start_authoring(client: TestClient, *, typed: bool = False) -> str:
         )
     assert client.get(draft_url).json()["mechanic_recovery_sources"] == []
     return run_id
+
+
+def _clone_completed_run_as_legacy_full(client: TestClient, source_run_id: str) -> str:
+    """Create an isolated legacy-scope projection for historical UI acceptance."""
+    service = client.app.state.combat_designer
+    with PersistenceUnitOfWork(service.database_path) as unit:
+        source = unit.combat_skillkit_generation_runs.get(source_run_id)
+        legacy_run_id = uuid4().hex
+        legacy = unit.combat_skillkit_generation_runs.create(
+            legacy_run_id,
+            character_id=source.character_id,
+            source_fingerprint=source.source_fingerprint,
+            brief=source.brief,
+            character_context=source.character_context,
+            provider=source.provider,
+            model=source.model,
+            scope=["all"],
+            base_kit=source.base_kit,
+            pipeline_version=source.pipeline_version,
+        )
+
+        def rebind_run_ids(value):
+            if isinstance(value, dict):
+                return {
+                    key: legacy_run_id if key == "run_id" and item == source_run_id else rebind_run_ids(item)
+                    for key, item in value.items()
+                }
+            if isinstance(value, list):
+                return [rebind_run_ids(item) for item in value]
+            return value
+
+        unit.combat_skillkit_generation_runs.update(
+            legacy_run_id,
+            expected_revision=legacy.revision,
+            status=source.status,
+            current_stage=source.current_stage,
+            stage_status=source.stage_status,
+            core_proposal=source.core_proposal,
+            skill_proposal=source.skill_proposal,
+            numeric_proposal=source.numeric_proposal,
+            final_kit=source.final_kit,
+            error=source.error,
+            audits=rebind_run_ids(source.audits),
+        )
+
+        draft = next(
+            item for item in unit.combat_skillkit_drafts.list()
+            if item.payload.get("run_id") == source_run_id
+        )
+        payload = copy.deepcopy(draft.payload)
+        payload["run_id"] = legacy_run_id
+        unit.combat_skillkit_drafts.update(
+            draft.draft_id,
+            draft.revision,
+            payload=payload,
+            source_fingerprint=draft.source_fingerprint,
+        )
+    return legacy_run_id
 
 
 def _url(run_id: str) -> str:

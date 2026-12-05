@@ -6,7 +6,12 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from test_combat_authoring_names import _authoring_response, _start_authoring, _url
+from test_combat_authoring_names import (
+    _authoring_response,
+    _clone_completed_run_as_legacy_full,
+    _start_authoring,
+    _url,
+)
 from test_combat_designer_staged_generation import FakeProvider, _service
 from test_combat_numeric_generation_browser import (
     _complete_numeric_proposal,
@@ -150,6 +155,27 @@ def _route_browser_api_to_test_client(page, client, run_id):
                 "credential_source": "user_settings",
                 "providers": [],
                 "error_code": None,
+            })
+            return
+        if path == "/api/combat-designer/provider-budget":
+            route.fulfill(json={
+                "schema_version": "combat-provider-budget-status/1.0",
+                "guard_version": "combat-provider-transport-budget/1.0",
+                "guard_enabled": True,
+                "ready": True,
+                "provider": "fake",
+                "model": "offline-fake",
+                "configuration_error": None,
+                "max_transport_attempts": 6,
+                "max_attempts_per_logical_call": 3,
+                "stage_b_max_auto_repairs": 1,
+                "output_token_budgets": {
+                    "stage_a": 3072,
+                    "stage_b_mechanics": 8192,
+                    "stage_b_initial_values": 8192,
+                    "stage_c": 8192,
+                },
+                "cost_estimate": "UNKNOWN",
             })
             return
         response = client.request(
@@ -619,8 +645,10 @@ def test_group_numeric_issue_requires_action_choice_then_reuses_pending_value_in
     ])
     service, _ = _service(tmp_path, provider)
     with TestClient(create_app(database_path=service.database_path, combat_designer_service=service)) as client:
-        run_id = _start_authoring(client)
-        before = _seed_numeric_draft(client, run_id)
+        source_run_id = _start_authoring(client)
+        before = _seed_numeric_draft(client, source_run_id)
+        run_id = _clone_completed_run_as_legacy_full(client, source_run_id)
+        before = client.get(_url(run_id)).json()
         # Seed two real typed damage actions. Free-text edits must not create
         # NumericTargets, so this fixture establishes the controlled source
         # through the temporary repository rather than forging it through API.
@@ -684,7 +712,9 @@ def test_group_numeric_issue_requires_action_choice_then_reuses_pending_value_in
                 "level_values": [],
             })
         source_attempt_id = "c" * 32
-        _seed_pending_numeric_audit(service, run_id, before_repair["revision"], pending_values, source_attempt_id)
+        _seed_pending_numeric_audit(service, run_id, before_repair["revision"] + 1, pending_values, source_attempt_id)
+        run_id = _clone_completed_run_as_legacy_full(client, run_id)
+        before_repair = client.get(_url(run_id)).json()
 
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch()
@@ -695,7 +725,7 @@ def test_group_numeric_issue_requires_action_choice_then_reuses_pending_value_in
             page.on("dialog", lambda dialog: (dialogs.append(dialog.message), dialog.dismiss()))
             page.on("request", lambda request: requests.append(request.post_data_json)
                     if request.method == "POST" and request.url.endswith("/authoring-draft/propose-numeric") else None)
-            page.goto(combat_browser_url(f"/skills?character_id=test_striker&draft_id={before_repair['draft_id']}"))
+            page.goto(combat_browser_url(f"/skills?character_id=test_striker&draft_id={before_repair['draft_id']}&run_id={run_id}"))
             editor = page.get_by_label("可编辑创作草稿")
             expect(editor).to_be_visible(timeout=30000)
             editor.locator('[data-product-step="review"]').click()
@@ -864,15 +894,23 @@ def test_partial_failure_is_visible_editable_revalidated_and_accepted_in_browser
     ])
     service, _ = _service(tmp_path, provider)
     with TestClient(create_app(database_path=service.database_path, combat_designer_service=service)) as client:
-        run_id = _start_authoring(client)
-        before = _seed_numeric_draft(client, run_id)
+        source_run_id = _start_authoring(client)
+        before = _seed_numeric_draft(client, source_run_id)
+        run_id = _clone_completed_run_as_legacy_full(client, source_run_id)
+        before = client.get(_url(run_id)).json()
         mutations = []
         original_states = copy.deepcopy(before['draft']['states'])
         incomplete = copy.deepcopy(before['draft'])
-        incomplete['states'][0] = '未关联标记 · 定时效果 · timed'
+        source_resources = before['draft']['core_concept']['resources']
+        assert source_resources
+        resource_id = source_resources[0]['resource_id']
+        resource_source_text = f'资源来源：{resource_id}'
+        incomplete['states'][0] = resource_source_text
         seeded = client.put(_url(run_id), json={'expected_revision': before['revision'], 'base_draft': before['draft'], 'draft': incomplete})
         assert seeded.status_code == 200
         before = seeded.json()
+        run_id = _clone_completed_run_as_legacy_full(client, run_id)
+        before = client.get(_url(run_id)).json()
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch()
             page = browser.new_page(viewport={'width': 1600, 'height': 1100})
@@ -899,12 +937,33 @@ def test_partial_failure_is_visible_editable_revalidated_and_accepted_in_browser
                 if path == '/api/settings/llm':
                     route.fulfill(json={'schema_version': 'web-llm-provider-settings/0.1', 'configuration_source': 'user_settings', 'configuration_status': 'ready', 'provider': 'deepseek', 'model': 'deepseek-flash', 'base_url': 'https://api.deepseek.com', 'api_key_configured': True, 'api_key_masked': '••••••••', 'credential_source': 'user_settings', 'providers': [], 'error_code': None})
                     return
+                if path == '/api/combat-designer/provider-budget':
+                    route.fulfill(json={
+                        'schema_version': 'combat-provider-budget-status/1.0',
+                        'guard_version': 'combat-provider-transport-budget/1.0',
+                        'guard_enabled': True,
+                        'ready': True,
+                        'provider': 'fake',
+                        'model': 'offline-fake',
+                        'configuration_error': None,
+                        'max_transport_attempts': 6,
+                        'max_attempts_per_logical_call': 3,
+                        'stage_b_max_auto_repairs': 1,
+                        'output_token_budgets': {
+                            'stage_a': 3072,
+                            'stage_b_mechanics': 8192,
+                            'stage_b_initial_values': 8192,
+                            'stage_c': 8192,
+                        },
+                        'cost_estimate': 'UNKNOWN',
+                    })
+                    return
                 response = client.request(request.method, path, content=request.post_data_buffer, headers={'Content-Type': 'application/json'})
                 route.fulfill(status=response.status_code, body=response.content, content_type='application/json')
 
             page.route('**/api/**', route_api)
             page.on('dialog', lambda dialog: dialog.accept())
-            page.goto(combat_browser_url('/skills?character_id=test_striker&draft_id=' + before['draft_id']))
+            page.goto(combat_browser_url('/skills?character_id=test_striker&draft_id=' + before['draft_id'] + '&run_id=' + run_id))
             editor = page.get_by_label('可编辑创作草稿')
             expect(editor).to_be_visible(timeout=30000)
             editor.locator('[data-product-step="numbers"]').click()
@@ -922,6 +981,9 @@ def test_partial_failure_is_visible_editable_revalidated_and_accepted_in_browser
             expect(review.locator('[data-numeric-id]').first).to_be_in_viewport()
             missing_parameter = task_status.locator('li').filter(has_text='缺少必需参数').filter(has_text='冰棱突击')
             expect(missing_parameter).to_have_count(1)
+            for summary in task_status.locator("details > summary").all():
+                if "原始字段诊断与技术路径" in summary.inner_text():
+                    summary.click()
             missing_parameter.get_by_role('button', name='前往添加参数', exact=True).click()
             manual_target = editor.get_by_label('数值关联技能或命座')
             expect(manual_target).to_be_focused(timeout=5000)
@@ -966,8 +1028,10 @@ def test_partial_failure_is_visible_editable_revalidated_and_accepted_in_browser
             expect(final_review.get_by_role('button', name='确认创作定稿', exact=True)).to_be_disabled()
             final_review.get_by_role('button', name='返回数值设计继续修改', exact=True).click()
             expect(panel.get_by_test_id('numeric-task-status')).to_be_visible(timeout=15000)
-            review.get_by_text('查看字段级验证详情', exact=True).click()
-            expect(review.get_by_role('table', name='数值提案具体问题')).to_contain_text('参数单位不符合该机制的量纲')
+            for summary in task_status.locator("details > summary").all():
+                if "原始字段诊断与技术路径" in summary.inner_text():
+                    summary.click()
+            expect(task_status.get_by_test_id("numeric-task-root-cause-groups")).to_contain_text('参数单位不符合该机制的量纲')
             assert review.locator('[data-numeric-id]').count() == len(complete['values'])
             expect(review.get_by_role('button', name='接受并保存数值', exact=True)).to_be_disabled()
             page.screenshot(path=str(evidence / 'partial-numeric-failure-review.png'), full_page=True)
@@ -983,18 +1047,49 @@ def test_partial_failure_is_visible_editable_revalidated_and_accepted_in_browser
             expect(review.get_by_role('button', name='接受并保存数值', exact=True)).to_be_disabled()
             state_issue = editor.get_by_label('当前草稿问题').get_by_role('listitem').filter(has_text='状态文本或 Typed State 已变化')
             expect(state_issue).to_have_count(1)
-            state_issue.get_by_role('button', name='查看字段', exact=True).click()
-            state_text = editor.get_by_label('创作状态说明')
-            expect(state_text).to_be_focused(timeout=5000)
-            state_text.fill('\n'.join(original_states))
-            editor.get_by_label('确认状态文本仅为措辞调整，保留已保存的 Typed State').check()
+            state_source_location = state_issue.locator('button').first
+            assert '定位' in state_source_location.inner_text()
+            state_source_location.click()
+            state_editor = editor.get_by_test_id('structured-state-editor')
+            expect(state_editor).to_be_visible(timeout=5000)
+            bound_state = state_editor.locator(
+                '.combat-structured-state-row[data-state-source-index="0"]'
+            )
+            expect(bound_state).to_have_count(1)
+            bound_state.get_by_label('这条来源是什么').select_option('RESOURCE')
+            bound_state.get_by_label('对应的既有资源').select_option(resource_id)
             with page.expect_response(lambda response: response.request.method == 'PUT'
                 and response.url.endswith('/authoring-draft'), timeout=15000) as state_save:
-                editor.get_by_role('button', name='保存创作草稿', exact=True).click()
+                state_editor.get_by_role(
+                    'button', name='保存结构化规则并重新检查', exact=True
+                ).click()
             assert state_save.value.ok, state_save.value.text()
             restored_states = client.get(_url(run_id)).json()
             assert restored_states['typed_mechanic_sync']['states'] == 'CURRENT'
-            assert restored_states['draft']['states'] == original_states
+            restored_draft = restored_states['draft']
+            assert restored_draft['states'][0] == resource_source_text
+            assert restored_draft['states'][1:len(original_states)] == original_states[1:]
+            assert {
+                state['state_id']: state for state in restored_draft['typed_states']
+            } == {
+                state['state_id']: state for state in before['draft']['typed_states']
+            }
+            source_decision = restored_draft['approved_mechanic_decisions'][
+                'historical_state_source:0'
+            ]
+            assert source_decision['kind'] == 'resource'
+            assert source_decision['resource_id'] == resource_id
+            preserved_state = before['draft']['typed_states'][0]
+            preserved_state_prefix = ' · '.join((
+                preserved_state['state_id'],
+                preserved_state['name'],
+                preserved_state['purpose'],
+                preserved_state['lifecycle'],
+            ))
+            assert any(
+                state_text.startswith(preserved_state_prefix)
+                for state_text in restored_draft['states'][len(original_states):]
+            )
             editor.locator('[data-product-step="numbers"]').click()
             expect(panel.get_by_test_id('numeric-task-status')).to_be_visible(timeout=15000)
             panel.get_by_test_id('numeric-task-status').get_by_role('button', name='免费重新验证', exact=True).click()
@@ -1010,7 +1105,7 @@ def test_partial_failure_is_visible_editable_revalidated_and_accepted_in_browser
                 }, ensure_ascii=False)) from error
             assert len(provider.requests) == 3
             prior_to_accept = client.get(_url(run_id)).json()
-            assert prior_to_accept['draft']['states'] == original_states
+            assert prior_to_accept['draft']['states'] == restored_draft['states']
             expected_state_duration = next(item for item in complete['values']
                                             if item['authoring_id'] == 'state_frost_line_duration_seconds')['value']
             review.get_by_role('button', name='接受并保存数值', exact=True).click()

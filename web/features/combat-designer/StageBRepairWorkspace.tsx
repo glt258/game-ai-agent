@@ -4,10 +4,11 @@ import {useEffect, useMemo, useRef, useState} from "react";
 
 import {ApiClientError, apiClient} from "../../lib/api/client";
 import type {
-  CombatSkillKitGenerationRunV2,
   CombatSkillKitStageBRepairWorkspace,
 } from "../../lib/api/types";
+import type {CombatDesignerGenerationRun} from "../../lib/api/combat-designer-types";
 import {describeDiagnosticPath, type DiagnosticTarget, type RepairCenterStatus} from "./diagnostics";
+import {SKILL_SLOT_LABELS} from "./combat-labels";
 
 type JsonObject = Record<string, unknown>;
 
@@ -21,14 +22,7 @@ const MACHINE_EVENTS = [
 ] as const;
 const ACTION_TARGETS = ["self", "enemy", "selected_enemy", "all_enemies", "ally", "next_ally", "team", "partner"] as const;
 const STATE_OPERATIONS = ["create", "create_if_marked_target_exists", "create_after_direct_hit", "create_after_legal_hit", "consume_on_direct_hit", "consume_then_refresh", "clear"] as const;
-const REPAIR_SKILLS = [
-  {id: "basic_attack", label: "普通攻击"},
-  {id: "passive", label: "被动技能"},
-  {id: "e", label: "E 技能"},
-  {id: "q", label: "Q 技能"},
-  {id: "support", label: "Support 支援技能"},
-  {id: "r", label: "R 技能"},
-] as const;
+const REPAIR_SKILLS = (["basic_attack", "passive", "e", "q", "support", "r"] as const).map((id) => ({id, label: SKILL_SLOT_LABELS[id]}));
 const ACTION_LABELS: Record<string, string> = {
   damage: "造成伤害", heal: "治疗", shield: "护盾",
   resource_gain: "获取资源", resource_spend: "消耗资源",
@@ -88,9 +82,9 @@ export function StageBRepairWorkspace({
   focusTarget,
   onDiagnosticStatus,
 }: {
-  run: CombatSkillKitGenerationRunV2;
+  run: CombatDesignerGenerationRun;
   coreProposal: JsonObject | null;
-  onApplied: (run: CombatSkillKitGenerationRunV2) => void;
+  onApplied: (run: CombatDesignerGenerationRun) => void;
   focusTarget: DiagnosticTarget | null;
   onDiagnosticStatus?: (status: RepairCenterStatus, message: string) => void;
 }) {

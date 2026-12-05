@@ -86,6 +86,27 @@ def test_v6_candidate_revision_and_typed_review_by_browser(tmp_path, combat_brow
                         "error_code": None,
                     })
                     return
+                if parsed.path == "/api/combat-designer/provider-budget":
+                    route.fulfill(json={
+                        "schema_version": "combat-provider-budget-status/1.0",
+                        "guard_version": "combat-provider-transport-budget/1.0",
+                        "guard_enabled": True,
+                        "ready": True,
+                        "provider": "fake",
+                        "model": "offline-fake",
+                        "configuration_error": None,
+                        "max_transport_attempts": 6,
+                        "max_attempts_per_logical_call": 3,
+                        "stage_b_max_auto_repairs": 1,
+                        "output_token_budgets": {
+                            "stage_a": 3072,
+                            "stage_b_mechanics": 8192,
+                            "stage_b_initial_values": 8192,
+                            "stage_c": 8192,
+                        },
+                        "cost_estimate": "UNKNOWN",
+                    })
+                    return
 
                 path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
                 response = client.request(
@@ -114,28 +135,33 @@ def test_v6_candidate_revision_and_typed_review_by_browser(tmp_path, combat_brow
             expect(candidate_panel).to_be_visible(timeout=30_000)
             assert candidate_panel.get_attribute("data-run-id") == run["run_id"]
 
-            page.get_by_test_id("combat-v6-view-skill_editor").click()
+            page.get_by_role("tab", name="技能编辑", exact=True).click()
             e_name = page.get_by_label("E创作名称", exact=True)
             expect(e_name).to_be_visible(timeout=15_000)
             browser_only_name = "仅浏览器中的未保存 E 名称"
             e_name.fill(browser_only_name)
-            expect(page.get_by_test_id("combat-v6-view-review")).to_be_visible()
-            page.get_by_test_id("combat-v6-view-review").click()
-            expect(candidate_panel).to_be_visible()
-            assert client.get(draft_path).json()["draft"] == original_draft
-            page.get_by_test_id("combat-v6-view-skill_editor").click()
-            e_name = page.get_by_label("E创作名称", exact=True)
+            page.get_by_role("tab", name="方案审核", exact=True).click()
+            unsaved_dialog = page.get_by_role("dialog", name="有未保存的修改")
+            expect(unsaved_dialog).to_be_visible()
+            unsaved_dialog.get_by_role("button", name="取消", exact=True).click()
+            expect(page.get_by_role("tab", name="技能编辑", exact=True)).to_have_attribute("aria-selected", "true")
             expect(e_name).to_have_value(browser_only_name)
             assert client.get(draft_path).json()["draft"] == original_draft
 
-            # The tab-local edit must not leak into the accepted candidate. Return to
-            # review before reloading so the browser restores the candidate workspace.
-            page.get_by_test_id("combat-v6-view-review").click()
-            expect(candidate_panel).to_be_visible()
-            page.reload()
-            candidate_panel = page.get_by_test_id("v6-candidate-acceptance")
+            # Keep the local editor value intact while a clean page checks the persisted candidate.
+            review_context = browser.new_context(viewport={"width": 1600, "height": 1100})
+            review_page = review_context.new_page()
+            review_page.on("dialog", lambda dialog: dialog.accept())
+            review_page.route("**/api/**", route_api)
+            review_page.goto(browser_url(
+                f"/skills?character_id={CHARACTER_ID}&draft_id={source.draft_id}&run_id={run['run_id']}"
+                "&view=review&skill=sk-e"
+            ))
+            candidate_panel = review_page.get_by_test_id("v6-candidate-acceptance")
             expect(candidate_panel).to_be_visible(timeout=30_000)
-
+            assert candidate_panel.get_attribute("data-run-id") == run["run_id"]
+            page.close()
+            page = review_page
             candidate_panel = page.get_by_test_id("v6-candidate-acceptance")
             before_impact = client.get(draft_path).json()
             candidate_panel.get_by_test_id("v6-check-impact").click()
@@ -167,7 +193,7 @@ def test_v6_candidate_revision_and_typed_review_by_browser(tmp_path, combat_brow
             revision_description = "将刀锋表面描绘为淡蓝色光泽，不改变技能机制或战斗效果。"
             revision_response["skill"]["description"] = revision_description
             provider.responses.append((json.dumps(revision_response, ensure_ascii=False), "stop"))
-            page.get_by_test_id("combat-v6-view-skill_editor").click()
+            page.get_by_role("tab", name="技能编辑", exact=True).click()
             revision_workspace = page.get_by_test_id("v6-skill-revision-workspace")
             expect(revision_workspace).to_be_visible(timeout=15_000)
             slot = revision_workspace.get_by_test_id("v6-skill-revision-slot")
@@ -175,7 +201,16 @@ def test_v6_candidate_revision_and_typed_review_by_browser(tmp_path, combat_brow
             revision_workspace.get_by_test_id("v6-skill-revision-instruction").fill(
                 "只改写 E 的技能说明，不增加或删除 Typed 效果。"
             )
-            revision_workspace.get_by_test_id("v6-propose-skill-revision").click()
+            with page.expect_response(
+                lambda response: response.request.method == "POST"
+                and urlsplit(response.url).path.endswith("/authoring-draft/propose-skill"),
+                timeout=15_000,
+            ) as proposal_response:
+                revision_workspace.get_by_test_id("v6-propose-skill-revision").click()
+            assert proposal_response.value.status == 200, proposal_response.value.text()
+            response_body = proposal_response.value.json()
+            assert response_body.get("draft_id") == accepted["draft_id"]
+            assert response_body.get("slot") == "e"
             proposal = revision_workspace.get_by_test_id("v6-skill-revision-proposal")
             expect(proposal).to_be_visible(timeout=15_000)
             assert len(provider.requests) == 5
@@ -278,11 +313,11 @@ def test_optional_r_stays_unknown_until_the_required_fields_are_complete_by_brow
             expect(editor).to_be_visible(timeout=30_000)
             r_status = editor.locator(".combat-authoring-header")
             r_status_expectation = expect(r_status)
-            r_status_expectation.to_contain_text("R 状态：UNKNOWN")
+            r_status_expectation.to_contain_text("R 技能：待确认")
 
             r_name = _open_optional_r_name_field(editor, expect)
             r_name.fill("受控离线 R")
-            r_status_expectation.to_contain_text("R 状态：UNKNOWN")
+            r_status_expectation.to_contain_text("R 技能：待确认")
             expect(editor.get_by_role("button", name="保存原创作草稿")).to_be_enabled()
             before_save = client.get(draft_path).json()
             assert before_save["revision"] == source.revision
@@ -292,7 +327,7 @@ def test_optional_r_stays_unknown_until_the_required_fields_are_complete_by_brow
             editor.get_by_label("R创作描述").fill("投出纸牌镖刃，对目标造成一次直接伤害。")
             editor.get_by_label("R创作触发").fill("玩家主动施放 R。")
             editor.get_by_label("R创作动作").fill("对目标造成一次直接伤害。")
-            r_status_expectation.to_contain_text("R 状态：DEFINED")
+            r_status_expectation.to_contain_text("R 技能：已配置")
             generation_run_requests = []
             page.on("request", lambda request: generation_run_requests.append(request.url)
                 if request.method != "GET" and "/ai/generation-runs" in request.url else None)
@@ -312,7 +347,7 @@ def test_optional_r_stays_unknown_until_the_required_fields_are_complete_by_brow
 
             page.reload()
             expect(editor).to_be_visible(timeout=30_000)
-            expect(editor.locator(".combat-authoring-header")).to_contain_text("R 状态：DEFINED")
+            expect(editor.locator(".combat-authoring-header")).to_contain_text("R 技能：已配置")
             expect(_open_optional_r_name_field(editor, expect)).to_have_value("受控离线 R")
             expect(editor.get_by_label("R创作描述")).to_have_value("投出纸牌镖刃，对目标造成一次直接伤害。")
             browser.close()

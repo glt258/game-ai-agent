@@ -3,6 +3,8 @@ export type GuidedActionKind =
   | "START_SKILL_DESIGN"
   | "RESUME_RUN"
   | "CONTINUE_AUTHORING_SKILLS"
+  | "COMPLETE_AUTHORING_MECHANICS"
+  | "REVIEW_AUTHORING_MECHANICS"
   | "CONTINUE_AUTHORING_CONSTELLATIONS"
   | "CONTINUE_AUTHORING_NUMERIC"
   | "CONTINUE_SKILLKIT"
@@ -38,6 +40,11 @@ export interface GuidedActionInput {
     missingSkills: string[];
     needsConstellations: boolean;
     needsNumeric: boolean;
+    unresolvedMechanicSourceCount?: number;
+    hasPendingStageBMechanicCandidate?: boolean;
+    hasPendingMechanicRecoveryProposal?: boolean;
+    dirty?: boolean;
+    busy?: boolean;
     draftRevision?: number | null;
     finalized?: boolean;
   } | null;
@@ -112,6 +119,24 @@ export function deriveGuidedAction(input: GuidedActionInput): GuidedAction {
     return action("REVIEW_PROPOSAL", "审核 AI 提案", "查看提案内容与修改范围；接受前不会替换当前草稿。", false);
   }
 
+  if (input.authoring?.hasPendingStageBMechanicCandidate) {
+    return action(
+      "REVIEW_AUTHORING_MECHANICS",
+      "审核 Stage B 结构化候选",
+      "本次技能生成已包含结构化机制候选；查看并确认后保存，不需要再次调用 AI 补全。",
+      false,
+    );
+  }
+
+  if (input.authoring?.hasPendingMechanicRecoveryProposal) {
+    return action(
+      "REVIEW_AUTHORING_MECHANICS",
+      "审核结构化机制建议",
+      "批量候选尚未写入草稿；审核关系与来源后保存已确认项。",
+      false,
+    );
+  }
+
   if (input.hasPendingAuthoringProposal) {
     if (input.hasPendingNumericProposal || !canGenerateAuthoringNumbers(input)) {
       return action("REVIEW_PROPOSAL", "审核 AI 提案", "查看提案内容与修改范围；接受前不会替换当前草稿。", false);
@@ -131,7 +156,7 @@ export function deriveGuidedAction(input: GuidedActionInput): GuidedAction {
     && !input.generation
     && !input.hasInvalidEditor
   ) {
-    return action("START_SKILL_DESIGN", "生成战斗技能", "先生成核心玩法和五项必备技能；六命座与数值会在后续分别授权。", !input.providerReady || !input.aiBriefPresent);
+    return action("START_SKILL_DESIGN", "生成完整技能方案", "生成角色战斗概念、技能机制、初始数值与 C1–C6，再进行数值校准；候选只待审核，不会改写当前作品。", !input.providerReady || !input.aiBriefPresent);
   }
 
   if (input.hasInvalidEditor) {
@@ -155,6 +180,16 @@ export function deriveGuidedAction(input: GuidedActionInput): GuidedAction {
         "继续完成角色",
         `将依次补全：${input.authoring.missingSkills.join("、")}。每项完成后立即保存。`,
         !input.providerReady,
+      );
+    }
+    if ((input.authoring.unresolvedMechanicSourceCount ?? 0) > 0) {
+      return action(
+        "COMPLETE_AUTHORING_MECHANICS",
+        "AI 批量补全结构化机制",
+        input.authoring.dirty
+          ? "当前作品有未保存修改；先在草稿中保存或取消这些编辑，再生成结构化候选。"
+        : "从已保存技能、Stage A、可读取的历史 Stage B 响应和当前 Numeric Target 一次生成一份候选；可能产生费用，确认前不会调用，审核并保存前不会自动写入草稿。",
+        !input.providerReady || input.authoring.dirty === true || input.authoring.busy === true,
       );
     }
     if (input.authoring.needsConstellations) {
@@ -182,9 +217,9 @@ export function deriveGuidedAction(input: GuidedActionInput): GuidedAction {
     const firstPass = !input.hasAnyDefinedKitSkill;
     return action(
       firstPass ? "START_SKILL_DESIGN" : "CONTINUE_SKILLKIT",
-      firstPass ? "生成战斗技能" : "补全缺失技能",
+      firstPass ? "生成完整技能方案" : "补全缺失技能",
       firstPass
-        ? "AI 会先完成角色核心玩法和五项必备技能；六命座与数值会在后续阶段单独授权。"
+        ? "生成完整技能、初始数值、C1–C6 与校准结果；候选只待审核，不会改写当前作品。"
         : `只补全 ${input.missingKitSkills[0]}；其他已保存技能不会重新生成。`,
       !input.providerReady || !input.aiBriefPresent,
     );
@@ -220,48 +255,108 @@ const PRODUCT_STEP_LABELS: Record<(typeof PRODUCT_STEPS)[number], string> = {
   human_review: "人工审核",
 };
 
-export function generationProgress(stageStatus: Record<string, string>): {
+const V6_PRODUCT_STEPS = [
+  "core_concept",
+  "skill_mechanics",
+  "initial_numeric_design",
+  "numeric_constellations",
+  "compile",
+  "mechanism_validation",
+  "human_review",
+] as const;
+
+const V6_PRODUCT_STEP_LABELS: Record<(typeof V6_PRODUCT_STEPS)[number], string> = {
+  core_concept: "角色战斗概念",
+  skill_mechanics: "完整技能机制",
+  initial_numeric_design: "初始数值与 C1–C6",
+  numeric_constellations: "数值校准",
+  compile: "结构检查",
+  mechanism_validation: "机制核验",
+  human_review: "审核方案",
+};
+
+export function generationProgress(
+  stageStatus: Record<string, string>,
+  generationContract?: string | null,
+): {
   completed: number;
   total: number;
   currentLabel: string;
   nextLabel: string;
   completedLabels: string[];
 } {
-  const completedLabels = PRODUCT_STEPS.filter((step) => {
+  const unifiedV6 = generationContract === "combat_designer_v6_unified";
+  const steps: readonly string[] = unifiedV6 ? V6_PRODUCT_STEPS : PRODUCT_STEPS;
+  const labels: Record<string, string> = unifiedV6 ? V6_PRODUCT_STEP_LABELS : PRODUCT_STEP_LABELS;
+  const completedLabels = steps.filter((step) => {
     const status = stageStatus[step];
     return status === "SUCCEEDED" || status === "MECHANISM_VERIFIED" || status === "REVIEW_REQUIRED";
-  }).map((step) => PRODUCT_STEP_LABELS[step]);
-  const currentStep = PRODUCT_STEPS.find((step) =>
+  }).map((step) => labels[step]);
+  const currentStep = steps.find((step) =>
     ["RUNNING", "QUEUED", "AI_REPAIRING", "REVALIDATING", "VALIDATING"].includes(stageStatus[step]),
   );
-  const currentIndex = currentStep ? PRODUCT_STEPS.indexOf(currentStep) : -1;
+  const currentIndex = currentStep ? steps.indexOf(currentStep) : -1;
   const nextStep = currentIndex < 0
-    ? PRODUCT_STEPS.find((step) => !completedLabels.includes(PRODUCT_STEP_LABELS[step]))
-    : PRODUCT_STEPS.slice(currentIndex + 1).find((step) => {
+    ? steps.find((step) => !completedLabels.includes(labels[step]))
+    : steps.slice(currentIndex + 1).find((step) => {
       const status = stageStatus[step];
       return status !== "SUCCEEDED" && status !== "MECHANISM_VERIFIED" && status !== "REVIEW_REQUIRED";
     });
 
   return {
     completed: completedLabels.length,
-    total: PRODUCT_STEPS.length,
-    currentLabel: currentStep ? PRODUCT_STEP_LABELS[currentStep] : "整理已保存结果",
-    nextLabel: nextStep ? PRODUCT_STEP_LABELS[nextStep] : "检查已保存结果",
+    total: steps.length,
+    currentLabel: currentStep ? labels[currentStep] : "整理已保存结果",
+    nextLabel: nextStep ? labels[nextStep] : "检查已保存结果",
     completedLabels,
   };
 }
 
-const GENERATION_PROVIDER_PHASES = new Set(["core_concept", "skill_mechanics", "numeric_constellations"]);
+const GENERATION_PROVIDER_PHASES = new Set(["core_concept", "skill_mechanics", "initial_numeric_design", "numeric_constellations"]);
 const AUTHORING_PROVIDER_PHASES = new Set(["authoring_skill", "authoring_numeric"]);
 
 export function generationProviderCallsUsed(audits: Array<Record<string, unknown>>): number {
   return audits.filter((audit) =>
-    Boolean(audit.attempt_id) && GENERATION_PROVIDER_PHASES.has(String(audit.stage)),
+    Boolean(audit.attempt_id)
+    && GENERATION_PROVIDER_PHASES.has(String(audit.stage))
+    && audit.provider_call_status !== "NOT_CALLED"
+    && audit.final_status !== "REUSED",
   ).length;
+}
+
+const GENERATION_STATUS_STALE_AFTER_MS = 2 * 60 * 1000;
+
+export function generationRunNeedsStatusCheck(
+  status: string,
+  updatedAt: string | null | undefined,
+  nowMs = Date.now(),
+): boolean {
+  if (status !== "QUEUED" && status !== "RUNNING") return false;
+  if (typeof updatedAt !== "string") return true;
+  const updatedAtMs = Date.parse(updatedAt);
+  if (!Number.isFinite(updatedAtMs)) return true;
+  if (updatedAtMs > nowMs + 30_000) return true;
+  return nowMs - updatedAtMs >= GENERATION_STATUS_STALE_AFTER_MS;
 }
 
 export function authoringProviderCallsUsed(audits: Array<Record<string, unknown>>): number {
   return audits.filter((audit) =>
     Boolean(audit.attempt_id) && AUTHORING_PROVIDER_PHASES.has(String(audit.stage)),
   ).length;
+}
+
+/**
+ * 「角色战斗设计要求」是否存在未保存修改。
+ *
+ * 基线是最近一次成功载入或成功写入 Draft 的文本：保存失败时调用方不得更新基线，
+ * 因此提示会保留；用户把文本改回基线内容时提示自动消失。
+ */
+export function hasUnsavedCreativeBrief(input: {
+  loading: boolean;
+  characterId: string;
+  brief: string;
+  baseline: string;
+}): boolean {
+  if (input.loading || !input.characterId) return false;
+  return input.brief !== input.baseline;
 }

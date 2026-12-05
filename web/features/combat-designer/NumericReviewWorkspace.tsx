@@ -1,24 +1,56 @@
-/** Numeric candidate review and issue-routing UI for Authoring Drafts. */
+/** Numeric candidate review and issue routing for Authoring Drafts. */
 
 import {useState} from "react";
 import type {ComponentType} from "react";
-import {COMBAT_SKILL_SLOTS} from "./combat-labels";
-import type {CombatAuthoringDraftNumeric, CombatMechanicDecision, CombatSkillSlotV2, CombatNumericDesignBasis, CombatNumericMechanismExplanation, CombatNumericOverallAssessment, CombatNumericParameterRationale, CombatSkillKitGenerationRunV2} from "../../lib/api/types";
+import type {
+  CombatMechanicDecision,
+  CombatNumericDesignBasis,
+  CombatNumericMechanismExplanation,
+  CombatNumericOverallAssessment,
+  CombatNumericParameterRationale,
+  CombatSkillSlotV2,
+} from "../../lib/api/types";
+import type {CombatDesignerGenerationRun} from "../../lib/api/combat-designer-types";
 import {diffNumericLevels, numericGroupId, presentAuthoringAction, presentNumericUnit} from "./presentation";
 
-export {COMBAT_SKILL_SLOTS};
-
 export const AUTHORING_SKILL_LEVEL_COUNT = 15;
+export const COMBAT_SKILL_SLOTS: Array<{id: CombatSkillSlotV2; label: string}> = [
+  {id: "basic_attack", label: "普通攻击"},
+  {id: "passive", label: "被动"},
+  {id: "e", label: "E"},
+  {id: "q", label: "Q"},
+  {id: "support", label: "Support"},
+  {id: "r", label: "R"},
+];
 const SLOTS = COMBAT_SKILL_SLOTS;
-export type NumericReviewDiffProps = {
-  label: string;
-  before: {name: string; effect: string} | null;
-  after: {name: string; effect: string};
-  nameOnly?: boolean;
-  afterLabel?: string;
+
+export type AuthoringNumeric = {
+  schema_version: string;
+  values: Array<{
+    authoring_id: string;
+    target_id?: string | null;
+    target_fingerprint?: string | null;
+    label: string;
+    value: string;
+    unit: string;
+    level_12: string | null;
+    level_15: string | null;
+    level_values: string[];
+  }>;
+  constellations: Array<{
+    id: string;
+    name: string;
+    effect: string;
+    progression_modifiers?: unknown;
+    q_mode_overrides?: unknown[];
+    target_reassignment_on_invalidation?: boolean;
+    axis_followup?: Record<string, unknown> | null;
+    mechanic_modifiers?: unknown[];
+    mechanic_binding_fingerprint?: string | null;
+  }>;
+  rotations: string[];
 };
-type NumericReviewDiffComponent = ComponentType<NumericReviewDiffProps>;
-export type AuthoringNumeric = CombatAuthoringDraftNumeric;
+
 export type AuthoringConstellationProposalItem = {
   id: string;
   status: "AVAILABLE" | "CONFLICT" | "APPLIED" | "KEPT_CURRENT" | "REJECTED";
@@ -30,6 +62,7 @@ export type AuthoringConstellationProposalItem = {
   rule_issues?: Array<{code: string; field_path: string; message: string; suggestion: string}>;
   decision: "APPLIED" | "KEPT_CURRENT" | "REJECTED" | null;
 };
+
 export type AuthoringNumericProposal = {
   attempt_id?: string;
   expected_revision: number;
@@ -46,7 +79,7 @@ export type AuthoringNumericProposal = {
   compatibility_status?: "CURRENT" | "STALE";
   mapping_status?: "MAPPED" | "UNMAPPED" | "UNKNOWN";
   status?: "REVIEW_REQUIRED" | "VALIDATION_FAILED" | "STALE" | "APPLIED" | "RESOLVED" | "REJECTED";
-  validation_issues?: NonNullable<CombatSkillKitGenerationRunV2["authoring_numeric_proposal"]>["validation_issues"];
+  validation_issues?: NonNullable<CombatDesignerGenerationRun["authoring_numeric_proposal"]>["validation_issues"];
   numeric_draft_saved?: boolean;
   numeric_draft_saved_value_ids?: string[];
   mechanic_decisions?: CombatMechanicDecision[];
@@ -60,6 +93,7 @@ export type AuthoringNumericProposal = {
   overall_assessment?: CombatNumericOverallAssessment | null;
   parameter_rationales?: Record<string, CombatNumericParameterRationale>;
 };
+
 export type NumericReviewDraft = {
   states: string[];
   typed_states?: unknown[] | null;
@@ -67,6 +101,7 @@ export type NumericReviewDraft = {
   core_concept?: Record<string, unknown> | null;
   numeric: AuthoringNumeric | null;
 };
+
 export type NumericReviewTarget = {
   key: string;
   field_path: string;
@@ -74,15 +109,91 @@ export type NumericReviewTarget = {
   purpose: string;
   kind: string;
 };
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+function asText(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value : null;
+}
+
+export function authoringNumericGroupLabel(authoringId: string): string {
+  const groupId = numericGroupId(authoringId);
+  if (groupId === "other") return "状态 / 资源 / 其他机制";
+  if (groupId.startsWith("C")) return `${groupId} 命座`;
+  return SLOTS.find((slot) => slot.id === groupId)?.label ?? groupId;
+}
+
+export function numericUnitLabel(unit: string): string {
+  return presentNumericUnit(unit).label;
+}
+
+export function numericProposalLabel(
+  item: AuthoringNumeric["values"][number],
+  draft: unknown,
+): string {
+  const groupId = numericGroupId(item.authoring_id);
+  const group = authoringNumericGroupLabel(item.authoring_id).replace(" 技能", "");
+  const id = item.authoring_id.toLowerCase();
+  if (id.includes("cooldown_seconds")) return `${group}冷却时间`;
+  if (id.includes("charges")) return `${group}可用次数`;
+  if (id.includes("maximum_gap_after_first_beat_seconds")) return `${group}第一拍最大间隔`;
+  if (id.includes("first_beat_window_seconds")) return `${group}第一拍窗口`;
+  if (id.includes("second_beat_gap_bonus_seconds")) return `${group}第二拍间隔加成`;
+  if (id.includes("axis_duration_seconds")) return `${group}节拍持续时间`;
+  if (id.includes("action_time_seconds")) return `${group}动作时间`;
+  if (id.includes("resource_gain")) return `${group}资源获取量`;
+  if (id.includes("resource_spend")) return `${group}资源消耗量`;
+  if (id.startsWith("resource_") && groupId !== "other") {
+    const resourceAction = item.label.includes("消耗") ? "资源消耗量"
+      : item.label.includes("获得") ? "资源获取量" : "资源数值";
+    const detail = item.label.split(" · ").slice(1).join(" · ");
+    return `${group} · ${resourceAction}${detail && /[\u3400-\u9fff]/.test(detail) ? ` · ${detail}` : ""}`;
+  }
+  if (id.includes("damage")) return `${group}伤害倍率`;
+  if (id.includes("heal")) return `${group}治疗量`;
+  if (id.includes("shield")) return `${group}护盾量`;
+  const stateMatch = /^state_(.+)_duration_seconds$/.exec(id);
+  if (stateMatch) {
+    const states = asRecord(draft)?.states;
+    const stateValues = Array.isArray(states)
+      ? states.filter((entry): entry is string => typeof entry === "string" && entry.startsWith(`${stateMatch[1]} · `))
+      : [];
+    return `${stateValues[0]?.split(" · ")[1] ?? stateMatch[1]}持续时间`;
+  }
+  const resourceMatch = /^resource_(.+)_cap$/.exec(id);
+  if (resourceMatch) {
+    const resources = asRecord(asRecord(draft)?.core_concept)?.resources;
+    const resource = (Array.isArray(resources) ? resources : [])
+      .map(asRecord)
+      .find((entry) => entry?.resource_id === resourceMatch[1]);
+    return `${asText(resource?.name) ?? resourceMatch[1]}容量上限`;
+  }
+  return /[a-z]+_[a-z]+/i.test(item.label) ? item.label.replace(/_/g, " ") : item.label;
+}
+
+export type NumericReviewDiffProps = {
+  label: string;
+  before: {name: string; effect: string} | null;
+  after: {name: string; effect: string};
+  nameOnly?: boolean;
+  afterLabel?: string;
+};
+type NumericReviewDiffComponent = ComponentType<NumericReviewDiffProps>;
 export type NumericRepairOption = {
   target: NumericReviewTarget;
   sourceAuthoringId?: string;
   label: string;
   detail: string;
 };
+
 export type NumericValidationIssue = NonNullable<AuthoringNumericProposal["validation_issues"]>[number] & {
   candidate_target_ids?: string[];
 };
+
 export type NumericIssueRoute = {
   path: string;
   step: "skills" | "constellations" | "numbers";
@@ -98,11 +209,14 @@ export type NumericIssueRoute = {
   actionLabel?: string;
   lineIndex?: number;
 };
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-}
+
+export type NumericProposalIssueGroup = {
+  id: string;
+  title: string;
+  summary: string;
+  issues: NumericValidationIssue[];
+};
+
 export function stableMechanicId(value: string | undefined): string | null {
   return value && /^[a-z][a-z0-9_]+$/.test(value) ? value : null;
 }
@@ -130,11 +244,16 @@ export function numericIssueRoute(issue: NumericValidationIssue, draft: NumericR
   if (stateMatch) {
     const stateIndex = Number(stateMatch[1]);
     const declaration = draft.states[stateIndex] ?? "";
+    const typedState = Array.isArray(draft.typed_states)
+      ? asRecord(draft.typed_states[stateIndex])
+      : null;
     return {
       path: "states",
       step: "skills",
       stateIndex,
-      stateEditorField: isResourceDeclaration(draft, declaration) ? "resource-expiry" : "state-source",
+      stateEditorField: typedState
+        ? "structured-source"
+        : isResourceDeclaration(draft, declaration) ? "resource-expiry" : "state-source",
     };
   }
 
@@ -142,7 +261,13 @@ export function numericIssueRoute(issue: NumericValidationIssue, draft: NumericR
     const targetId = issue.authoring_id ?? /(?:numeric\.)?values\.(state_([a-z][a-z0-9_]+)_duration_seconds)(?:\.|$)/.exec(path)?.[1];
     const durationMatch = targetId ? /^state_([a-z][a-z0-9_]+)_duration_seconds$/.exec(targetId) : null;
     if (durationMatch) {
-      const stateIndex = draft.states.findIndex((declaration) => stableMechanicId(declaration.split(" · ")[0]) === durationMatch[1]);
+      const typedStates = Array.isArray(draft.typed_states)
+        ? draft.typed_states.map((item) => asRecord(item)).filter((item): item is Record<string, unknown> => item !== null)
+        : [];
+      const typedStateIndex = typedStates.findIndex((state) => state.state_id === durationMatch[1]);
+      const stateIndex = typedStateIndex >= 0
+        ? typedStateIndex
+        : draft.states.findIndex((declaration) => stableMechanicId(declaration.split(" · ")[0]) === durationMatch[1]);
       if (stateIndex >= 0) {
         return {path: `states.${stateIndex}`, step: "skills", stateIndex, stateEditorField: "state-duration", stateDurationTargetId: targetId};
       }
@@ -187,6 +312,46 @@ export function numericIssueRoute(issue: NumericValidationIssue, draft: NumericR
   return null;
 }
 
+export function groupNumericProposalIssues(issues: NumericValidationIssue[]): NumericProposalIssueGroup[] {
+  const groups = new Map<string, NumericProposalIssueGroup>();
+  for (const issue of issues) {
+    const requiresMechanicSource = issue.rule_code === "NUMERIC_TARGET_DEFINITION_REQUIRED"
+      || issue.rule_code === "NUMERIC_TARGET_UNKNOWN" && (issue.candidate_target_ids?.length ?? 0) === 0;
+    const id = requiresMechanicSource
+      ? "mechanism-source"
+      : issue.rule_code === "NUMERIC_TARGET_SOURCE_CHANGED"
+        ? "source-changed"
+        : issue.rule_code === "NUMERIC_RESOURCE_CAP_REQUIRED"
+          ? "resource-cap"
+          : `${issue.rule_code}:${issue.source_path ?? issue.field_path}`;
+    let group = groups.get(id);
+    if (!group) {
+      const labels: Record<string, {title: string; summary: string}> = {
+        "mechanism-source": {
+          title: "机制来源或参数绑定尚未确认",
+          summary: "这些数值目前没有唯一、可验证的机制目标。先恢复结构化机制来源或重新确认参数绑定；系统不会根据名称或自然语言猜测，因此整份提案仍不可接受。",
+        },
+        "source-changed": {
+          title: "数值引用的设计来源已变化",
+          summary: "该参数基于的机制字段已变化。请回到当前草稿确认来源，再重新生成或手动修正对应参数。",
+        },
+        "resource-cap": {
+          title: "资源容量数值尚未填写",
+          summary: "资源容量有独立的目录目标；补充其数值后仍需通过当前草稿的确定性检查。",
+        },
+      };
+      const label = labels[id] ?? {
+        title: "其他数值验证问题",
+        summary: "以下字段仍有单独的验证原因；原始参数和解决方式保留在技术详情中。",
+      };
+      group = {id, title: label.title, summary: label.summary, issues: []};
+      groups.set(id, group);
+    }
+    group.issues.push(issue);
+  }
+  return [...groups.values()];
+}
+
 export function numericIssuePresentation(issue: NumericValidationIssue, draft: NumericReviewDraft) {
   const path = issue.source_path ?? issue.field_path;
   const stateMatch = /^states\.(\d+)$/.exec(path);
@@ -196,27 +361,19 @@ export function numericIssuePresentation(issue: NumericValidationIssue, draft: N
       const name = stateDeclarationName(draft.states[route.stateIndex] ?? "");
       return {
         title: `${name} · 持续时间`,
-        explanation: "该光环已能关联到真实的状态创建动作；当前结束方式按持续时间计时，但缺少用户确定的秒数。",
-        resolution: "在对应规则卡填写持续时间（秒）并保存，再免费重新验证。事件结束条件不在此文本编辑器中伪装成可执行规则。",
+        explanation: "这是已确认的计时状态，但还没有填写持续秒数。",
+        resolution: "在该状态的结构化规则卡填写持续时间（秒），保存后重新检查。",
       };
     }
   }
   if (!stateMatch) return {title: issue.parameter_label, explanation: issue.message, resolution: issue.resolution};
 
-  const declaration = draft.states[Number(stateMatch[1])] ?? "";
-  const name = stateDeclarationName(declaration);
-  const isResource = isResourceDeclaration(draft, declaration);
-  return isResource
-    ? {
-        title: `${name} · 资源时效`,
-        explanation: `${name}在草稿中被描述为资源，同时又标记了定时。需要确认资源是否真的会过期；获取和消耗规则本身不等于过期规则。`,
-        resolution: "在对应说明行确认真实的过期条件；如果资源没有时效，移除不适用的定时描述。保存后返回数值方案免费重验。",
-      }
-    : {
-        title: `${name} · 持续时间`,
-        explanation: `${name}的效果已有描述，但没有绑定到实际创建它的状态动作，也没有配置由秒数驱动的结束时间。`,
-        resolution: "在对应规则卡选择真实的状态创建动作，填写由你决定的持续时间（秒），保存后返回数值方案免费重验。",
-      };
+  const stateIndex = Number(stateMatch[1]);
+  return {
+    title: `历史机制「${(draft.states[stateIndex] ?? "原文缺失").slice(0, 70)}」 · 需要结构化确认`,
+    explanation: "这条历史说明还没有对应的 Typed State 或角色资源来源。文字中的 timed 标记本身不会决定资源是否过期。",
+    resolution: "先从已有证据恢复候选；缺少匹配证据时可授权批量 AI 建议。确认 Resource/State 分类及生命周期后保存，资源按时间过期仍受当前执行规则限制。",
+  };
 }
 
 export function numericValuesMatch(left: AuthoringNumeric["values"][number], right: AuthoringNumeric["values"][number]): boolean {
@@ -325,20 +482,29 @@ export function NumericTaskStatus({proposal, draft, currentRevision, selectedVal
       <strong>{taskHeading}</strong>
       <p>{taskDescription}</p>
       {!proposal && generationBlockers.length > 0 && <ul>{generationBlockers.map((blocker) => <li key={blocker}>{blocker}</li>)}</ul>}
-      {proposal && invalid && issues.length > 0 && <ol className="combat-numeric-task-issues" aria-label="当前数值阻断项">
-        {issues.map((issue, index) => {
-          const presentation = numericIssuePresentation(issue, draft);
-          const route = numericIssueRoute(issue, draft);
-          return <li key={`${issue.field_path}:${index}`}>
-            <div><strong>{presentation.title}</strong><p>{presentation.explanation}</p><small>{presentation.resolution}</small></div>
-            {route
-              ? <button className="button-secondary" type="button" disabled={busy} onClick={() => onInspectIssue(issue)}>{route.actionLabel ?? "前往修改"}</button>
-              : issue.requires_design_confirmation
-                ? <small>当前没有可安全定位的编辑字段；此项不会被标记为已解决。</small>
-                : null}
-          </li>;
+      {proposal && invalid && issues.length > 0 && <div className="combat-numeric-root-cause-groups" aria-label="数值阻断根因分组" data-testid="numeric-task-root-cause-groups">
+        {groupNumericProposalIssues(issues).map((group) => {
+          return <section key={group.id}>
+            <h5>{group.title} · {group.issues.length} 项</h5>
+            <p>{group.summary}</p>
+            {group.id === "mechanism-source" && <small>当前没有可直接确认的参数绑定入口；先恢复结构化机制来源。原始字段明细保留在技术详情中。</small>}
+            <details><summary>原始字段诊断与技术路径（{group.issues.length} 项）</summary>
+              <ul>{group.issues.map((issue, index) => {
+                const route = issue.requires_design_confirmation === true
+                  ? null
+                  : numericIssueRoute(issue, draft);
+                return <li key={`${issue.field_path}:${index}`}>
+                  <strong>{issue.parameter_label}</strong><p>{issue.message}</p>
+                  <small>{issue.rule_code} · {issue.source_path ?? issue.field_path} · {issue.resolution}</small>
+                  {route && <button className="button-secondary" type="button" disabled={busy} onClick={() => onInspectIssue(issue)}>
+                    {route.actionLabel ?? "定位对应字段"}
+                  </button>}
+                </li>;
+              })}</ul>
+            </details>
+          </section>;
         })}
-      </ol>}
+      </div>}
       {proposal && followupTasks.length > 0 && <details className="combat-numeric-followup-tasks">
         <summary>后续设计任务（不计入当前 {issues.length} 项验证阻断）· {followupTasks.length} 项</summary>
         <ul>{followupTasks.map(({task, route}) => <li key={task}>
@@ -395,7 +561,23 @@ export function hasReviewableNumericProposalContent(proposal: AuthoringNumericPr
   ));
 }
 
-function MechanicDecisionAmendments({items, busy, onReview, DiffComponent}: {
+export function isCurrentPendingNumericProposal(
+  proposal: AuthoringNumericProposal | null | undefined,
+  currentRevision: number | null | undefined,
+): boolean {
+  return Boolean(
+    proposal
+    && typeof currentRevision === "number"
+    && proposal.expected_revision === currentRevision
+    && proposal.status !== "VALIDATION_FAILED"
+    && proposal.status !== "STALE"
+    && proposal.compatibility_status !== "STALE"
+    && hasReviewableNumericProposalContent(proposal)
+    && !isTerminalNumericProposalStatus(proposal.status),
+  );
+}
+
+export function MechanicDecisionAmendments({items, busy, onReview, DiffComponent}: {
   items: CombatMechanicDecision[]; busy: boolean;
   onReview: (item: CombatMechanicDecision, action: "APPLY" | "REJECT" | "EDIT" | "RESET", edits?: Record<string, string>) => Promise<boolean>;
   DiffComponent: NumericReviewDiffComponent;
@@ -519,7 +701,7 @@ export function NumericProposalReview({
       <details>
         <summary>查看职责、资源循环、命座方向、成长观察与缺口</summary>
         <h6>技能职责（来自已保存技能描述）</h6>
-        <ul>{proposal.overall_assessment.skill_responsibilities.map((item) => <li key={`${item.slot}-${item.name}`}><strong>{item.slot} · {item.name}：</strong>{item.description}</li>)}</ul>
+        <ul>{proposal.overall_assessment.skill_responsibilities.map((item) => <li key={`${item.slot}-${item.name}`}><strong>{SLOTS.find((slot) => slot.id === item.slot)?.label ?? item.slot} · {item.name}：</strong>{item.description}</li>)}</ul>
         <h6>资源循环</h6>
         {proposal.overall_assessment.resource_cycles.length
           ? <ul>{proposal.overall_assessment.resource_cycles.map((item) => <li key={item.name}><strong>{item.name}：</strong>{item.summary}</li>)}</ul>
@@ -557,15 +739,7 @@ export function NumericProposalReview({
     {Boolean(proposal.mechanic_decisions?.length) && <MechanicDecisionAmendments items={proposal.mechanic_decisions ?? []} busy={busy} onReview={onDecisionReview} DiffComponent={DiffComponent} />}
     {invalid && <div className="combat-stage-guidance" role="alert">
       <strong>数值方案尚未通过验证；全部参数已保留，当前不能接受。</strong>
-      <details><summary>查看字段级验证详情</summary>
-        <table className="combat-numeric-issues" aria-label="数值提案具体问题"><thead><tr><th>参数</th><th>具体问题</th><th>解决方式</th></tr></thead><tbody>
-          {proposal.validation_issues?.map((issue, index) => <tr key={`${issue.field_path}:${index}`}>
-            <td>{issue.parameter_label}</td><td>{issue.message}{Boolean(issue.allowed_units?.length) && !issue.requires_design_confirmation && <small>合法单位：{Array.from(new Set(issue.allowed_units?.map((unit) => presentNumericUnit(unit).label))).join("、")}</small>}<details><summary>技术诊断</summary><small>{issue.rule_code} · {issue.source_path ?? issue.field_path}</small></details></td>
-            <td>{issue.resolution}</td>
-          </tr>)}
-        </tbody></table>
-      </details>
-      <p>修正并保存草稿后，在本面板点击免费重新验证；不会调用模型。</p>
+      <p>当前数值任务顶部已按根因归组；展开对应技术详情可查看全部原始字段、错误码和解决方式。保存后可免费重新验证，不会调用模型。</p>
     </div>}
     {proposal.redesign_existing && <p role="note">完整数值方案重设计：仅修改你选择接受的参数；其他数值、技能、C1–C6 与机制保持不变。</p>}
     <div className="combat-numeric-proposal-list" role="list" aria-label="数值新旧对比">
@@ -715,45 +889,4 @@ export function NumericUnitDetail({unit}: {unit: string}) {
   return presentation.hasUntranslatedMechanics
     ? <details className="combat-numeric-unit-detail"><summary>单位技术值</summary><code>{presentation.technicalText}</code></details>
     : null;
-}
-
-export function numericUnitLabel(unit: string): string {
-  return presentNumericUnit(unit).label;
-}
-
-export function authoringNumericGroupLabel(authoringId: string): string {
-  const groupId = numericGroupId(authoringId);
-  if (groupId === "other") return "状态 / 资源 / 其他机制";
-  if (groupId.startsWith("C")) return `${groupId} 命座`;
-  return SLOTS.find((slot) => slot.id === groupId)?.label ?? groupId;
-}
-
-export function numericProposalLabel(item: AuthoringNumeric["values"][number], draft: NumericReviewDraft): string {
-  const group = authoringNumericGroupLabel(item.authoring_id).replace(" 技能", "");
-  const id = item.authoring_id.toLowerCase();
-  if (id.includes("cooldown_seconds")) return `${group}冷却时间`;
-  if (id.includes("charges")) return `${group}可用次数`;
-  if (id.includes("maximum_gap_after_first_beat_seconds")) return `${group}第一拍最大间隔`;
-  if (id.includes("first_beat_window_seconds")) return `${group}第一拍窗口`;
-  if (id.includes("second_beat_gap_bonus_seconds")) return `${group}第二拍间隔加成`;
-  if (id.includes("axis_duration_seconds")) return `${group}节拍持续时间`;
-  if (id.includes("action_time_seconds")) return `${group}动作时间`;
-  if (id.includes("resource_gain")) return `${group}资源获取量`;
-  if (id.includes("resource_spend")) return `${group}资源消耗量`;
-  if (id.includes("damage")) return `${group}伤害倍率`;
-  if (id.includes("heal")) return `${group}治疗量`;
-  if (id.includes("shield")) return `${group}护盾量`;
-  const stateMatch = /^state_(.+)_duration_seconds$/.exec(id);
-  if (stateMatch) {
-    const state = draft.states.find((entry) => entry.startsWith(`${stateMatch[1]} · `));
-    return `${state?.split(" · ")[1] ?? stateMatch[1]}持续时间`;
-  }
-  const resourceMatch = /^resource_(.+)_cap$/.exec(id);
-  if (resourceMatch) {
-    const core = asRecord(draft.core_concept);
-    const resources = Array.isArray(core?.resources) ? core.resources : [];
-    const resource = resources.map(asRecord).find((entry) => entry?.resource_id === resourceMatch[1]);
-    return `${typeof resource?.name === "string" ? resource.name : resourceMatch[1]}容量上限`;
-  }
-  return /[a-z]+_[a-z]+/i.test(item.label) ? item.label.replace(/_/g, " ") : item.label;
 }

@@ -2,7 +2,7 @@
 
 import {useMemo, useState} from "react";
 
-import type {CombatSkillKitGenerationRunV2} from "../../lib/api/types";
+import type {CombatDesignerGenerationRun} from "../../lib/api/combat-designer-types";
 import {
   buildRepairCenterModel,
   issueSection,
@@ -18,6 +18,8 @@ type RepairEvent = {status: RepairCenterStatus; message: string};
 export function DiagnosisRepairCenter({
   run,
   onClose,
+  selectedIssueId,
+  onIssueSelected,
   onLocate,
   onManualRepair,
   onAiRepair,
@@ -26,8 +28,10 @@ export function DiagnosisRepairCenter({
   gapReadMessage,
   currentDraftValidation = null,
 }: {
-  run: CombatSkillKitGenerationRunV2;
+  run: CombatDesignerGenerationRun;
   onClose: () => void;
+  selectedIssueId: string | null;
+  onIssueSelected: (issueId: string) => void;
   onLocate: (issue: RepairDiagnostic) => void;
   onManualRepair: (issue: RepairDiagnostic) => void;
   onAiRepair: (issue: RepairDiagnostic) => void;
@@ -43,32 +47,26 @@ export function DiagnosisRepairCenter({
     && !issue.repairStatus.includes("已尝试并通过阶段校验")
     && issue.repairStatus !== "SUCCEEDED");
   const firstOpenIssue = openIssues[0];
-  const selectionKey = `${run.run_id}:${openIssues.length}:${firstOpenIssue?.id ?? ""}`;
-  const [selection, setSelection] = useState<{
-    key: string;
-    section: RepairCenterSection;
-    selectedId: string;
-    selectedGroupId: string | null;
-  }>(() => ({
-    key: selectionKey,
-    section: "open",
-    selectedId: firstOpenIssue?.id ?? "",
-    selectedGroupId: null,
-  }));
-  const selectionIsCurrent = selection.key === selectionKey;
-  const section = selectionIsCurrent ? selection.section : "open";
-  const selectedId = selectionIsCurrent ? selection.selectedId : firstOpenIssue?.id ?? "";
-  const selectedGroupId = selectionIsCurrent ? selection.selectedGroupId : null;
+  const focusedIssue = selectedIssueId
+    ? [...model.issues, ...model.history].find((issue) => issue.id === selectedIssueId)
+    : null;
+  const selectionKey = `${run.run_id}:${openIssues.length}:${firstOpenIssue?.id ?? ""}:${selectedIssueId ?? ""}`;
+  const defaultSection: RepairCenterSection = focusedIssue ? issueSection(focusedIssue) : "open";
+  const defaultSelection = {
+    section: defaultSection,
+    selectedId: focusedIssue?.id ?? firstOpenIssue?.id ?? "",
+    selectedGroupId: focusedIssue
+      ? model.groups.find((group) => group.issueIds.includes(focusedIssue.id))?.id ?? null
+      : null,
+  };
+  const [selectionState, setSelectionState] = useState({key: selectionKey, ...defaultSelection});
+  const selection = selectionState.key === selectionKey
+    ? selectionState
+    : {key: selectionKey, ...defaultSelection};
+  const {section, selectedId, selectedGroupId} = selection;
   const updateSelection = (patch: Partial<Omit<typeof selection, "key">>) => {
-    setSelection((current) => {
-      const base = current.key === selectionKey
-        ? current
-        : {
-            key: selectionKey,
-            section: "open" as RepairCenterSection,
-            selectedId: firstOpenIssue?.id ?? "",
-            selectedGroupId: null,
-          };
+    setSelectionState((current) => {
+      const base = current.key === selectionKey ? current : {key: selectionKey, ...defaultSelection};
       return {...base, ...patch};
     });
   };
@@ -98,6 +96,7 @@ export function DiagnosisRepairCenter({
     setSelectedGroupId(null);
     setSelectedId(issue.id);
     setSection(issueSection(issue));
+    onIssueSelected(issue.id);
   }
 
   function targetLabel(issue: RepairDiagnostic): string {
@@ -109,7 +108,18 @@ export function DiagnosisRepairCenter({
       return skill;
     }
     if (issue.target.kind === "constellation" && issue.target.index !== undefined) return `C${issue.target.index + 1} 命座`;
-    if (issue.target.kind === "number") return "数值与成长参数";
+    if (issue.target.kind === "number") {
+      const growthMatch = /^growth_curve_overrides\[(\d+)\](?:\.anchors(?:\[(\d+)\])?(?:\.factor)?)?/.exec(issue.target.fieldPath ?? "");
+      if (growthMatch) {
+        const curveNumber = Number(growthMatch[1]) + 1;
+        const anchorIndex = growthMatch[2] === undefined ? null : Number(growthMatch[2]);
+        const anchorLevel = anchorIndex !== null ? [6, 12, 15][anchorIndex] : undefined;
+        return anchorLevel === undefined
+          ? `自定义成长曲线 ${curveNumber} · 成长锚点组`
+          : `自定义成长曲线 ${curveNumber} · 等级 ${anchorLevel} 锚点系数`;
+      }
+      return "数值与成长参数";
+    }
     return "任务级问题";
   }
 
@@ -128,16 +138,36 @@ export function DiagnosisRepairCenter({
 
       <div className="combat-diagnosis-layout">
         <nav className="combat-diagnosis-navigation" aria-label="问题分类">
-          <button type="button" data-active={section === "open"} onClick={() => { setSection("open"); setSelectedId(openIssues[0]?.id ?? ""); }}>
+          <button type="button" data-active={section === "open"} onClick={() => {
+            setSection("open");
+            const issue = openIssues[0];
+            setSelectedId(issue?.id ?? "");
+            if (issue) onIssueSelected(issue.id);
+          }}>
             当前待处理 <span>{openIssues.length}</span>
           </button>
-          <button type="button" data-active={section === "automatic"} onClick={() => { setSection("automatic"); setSelectedId(automaticIssues[0]?.id ?? ""); }}>
+          <button type="button" data-active={section === "automatic"} onClick={() => {
+            setSection("automatic");
+            const issue = automaticIssues[0];
+            setSelectedId(issue?.id ?? "");
+            if (issue) onIssueSelected(issue.id);
+          }}>
             自动纠错记录 <span>{automaticIssues.length}</span>
           </button>
-          <button type="button" data-active={section === "gaps"} onClick={() => { setSection("gaps"); setSelectedId(gapIssues[0]?.id ?? ""); }}>
-            机制 GAP <span>{gapIssues.length}</span>
+          <button type="button" data-active={section === "gaps"} onClick={() => {
+            setSection("gaps");
+            const issue = gapIssues[0];
+            setSelectedId(issue?.id ?? "");
+            if (issue) onIssueSelected(issue.id);
+          }}>
+            暂时无法验证 <span>{gapIssues.length}</span>
           </button>
-          <button type="button" data-active={section === "history"} onClick={() => { setSection("history"); setSelectedId(model.history[0]?.id ?? ""); }}>
+          <button type="button" data-active={section === "history"} onClick={() => {
+            setSection("history");
+            const issue = model.history[0];
+            setSelectedId(issue?.id ?? "");
+            if (issue) onIssueSelected(issue.id);
+          }}>
             本任务修复历史 <span>{model.history.length}</span>
           </button>
 
@@ -149,6 +179,7 @@ export function DiagnosisRepairCenter({
                   setSelectedGroupId(group.id);
                   setSelectedId(first.id);
                   setSection("open");
+                  onIssueSelected(first.id);
                 }
               }}>
                 <strong>{group.title}</strong>
@@ -198,7 +229,7 @@ export function DiagnosisRepairCenter({
                 <span className="combat-diagnosis-target">{targetLabel(currentIssue)}</span>
               </div>
               <span className="combat-diagnosis-severity" data-severity={currentIssue.severity}>
-                {currentIssue.severity === "ERROR" ? "需要处理" : currentIssue.severity === "GAP" ? "GAP · 未验证" : "历史状态"}
+                {currentIssue.severity === "ERROR" ? "需要处理" : currentIssue.severity === "GAP" ? "能力限制 · 未验证" : "历史状态"}
               </span>
             </div>
 
@@ -253,7 +284,7 @@ export function DiagnosisRepairCenter({
               </dl>
             </details>
           </> : <p className="combat-diagnosis-empty">{section === "open"
-            ? "当前草稿没有待修复的结构问题。机制 GAP 单独展示，不会阻止继续创作。"
+            ? "当前草稿没有待修复的结构问题。暂时无法验证的机制会单独展示，不会阻止继续创作。"
             : "选择左侧问题查看解释和可执行操作。"}</p>}
         </section>
       </div>
