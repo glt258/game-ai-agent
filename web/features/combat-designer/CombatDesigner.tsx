@@ -5526,7 +5526,9 @@ function AuthoringDraftPanel({
       {(record.validation.issues.length > 0 || mechanicRecoverySourceCount > 0) && <section className="combat-authoring-current-issues" aria-label="当前草稿问题" data-validation-revision={record.validation.revision}>
         <header><div><p className="section-label">当前草稿校验</p><strong>待处理 {record.validation.issues.length} 项</strong><small>这些问题来自当前已保存修订；另有 {stageBPreviewSlots.length} 个当前 Stage B 候选待审核，以及 {mechanicRecoverySourceCount} 个没有候选的历史来源。</small></div></header>
         <ul className="combat-authoring-current-issue-list">
-          {record.validation.issues.map((issue, index) => {
+          {record.validation.issues.filter((issue) => issue.field_path.startsWith("skills.")
+            || /^numeric\.constellations\[\d+\]/.test(issue.field_path)
+            || /^numeric\.values\.[a-z0-9_]+/.test(issue.field_path)).map((issue, index) => {
             const issueKey = `${issue.field_path}:${issue.rule_code}`;
             const repairable = issue.field_path.startsWith("skills.")
               || /^numeric\.constellations\[\d+\]/.test(issue.field_path)
