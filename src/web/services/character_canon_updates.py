@@ -459,21 +459,17 @@ class CanonCharacterUpdateApplication:
         character_id: str,
         record: Mapping[str, Any],
     ) -> CanonEntityDetailDTO:
-        previous_canon = self.canon_service.resolver.characters.get(character_id)
-        previous_checker = self.checker.context.resolver.characters.get(character_id)
-        self.canon_service.replace_character_record(character_id, record)
-        if self.checker.context.resolver is not self.canon_service.resolver:
-            self.checker.context.resolver.characters[character_id] = copy.deepcopy(dict(record))
-        try:
-            return self.canon_service.get(character_id)
-        finally:
-            if previous_canon is not None:
-                self.canon_service.replace_character_record(character_id, previous_canon)
-                if self.checker.context.resolver is not self.canon_service.resolver:
-                    if previous_checker is not None:
-                        self.checker.context.resolver.characters[character_id] = copy.deepcopy(
-                            dict(previous_checker)
-                        )
+        # WHY: previews must not publish an unapproved candidate through the shared
+        # Resolver, where concurrent Canon reads or checker tasks could observe it.
+        candidate_resolver = copy.copy(self.canon_service.resolver)
+        candidate_characters = dict(candidate_resolver.characters)
+        candidate_characters[character_id] = copy.deepcopy(dict(record))
+        candidate_resolver.characters = candidate_characters
+        candidate_reader = CanonReadApplication(
+            candidate_resolver,
+            story_repository=self.canon_service.story_repository,
+        )
+        return candidate_reader.get(character_id)
 
     def _refresh_resolver_records(self, character_id: str, record: Mapping[str, Any]) -> None:
         self.canon_service.replace_character_record(character_id, record)
