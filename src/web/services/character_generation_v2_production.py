@@ -669,7 +669,7 @@ class CharacterGenerationApplication:
                 request=request,
                 generation_result=None,
                 authoring_result=authoring,
-                draft=generated.draft,
+                draft=authoring.final_draft,
                 design_plan=workflow_result.evaluation_design_plan,
                 field_authorization_policy=workflow_result.audit.field_authorization_policy,
             ),

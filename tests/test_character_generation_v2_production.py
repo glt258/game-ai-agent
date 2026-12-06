@@ -137,12 +137,22 @@ def test_production_v2_injects_authoring_guideline_outside_canon_evidence() -> N
     assert "authoring_guideline" not in prompt.authoring_payload
 
 
-def test_v2_offline_workflow_repairs_forbidden_output_before_evaluation() -> None:
+def test_v2_offline_workflow_repairs_forbidden_output_before_evaluation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     model = _ForbiddenPatternOutputModel()
     application = build_character_generation_v2_application(
         model_factory=lambda **_kwargs: model,
         generation_mode="offline",
     )
+    evaluated_drafts = []
+    original_evaluation_run = application.evaluation_runner.run
+
+    def capture_evaluation_input(subject, *, evaluation_id=None):
+        evaluated_drafts.append(subject.draft)
+        return original_evaluation_run(subject, evaluation_id=evaluation_id)
+
+    monkeypatch.setattr(application.evaluation_runner, "run", capture_evaluation_input)
     request = CharacterGenerationRequestDTO(
         brief="Create a female support character named Alice.",
         forbidden_elements=["秘密政府机构"],
@@ -160,6 +170,8 @@ def test_v2_offline_workflow_repairs_forbidden_output_before_evaluation() -> Non
     assert result.authoring.final_draft.name == "Alice"
     assert result.authoring.final_draft.gender == "女性"
     assert "秘密政府机构" not in result.authoring.final_draft.background
+    assert evaluated_drafts == [result.authoring.final_draft]
+    assert "秘密政府机构" not in evaluated_drafts[0].background
     assert result.evaluation.outcome is EvaluationOutcome.PASS
     assert result.call_accounting.repair == 1
     assert result.call_accounting.evaluation == 1
