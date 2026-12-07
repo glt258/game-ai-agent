@@ -18,6 +18,17 @@
 - Official-hosted does not automatically mean primary; evaluate who produced the
   content and what it establishes.
 
+## Rights and redistribution
+
+Source provenance, including an official-hosted source, does not by itself grant
+permission to redistribute its content. Record an applicable license or explicit
+redistribution permission for each source before describing its data as freely
+redistributable or adding it to a distributable package. If rights are unknown,
+keep that status explicit and require a separate review before expanding public
+distribution. This policy does not retroactively establish rights for existing
+corpus entries; their redistribution status remains subject to source-specific
+review.
+
 The existing v0.1 source and corpus-boundary policies continue to apply. Facts stay
 outside Canon and this phase does not add crawler, RAG, PatternExtractor, or agent
 integration work.
