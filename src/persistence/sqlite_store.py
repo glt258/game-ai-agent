@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Literal
 from runtime_paths import RuntimePathError, physical_file_identity
 
 from .errors import (
+    PersistenceCommitAppliedError,
     PersistenceConfigurationError,
     PersistenceIntegrityError,
     PersistenceSchemaUnsupportedError,
@@ -530,12 +531,17 @@ class PersistenceUnitOfWork:
                     self.connection.commit()
                     self._in_transaction = False
                     self._transaction_mode = None
-                    write_database_watermark_after_commit(
-                        self._watermark_path,
-                        state,
-                        expected_generation=int(previous["generation"]),
-                        lock_held=True,
-                    )
+                    try:
+                        write_database_watermark_after_commit(
+                            self._watermark_path,
+                            state,
+                            expected_generation=int(previous["generation"]),
+                            lock_held=True,
+                        )
+                    except Exception as error:
+                        # INVARIANT: SQLite has committed already, so callers must
+                        # reload current state instead of retrying the mutation.
+                        raise PersistenceCommitAppliedError() from error
             except sqlite3.Error as error:
                 raise PersistenceIntegrityError(
                     "SQLite transaction could not be committed with its recovery watermark."

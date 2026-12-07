@@ -16,7 +16,7 @@ from starlette.middleware.cors import CORSMiddleware
 
 from along_street_resources import data_root
 from persistence import CURRENT_SCHEMA_VERSION
-from persistence.errors import PersistenceConfigurationError
+from persistence.errors import PersistenceCommitAppliedError, PersistenceConfigurationError
 from persistence.sqlite_safety import (
     SQLiteSafetyError,
     reject_recovery_only_database,
@@ -25,7 +25,7 @@ from persistence.sqlite_safety import (
 from persistence.sqlite_store import inspect_sqlite_database
 from runtime_paths import resolve_database_path
 
-from .errors import WebApplicationError
+from .errors import WebApplicationError, map_persistence_exception
 from .mappers.character_generation import to_error_response
 from .routes.art_assets import router as art_assets_router
 from .routes.canon import router as canon_router
@@ -313,6 +313,14 @@ def create_app(
                 serialization_error,
                 reason_code="ERROR_ENVELOPE_SERIALIZATION_FAILED",
             )
+
+    @app.exception_handler(PersistenceCommitAppliedError)
+    async def persistence_commit_applied_error_handler(
+        request: Request, error: PersistenceCommitAppliedError
+    ) -> JSONResponse:
+        cause_type = type(error.__cause__).__name__ if error.__cause__ is not None else "unknown"
+        LOGGER.error("persistence_commit_applied_watermark_stale cause_type=%s", cause_type)
+        return await web_error_handler(request, map_persistence_exception(error))
 
     @app.exception_handler(RequestValidationError)
     async def request_validation_handler(

@@ -32,6 +32,7 @@ from persistence.errors import (
     CharacterDraftProposalRevisionConflictError,
     CharacterRevisionConflictError,
     CharacterSkillPersistenceConflictError,
+    PersistenceCommitAppliedError,
     PersistenceContractUnsupportedError,
     PersistenceIntegrityError,
     PersistenceRecordNotFoundError,
@@ -535,6 +536,18 @@ def map_validation_exception(error: BaseException) -> WebApplicationError:
 def map_persistence_exception(error: BaseException) -> WebApplicationError:
     """Map persistence failures to safe Saved Character HTTP errors."""
 
+    if isinstance(error, PersistenceCommitAppliedError):
+        return WebApplicationError(
+            "PERSISTENCE_COMMITTED_RECOVERY_PENDING",
+            "Your change was saved, but recovery verification did not finish. Do not repeat the operation. Reload the current data and contact the operator before making further changes.",
+            status_code=503,
+            stage="persistence",
+            retryable=False,
+            details={
+                "commit_status": "committed",
+                "recovery_watermark_status": "stale",
+            },
+        )
     if isinstance(error, CharacterDraftProposalNotFoundError):
         return WebApplicationError(
             "CHARACTER_PROPOSAL_NOT_FOUND",
