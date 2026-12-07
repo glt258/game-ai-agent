@@ -514,10 +514,9 @@ class CharacterSkillRepository:
         )
 
     def _association_from_row(self, row: sqlite3.Row) -> PersistedAssociation:
-        binding = self._binding_from_row_by_id(row["character_id"], row["binding_id"])
-        stored_artifact = self._load_exact_artifact(binding.artifact_record_id, None)
-        if stored_artifact.artifact_digest != binding.binding.artifact_digest:
-            raise PersistenceIntegrityError("binding artifact digest is inconsistent")
+        binding, stored_artifact = self._binding_and_artifact_from_row_by_id(
+            row["character_id"], row["binding_id"]
+        )
         try:
             association = CharacterSkillAssociation.from_artifact(
                 stored_artifact,
@@ -545,6 +544,12 @@ class CharacterSkillRepository:
         )
 
     def _binding_from_row_by_id(self, character_id: str, binding_id: str) -> PersistedBinding:
+        binding, _artifact = self._binding_and_artifact_from_row_by_id(character_id, binding_id)
+        return binding
+
+    def _binding_and_artifact_from_row_by_id(
+        self, character_id: str, binding_id: str
+    ) -> tuple[PersistedBinding, SkillDesignArtifact]:
         row = self._connection.execute(
             """
             SELECT binding_id, character_id, artifact_record_id, artifact_digest,
@@ -556,9 +561,15 @@ class CharacterSkillRepository:
         ).fetchone()
         if row is None:
             raise PersistenceIntegrityError("association references missing Binding")
-        return self._binding_from_row(row)
+        return self._binding_and_artifact_from_row(row)
 
     def _binding_from_row(self, row: sqlite3.Row) -> PersistedBinding:
+        binding, _artifact = self._binding_and_artifact_from_row(row)
+        return binding
+
+    def _binding_and_artifact_from_row(
+        self, row: sqlite3.Row
+    ) -> tuple[PersistedBinding, SkillDesignArtifact]:
         try:
             payload = json.loads(row["binding_payload_json"])
         except (TypeError, json.JSONDecodeError) as error:
@@ -574,14 +585,20 @@ class CharacterSkillRepository:
         if row["source_context_fingerprint"] != binding.source_context_fingerprint:
             raise PersistenceIntegrityError("binding fingerprint metadata is inconsistent")
         artifact = self._load_exact_artifact(row["artifact_record_id"], None)
-        if row["artifact_digest"] != binding.artifact_digest != artifact.artifact_digest:
+        if (
+            row["artifact_digest"] != binding.artifact_digest
+            or binding.artifact_digest != artifact.artifact_digest
+        ):
             raise PersistenceIntegrityError("binding artifact reference is inconsistent")
-        return PersistedBinding(
-            row["binding_id"],
-            row["character_id"],
-            row["artifact_record_id"],
-            binding,
-            row["created_at"],
+        return (
+            PersistedBinding(
+                row["binding_id"],
+                row["character_id"],
+                row["artifact_record_id"],
+                binding,
+                row["created_at"],
+            ),
+            artifact,
         )
 
     def _load_assigned_kit(

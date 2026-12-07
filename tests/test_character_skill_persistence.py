@@ -466,6 +466,70 @@ def test_tampered_binding_kit_relation_and_assignment_fail_closed(tmp_path) -> N
             )
 
 
+def test_tampered_binding_artifact_digest_column_fails_closed(tmp_path) -> None:
+    database_path = tmp_path / "studio.db"
+    context = _context("T5 synthetic character")
+
+    with PersistenceUnitOfWork(database_path) as unit_of_work:
+        character = unit_of_work.characters.create(_draft("T5 synthetic character"))
+        association = _association("character_alignment_support_v1", context, SkillSlot.PRIMARY)
+        record_id = _save_association_artifact(unit_of_work, association)
+        state = CharacterSkillPersistenceService(unit_of_work.character_skills).attach(
+            character.character_id,
+            association,
+            artifact_record_id=record_id,
+            expected_character_revision_id=character.current_revision_id,
+            expected_current_kit_assignment_id=None,
+            current_context=context,
+        )
+        binding_id = state.active_associations[0].binding_id
+
+    with sqlite3.connect(database_path) as connection:
+        connection.execute(
+            "UPDATE bindings SET artifact_digest = ? WHERE binding_id = ?",
+            ("0" * 64, binding_id),
+        )
+
+    with PersistenceUnitOfWork(database_path) as unit_of_work:
+        service = CharacterSkillPersistenceService(unit_of_work.character_skills)
+        with pytest.raises(PersistenceIntegrityError, match="binding artifact reference"):
+            service.load_current_state(character.character_id, current_context=context)
+
+
+def test_loading_active_association_reads_its_artifact_once(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database_path = tmp_path / "studio.db"
+    context = _context("T5 synthetic character")
+
+    with PersistenceUnitOfWork(database_path) as unit_of_work:
+        character = unit_of_work.characters.create(_draft("T5 synthetic character"))
+        association = _association("character_alignment_support_v1", context, SkillSlot.PRIMARY)
+        record_id = _save_association_artifact(unit_of_work, association)
+        service = CharacterSkillPersistenceService(unit_of_work.character_skills)
+        service.attach(
+            character.character_id,
+            association,
+            artifact_record_id=record_id,
+            expected_character_revision_id=character.current_revision_id,
+            expected_current_kit_assignment_id=None,
+            current_context=context,
+        )
+
+        loaded_record_ids: list[int] = []
+        original_get = unit_of_work.skill_artifacts.get
+
+        def count_artifact_load(artifact_record_id: int):
+            loaded_record_ids.append(artifact_record_id)
+            return original_get(artifact_record_id)
+
+        monkeypatch.setattr(unit_of_work.skill_artifacts, "get", count_artifact_load)
+        state = service.load_current_state(character.character_id, current_context=context)
+
+        assert len(state.active_associations) == 1
+        assert loaded_record_ids == [record_id]
+
+
 def test_tampered_association_relation_fails_closed(tmp_path) -> None:
     database_path = tmp_path / "studio.db"
     context = _context("林澈")

@@ -29,6 +29,19 @@ class PersistenceIntegrityError(PersistenceError):
     code = "PERSISTENCE_INTEGRITY_ERROR"
 
 
+class PersistenceCommitAppliedError(PersistenceError):
+    """The SQLite commit succeeded, but its recovery watermark did not advance."""
+
+    code = "PERSISTENCE_COMMITTED_WATERMARK_STALE"
+
+    def __init__(self) -> None:
+        self.database_committed = True
+        self.recovery_watermark_updated = False
+        super().__init__(
+            "SQLite committed the data change, but recovery verification could not be updated."
+        )
+
+
 class PersistenceContractUnsupportedError(PersistenceError):
     code = "PERSISTENCE_CONTRACT_UNSUPPORTED"
 
@@ -87,6 +100,7 @@ class CharacterSkillPersistenceConflictError(PersistenceWriteConflictError):
 __all__ = [
     "PersistenceContractUnsupportedError",
     "PersistenceConfigurationError",
+    "PersistenceCommitAppliedError",
     "PersistenceError",
     "PersistenceIntegrityError",
     "PersistenceRecordNotFoundError",

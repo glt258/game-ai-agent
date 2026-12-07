@@ -142,6 +142,34 @@ Runtime databases and generated test databases are not repository artifacts.
 Portable export/import is deferred, but the schema stores UTF-8 JSON and
 digest-based references so it can be added without changing domain identity.
 
+## Current transaction and recovery behavior (2026-12-07)
+
+The current SQLite schema version is 11. `PersistenceUnitOfWork` owns one
+connection, enables foreign keys, applies a 5,000 ms busy timeout, and closes
+the connection at scope exit. Transactions default to `DEFERRED`; write paths
+that need an early writer reservation request `IMMEDIATE`. Normal opens validate
+the schema without migrating a watermarked database. The default SQLite journal
+mode remains unchanged.
+
+For a watermarked database, a write validates the current content and revision
+watermarks under the watermark lock, commits the SQLite transaction, then
+atomically advances the external recovery watermark. Those two resources cannot
+be committed atomically together. If the SQLite commit succeeds but advancing
+the watermark fails, the persistence layer raises
+`PersistenceCommitAppliedError`; callers must not retry the mutation. The Web
+API reports that the change committed, marks the response non-retryable, and
+requires a reload before further changes. The old watermark then fails its
+content check and prevents another managed write until recovery is completed.
+
+An offline synthetic workload found that reading active Character Skill
+associations loaded each artifact twice through the binding path. The loader
+now validates and returns the binding and artifact together, halving artifact
+record/content selects for that read. The same workload still scans the
+`associations` table by `character_id`; a temporary partial-index experiment
+improved the 50,000-row case, but no index or schema migration was added because
+watermarked databases currently reject automatic schema migration. Any future
+index must include a safe upgrade path for those databases.
+
 ## Explicit non-goals
 
 This slice does not implement:
