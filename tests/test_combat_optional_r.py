@@ -6,11 +6,15 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
-
-from character_intelligence.combat_skillkit_creative_ir import CombatAuthoringSkillIRV1, CreativeIRValidationError, extract_authoring_draft
 from test_combat_authoring_names import _authoring_response, _start_authoring
 from test_combat_designer_staged_generation import FakeProvider, _service
 from test_combat_skillkit_compact_generation import _concept_v2, _mechanics_v2
+
+from character_intelligence.combat_skillkit_creative_ir import (
+    CombatAuthoringSkillIRV1,
+    CreativeIRValidationError,
+    extract_authoring_draft,
+)
 from web.app import create_app
 from web.services.combat_designer import _validate_authoring_skill_proposal
 
@@ -20,15 +24,30 @@ def _r_response():
             "skill": _mechanics_v2(has_r=True).model_dump(mode="json")["skills"]["r"]}
 
 
-def _assert_authoring_draft_unchanged(before, after):
-    """Ignore the linked run's read-only audit projection, which can advance."""
-    stable_before = {
+def _assert_authoring_draft_unchanged(before, after, *, pending_attempt=None):
+    """An accepted request adds exactly one review gate, never a Draft edit."""
+    expected = {
         key: value for key, value in before.items() if key != "linked_generation_run"
     }
     stable_after = {
         key: value for key, value in after.items() if key != "linked_generation_run"
     }
-    assert stable_after == stable_before
+    if pending_attempt is not None:
+        [proposal] = after["linked_generation_run"]["authoring_skill_proposals"]
+        assert proposal["attempt_id"] == pending_attempt and proposal["slot"] == "r"
+        assert not expected["finalization_blockers"]
+        expected["finalization_blockers"] = [{
+            "attempt_id": pending_attempt,
+            "rule_code": "PROPOSAL_REVIEW_REQUIRED",
+            "field_path": "review.pending_proposals",
+            "message": "技能 AI 提案仍待接受或拒绝。",
+            "proposal_kind": "skill",
+            "step": "skills",
+            "status": "REVIEW_REQUIRED",
+            "compatibility_status": "CURRENT",
+            "target_slot": "r",
+        }]
+    assert stable_after == expected
 
 
 def test_single_skill_schema_requires_defined():
@@ -90,7 +109,7 @@ def test_optional_r_review_save_roundtrip(tmp_path, initial):
             before = client.put(url, json={"expected_revision": before["revision"], "draft": before["draft"]}).json()
         response = client.post(url + "/propose-skill", json={"slot": "r", "instruction": "主动创建完整 R", "expected_revision": before["revision"]})
         assert response.status_code == 200, response.text
-        _assert_authoring_draft_unchanged(before, client.get(url).json())  # Generation never applies a proposal.
+        _assert_authoring_draft_unchanged(before, client.get(url).json(), pending_attempt=response.json()["attempt_id"])
         prompt = provider.requests[-1]["messages"]
         prompt_text = json.dumps(prompt, ensure_ascii=False)
         assert "target_operation" in prompt_text and "mechanic_contract" in prompt_text
@@ -159,8 +178,8 @@ def test_optional_r_repairs_no_skill_then_rejects_without_mutation(tmp_path):
         response = client.post(url + "/propose-skill", json={"slot": "r", "expected_revision": before["revision"]})
         assert response.status_code == 200, response.text
         assert response.json()["provider_call_count"] == 2
-        _assert_authoring_draft_unchanged(before, client.get(url).json())
         attempt = response.json()["attempt_id"]
+        _assert_authoring_draft_unchanged(before, client.get(url).json(), pending_attempt=attempt)
         rejected = client.post(f"{url}/proposals/{attempt}/reject")
         assert rejected.status_code == 200, rejected.text
         _assert_authoring_draft_unchanged(before, client.get(url).json())

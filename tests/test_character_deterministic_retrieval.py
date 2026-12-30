@@ -24,8 +24,7 @@ def _payload(**overrides: object) -> dict[str, object]:
         "status": "draft",
         "name": "确定性角色",
         "canonical_character_id": None,
-        "age": 23,
-        "age_range": "20-25",
+        "legal_age_status": "adult",
         "gender": "女性",
         "faction_id": None,
         "occupation": "学生",
@@ -133,6 +132,27 @@ def test_deterministic_known_faction_alias_retrieves_and_grounds() -> None:
         "get_world_rules",
         "get_faction",
     ]
+
+
+def test_deterministic_player_protagonist_alias_enters_the_evidence_bundle() -> None:
+    agent, client = _live_agent([_draft_response()])
+
+    result = agent.generate("请参考玩家主角的正式资料，为独立角色生成一段生活钩子。")
+
+    assert "player_defined_protagonist" in result.sources
+    assert [item.tool_name for item in result.audit.tool_calls] == [
+        "get_world_rules",
+        "search_characters",
+        "get_player_protagonist",
+    ]
+    request_payload = json.loads(client.requests[0]["messages"][1]["content"])
+    profile_evidence = next(
+        item
+        for item in request_payload["evidence_bundle"]
+        if item["source_id"] == "player_defined_protagonist"
+    )
+    assert profile_evidence["source_type"] == "player_protagonist"
+    assert profile_evidence["payload"]["motivation"]["link_status_at_story_start"] == "unconfirmed"
 
 
 def test_deterministic_ambiguous_existing_dependency_uses_one_action_then_finalization() -> None:

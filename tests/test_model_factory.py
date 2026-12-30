@@ -166,8 +166,8 @@ def test_explicit_character_route_and_saved_key_beat_all_environment_overrides(m
         source="user_settings",
     )
     environment = live_environment(
-        NPC_LLM_PROVIDER="opencode_go",
-        NPC_LLM_MODEL="deepseek-v4-flash",
+        NPC_LLM_PROVIDER="openai",
+        NPC_LLM_MODEL="legacy-model",
         NPC_LLM_CHARACTER_GENERATION_PROVIDER="openai",
         NPC_LLM_CHARACTER_GENERATION_MODEL="legacy-operation-model",
         NPC_LLM_BASE_URL="https://legacy.example/v1",
@@ -189,15 +189,19 @@ def test_explicit_character_route_and_saved_key_beat_all_environment_overrides(m
     assert captured["base_url"] == DEEPSEEK_BASE_URL
 
 
-def test_retired_opencode_go_is_rejected_even_with_transport_override():
+def test_restored_opencode_go_resolves_with_or_without_transport_override():
+    """Restored 2026-12-14: the new inference gateway is a supported route."""
+
     for extra in ({}, {"NPC_LLM_TRANSPORT": "chat_completions"}):
         environment = live_environment(
             NPC_LLM_PROVIDER="opencode_go",
-            NPC_LLM_MODEL="deepseek-v4-flash",
+            NPC_LLM_MODEL="deepseek-v4.1-flash",
             **extra,
         )
-        with pytest.raises(ModelConfigurationError, match="Unsupported NPC_LLM_PROVIDER"):
-            LiveLLMSettings.from_environment(environment)
+        settings = LiveLLMSettings.from_environment(environment)
+        assert settings.provider == "opencode_go"
+        assert settings.base_url == "https://opencode.ai/inference/go/openai/v1"
+        assert settings.profile.default_headers.get("x-opencode-session")
 
 
 def test_generic_openai_compatible_requires_explicit_base_url():

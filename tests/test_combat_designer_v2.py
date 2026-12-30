@@ -42,7 +42,6 @@ from character_intelligence.combat_skillkit_creative_ir import (
     CombatAuthoringNumericIRV1,
     COMBAT_SKILLKIT_CONCEPT_IR_V2,
     COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2,
-    COMBAT_SKILLKIT_NUMERIC_IR_V2,
     COMBAT_SKILLKIT_SKILL_IR_V2,
     COMBAT_SKILLKIT_AUTHORING_IR_V1,
     COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1,
@@ -137,6 +136,41 @@ def test_skillkit_evaluation_reports_noncompliant_c3_and_other_level_bonus_slots
     assert "SKILL_LEVEL_RULE_OUTSIDE_C3" in invalid_codes
 
 
+def test_c3_fixed_effect_uses_saved_skill_names_with_generic_fallback():
+    from character_intelligence.combat_skillkit_v2 import (
+        CONSTELLATION_3_FIXED_EFFECT_WITH_R,
+        CONSTELLATION_3_FIXED_EFFECT_WITHOUT_R,
+        format_constellation_3_fixed_effect,
+    )
+    from web.services.combat_designer import _authoring_c3_effect_complies
+
+    skills = {
+        "basic_attack": {"name": "铭阖·压进"},
+        "passive": {"name": "铭阖·祝语规程"},
+        "e": {"name": "缄口·封缄 / 祝语·落缄成线"},
+        "q": {"name": "终末正典·落章"},
+        "support": {"name": "合页·封缄入席"},
+        "r": {"name": "终局复校"},
+    }
+    without_r = format_constellation_3_fixed_effect(include_r=False, skills=skills)
+    assert without_r == (
+        "「铭阖·压进」、「缄口·封缄 / 祝语·落缄成线」和「终末正典·落章」"
+        "的等级分别提高 3 级；技能等级最高不超过 15 级。"
+        "「铭阖·祝语规程」与「合页·封缄入席」不受影响。"
+    )
+    with_r = format_constellation_3_fixed_effect(include_r=True, skills=skills)
+    assert with_r == (
+        "「铭阖·压进」、「缄口·封缄 / 祝语·落缄成线」、「终末正典·落章」和「终局复校」"
+        "的等级分别提高 3 级；技能等级最高不超过 15 级。"
+        "「铭阖·祝语规程」与「合页·封缄入席」不受影响。"
+    )
+    assert format_constellation_3_fixed_effect(include_r=False, skills=None) == CONSTELLATION_3_FIXED_EFFECT_WITHOUT_R
+    assert format_constellation_3_fixed_effect(include_r=True, skills=None) == CONSTELLATION_3_FIXED_EFFECT_WITH_R
+    assert _authoring_c3_effect_complies(without_r, include_r=False, skills=skills)
+    assert _authoring_c3_effect_complies(CONSTELLATION_3_FIXED_EFFECT_WITHOUT_R, include_r=False, skills=skills)
+    assert not _authoring_c3_effect_complies("C3 随便改。", include_r=False, skills=skills)
+
+
 
 
 def _world_root(tmp_path: Path) -> Path:
@@ -183,12 +217,24 @@ def _world_root(tmp_path: Path) -> Path:
     return root
 
 
-def _authoring_finalization_app(tmp_path: Path, *, executable_program: bool = False):
+def _authoring_finalization_app(
+    tmp_path: Path, *, executable_program: bool = False, unresolved_identity: bool = False,
+):
     """Build a complete Typed Authoring Draft against an isolated synthetic Canon."""
 
     root = _world_root(tmp_path)
     adapter = LocalCombatWorldAdapter(root=root)
     character = adapter.get_character("char_kinetic")
+    planned_identity = copy.deepcopy(character.kit["combat_identity"])
+    if unresolved_identity:
+        # Only the draft knows these values until its creative design is published.
+        path = root / "characters" / "characters.yaml"
+        registry = yaml.safe_load(path.read_text(encoding="utf-8"))
+        profile = registry["characters"][0]["combat"]
+        for key in ("element", "profession_mechanic", "combat_role"):
+            del profile[key]
+        path.write_text(yaml.safe_dump(registry, allow_unicode=True), encoding="utf-8")
+        character = adapter.get_character("char_kinetic")
     database_path = tmp_path / "studio.sqlite3"
     service = CombatSkillKitDesignerApplication(database_path, world_adapter=adapter)
     run_id = "authoring-finalization-run"
@@ -198,9 +244,9 @@ def _authoring_finalization_app(tmp_path: Path, *, executable_program: bool = Fa
     }
     draft = bound_draft(skills=skills, run_id=run_id)
     draft.character_name = character.display_name
-    draft.combat_identity = copy.deepcopy(character.kit["combat_identity"])
+    draft.combat_identity = planned_identity
     draft.core_concept = synthetic_concept()
-    draft.core_concept["combat_identity"] = copy.deepcopy(character.kit["combat_identity"])
+    draft.core_concept["combat_identity"] = copy.deepcopy(planned_identity)
     draft.r_status = "NO_SKILL"
     for slot in skills:
         skill = draft.skills[slot]
@@ -217,8 +263,7 @@ def _authoring_finalization_app(tmp_path: Path, *, executable_program: bool = Fa
             "lifecycle": "persistent",
         })
         draft.states = extract_authoring_draft(
-            {"states": [typed_state.model_dump(mode="json")]},
-            run_id,
+            {"states": [typed_state.model_dump(mode="json")]}, run_id
         ).states
         draft = bind_authoring_typed_states(draft, [typed_state])
         program = MechanicProgramProposalV1.model_validate({
@@ -310,7 +355,7 @@ def _authoring_finalization_app(tmp_path: Path, *, executable_program: bool = Fa
             character_id=character.character_id,
             source_fingerprint=character.source_fingerprint,
             brief="Complete authoring draft finalization test.",
-            character_context={},
+            character_context=character.context if unresolved_identity else {},
             provider="fake",
             model="offline-fake",
             scope=["all", "product_workbench_vnext"],
@@ -353,6 +398,46 @@ def test_local_world_adapter_normalizes_current_profile_shapes_and_preserves_r_n
     assert len(axis.kit["constellations"]) == 6
 
 
+def test_roster_distinguishes_a_retired_design_from_its_replacement(tmp_path):
+    root = _world_root(tmp_path)
+    adapter = LocalCombatWorldAdapter(root=root)
+    path = root / "characters" / "characters.yaml"
+    registry = yaml.safe_load(path.read_text(encoding="utf-8"))
+    profile = registry["characters"][0]["combat"]
+    kit = adapter.get_character("char_kinetic").kit
+    kit["authoring_design"] = {
+        "design_id": "historical-design",
+        "project_id": "test-project",
+        "source_authoring_draft_id": "old-draft",
+        "source_authoring_revision": 1,
+        "content_version": 1,
+        "content_digest": "a" * 64,
+        "finalized_at": "2026-12-01T00:00:00Z",
+        "r_status": "NO_SKILL",
+        "runtime_validation_status": "NOT_RUN",
+        "mechanism_gap": False,
+        "skill_ids": {slot: f"historic-{slot}" for slot in kit["skills"]},
+        "authoring_snapshot": {"schema_version": "combat_authoring_draft_v1"},
+    }
+    profile["skillkit_v2"] = kit
+
+    def read_progress():
+        path.write_text(yaml.safe_dump(registry), encoding="utf-8")
+        item = next(item for item in adapter.list_characters() if item["character_id"] == "char_kinetic")
+        return item["skill_design_status"], item["published_design_draft_id"]
+
+    assert read_progress() == ("CANON_FINALIZED", "old-draft")
+    profile["retired_skill_design_id"] = "historical-design"
+    assert read_progress() == ("REDESIGN_REQUIRED", None)
+    profile["creative_design"] = {
+        "status": "CREATIVE_FINALIZED",
+        "design_id": "replacement-design",
+        "source_authoring_draft_id": "new-draft",
+        "runtime_status": "NOT_VERIFIED",
+    }
+    assert read_progress() == ("CANON_FINALIZED", "new-draft")
+
+
 def test_default_world_adapter_is_read_only_and_production_factory_uses_explicit_root(
     tmp_path, monkeypatch
 ):
@@ -376,10 +461,14 @@ def test_default_world_adapter_is_read_only_and_production_factory_uses_explicit
     default_app = create_app(database_path=tmp_path / "read-only-studio.sqlite3")
     assert default_app.state.combat_designer.world._write_enabled is False
 
-    production_database_path = tmp_path / "production-studio.sqlite3"
-    with PersistenceUnitOfWork(production_database_path):
-        pass
-    production_app = create_production_app(database_path=production_database_path)
+    # Production must reject a missing explicit database, never create a replacement.
+    production_path = tmp_path / "production-studio.sqlite3"
+    with pytest.raises(RuntimeError, match="explicitly configured Studio database is unavailable"):
+        create_production_app(database_path=production_path)
+    assert not production_path.exists()
+    with PersistenceUnitOfWork(production_path) as unit:
+        assert unit.schema_version == CURRENT_SCHEMA_VERSION
+    production_app = create_production_app(database_path=production_path)
     production_adapter = production_app.state.combat_designer.world
     assert production_adapter._write_enabled is True
     assert production_adapter._root == isolated_canon_root.resolve()
@@ -430,6 +519,31 @@ def test_sqlite_draft_reopens_after_connection_close_and_checks_revision(tmp_pat
             unit.combat_skillkit_drafts.update(
                 draft_id, 0, payload=kit, source_fingerprint=reopened.source_fingerprint
             )
+
+
+def test_local_candidate_has_no_canon_publication_but_a_missing_canon_role_is_unavailable(tmp_path):
+    adapter = LocalCombatWorldAdapter(root=_world_root(tmp_path))
+    database = tmp_path / "studio.db"
+    service = CombatSkillKitDesignerApplication(database, world_adapter=adapter)
+    kit = adapter.get_character("char_kinetic").kit
+    with TestClient(create_app(database_path=database, combat_designer_service=service)) as client:
+        candidate = {**kit, "character_id": "combat_candidate_local", "source_world": "new_character"}
+        created = client.post("/api/combat-designer/drafts", json={
+            "kit": candidate, "source_fingerprint": candidate["source_fingerprint"],
+        })
+        assert created.status_code == 201, created.text
+        saved = client.get(f"/api/combat-designer/drafts/{created.json()['draft_id']}").json()
+        assert saved["canon_publication_status"] == "NOT_PUBLISHED"
+        assert "canon_publication_error" not in saved
+
+        missing = {**kit, "character_id": "missing_formal_role"}
+        with PersistenceUnitOfWork(database) as unit:
+            historic = unit.combat_skillkit_drafts.create(
+                missing["character_id"], missing["schema_version"], missing["source_fingerprint"], missing,
+            )
+        unavailable = client.get(f"/api/combat-designer/drafts/{historic.draft_id}").json()
+        assert unavailable["canon_publication_status"] == "UNAVAILABLE"
+        assert "未找到" in unavailable["canon_publication_error"]
 
 
 def test_stale_draft_revision_returns_http_conflict_without_overwriting(tmp_path):
@@ -611,19 +725,25 @@ def test_compiled_candidate_uses_existing_skillkit_review_and_becomes_stale_afte
     assert replay.json()["idempotent_replay"] is True
     assert replay.json()["runtime_draft"]["draft_id"] == runtime_draft["draft_id"]
 
-    evaluation = client.post(
-        "/api/combat-designer/evaluate",
-        json={
-            "kit": runtime_draft["kit"],
-            "draft_id": runtime_draft["draft_id"],
-            "expected_revision": runtime_draft["revision"],
-        },
-    )
+    evaluation = client.post("/api/combat-designer/evaluate", json={"kit": runtime_draft["kit"]})
     assert evaluation.status_code == 200, evaluation.text
     evaluated = evaluation.json()
     assert evaluated["mechanism_verification"]["status"] == "STRUCTURAL_ONLY"
     assert evaluated["mechanism_verification"]["verified"] is False
     assert evaluated["review_state"] != "VALIDATED"
+    assert "draft" not in evaluated
+    unchanged_draft = client.get(f"/api/combat-designer/drafts/{runtime_draft['draft_id']}").json()
+    assert unchanged_draft["revision"] == runtime_draft["revision"]
+    assert unchanged_draft["review"] is None
+
+    review_response = client.post(
+        f"/api/combat-designer/drafts/{runtime_draft['draft_id']}/review",
+        json={"expected_revision": runtime_draft["revision"]},
+    )
+    assert review_response.status_code == 200, review_response.text
+    reviewed_draft = review_response.json()["draft"]
+    assert reviewed_draft["revision"] == runtime_draft["revision"] + 1
+    assert reviewed_draft["review"] is not None
 
     authoring_payload = copy.deepcopy(finalized["draft"])
     authoring_payload["skills"]["e"]["name"] = "修改后的 E 名称"
@@ -632,14 +752,9 @@ def test_compiled_candidate_uses_existing_skillkit_review_and_becomes_stale_afte
         json={"expected_revision": finalized["revision"], "base_draft": finalized["draft"], "draft": authoring_payload},
     )
     assert updated.status_code == 200
-    evaluated_revision = runtime_draft["revision"]
     stale_evaluation = client.post(
         "/api/combat-designer/evaluate",
-        json={
-            "kit": evaluated["kit"],
-            "draft_id": runtime_draft["draft_id"],
-            "expected_revision": evaluated_revision,
-        },
+        json={"kit": evaluated["kit"]},
     )
     assert stale_evaluation.status_code == 409
     assert "创作定稿已修改" in stale_evaluation.json()["error"]["message"]
@@ -647,7 +762,7 @@ def test_compiled_candidate_uses_existing_skillkit_review_and_becomes_stale_afte
         stale_write = client.post(
             f"/api/combat-designer/drafts/{runtime_draft['draft_id']}/{operation}",
             json={
-                "expected_revision": evaluated_revision,
+                "expected_revision": reviewed_draft["revision"],
                 "confirmation": "CONFIRM_COMBAT_SKILLKIT_V2_CANON_WRITEBACK",
             },
         )
@@ -708,21 +823,27 @@ def test_runtime_candidate_only_reports_verified_after_real_scenario_replay(tmp_
 
     saved_evidence = client.put(
         f"/api/combat-designer/drafts/{runtime_draft['draft_id']}",
-        json={
-            "expected_revision": runtime_draft["revision"],
-            "kit": kit_with_evidence,
-        },
+        json={"expected_revision": runtime_draft["revision"], "kit": kit_with_evidence},
     )
     assert saved_evidence.status_code == 200, saved_evidence.text
-    evaluation = client.post(
-        f"/api/combat-designer/drafts/{runtime_draft['draft_id']}/review",
-        json={"expected_revision": saved_evidence.json()["revision"]},
-    )
+    evidence_draft = saved_evidence.json()
+
+    evaluation = client.post("/api/combat-designer/evaluate", json={"kit": evidence_draft["kit"]})
     assert evaluation.status_code == 200, evaluation.text
     verified = evaluation.json()
     assert verified["mechanism_verification"]["status"] == "MECHANISM_VERIFIED", json.dumps(verified["mechanism_verification"], ensure_ascii=False, indent=2)
     assert verified["mechanism_verification"]["verified"] is True
     assert verified["review_state"] == "VALIDATED", json.dumps(verified["findings"], ensure_ascii=False)
+    assert "draft" not in verified
+    assert client.get(f"/api/combat-designer/drafts/{runtime_draft['draft_id']}").json()["revision"] == evidence_draft["revision"]
+
+    saved_review = client.post(
+        f"/api/combat-designer/drafts/{runtime_draft['draft_id']}/review",
+        json={"expected_revision": evidence_draft["revision"]},
+    )
+    assert saved_review.status_code == 200, saved_review.text
+    verified = saved_review.json()
+    assert verified["mechanism_verification"]["verified"] is True
     authoring = client.get(
         f"/api/combat-designer/authoring-drafts/{draft_record.draft_id}"
     ).json()
@@ -748,11 +869,44 @@ def test_runtime_candidate_only_reports_verified_after_real_scenario_replay(tmp_
     published = client.get(f"/api/combat-designer/authoring-drafts/{draft_record.draft_id}").json()
     assert published["runtime_status"] == "VERIFIED"
     assert published["canon_publication_status"] == "RUNTIME_KIT_WRITTEN"
+    assert published["source_compatibility"]["formal_design_association"] == "THIS_DRAFT"
+    assert published["source_compatibility"]["skill_design_status"] == "CANON_FINALIZED"
     assert client.get(f"/api/combat-designer/drafts/{reviewed['draft_id']}").json()["canon_publication_status"] == "RUNTIME_KIT_WRITTEN"
     forged = copy.deepcopy(reread["kit"])
     forged["skills"]["e"]["name"] += "伪造"
     rejected = client.post("/api/combat-designer/evaluate", json={"kit": forged})
     assert rejected.status_code == 409
+
+    # Retirement preserves the verified artifact but removes its active publication.
+    canon_path = tmp_path / "canon-data" / "characters" / "characters.yaml"
+    registry = yaml.safe_load(canon_path.read_text(encoding="utf-8"))
+    profile = registry["characters"][0]["combat"]
+    source = reread["kit"]["authoring_source"]
+    # A new creative revision can keep the design and draft IDs of an older kit.
+    profile["creative_design"] = {
+        "status": "CREATIVE_FINALIZED", "design_id": source["design_id"],
+        "source_authoring_draft_id": source["authoring_draft_id"],
+        "content_version": source["content_version"], "content_digest": source["content_digest"],
+    }
+    runtime_url = f"/api/combat-designer/drafts/{reviewed['draft_id']}"
+    canon_path.write_text(yaml.safe_dump(registry, allow_unicode=True), encoding="utf-8")
+    assert client.get(runtime_url).json()["canon_publication_status"] == "RUNTIME_KIT_WRITTEN"
+    profile["creative_design"]["content_version"] += 1
+    canon_path.write_text(yaml.safe_dump(registry, allow_unicode=True), encoding="utf-8")
+    assert client.get(runtime_url).json()["canon_publication_status"] == "NOT_PUBLISHED"
+    profile["creative_design"]["content_version"] = source["content_version"]
+    profile["creative_design"]["content_digest"] = "f" * 64
+    canon_path.write_text(yaml.safe_dump(registry, allow_unicode=True), encoding="utf-8")
+    assert client.get(runtime_url).json()["canon_publication_status"] == "NOT_PUBLISHED"
+    profile["retired_skill_design_id"] = source["design_id"]
+    canon_path.write_text(yaml.safe_dump(registry, allow_unicode=True), encoding="utf-8")
+    retired = client.get(f"/api/combat-designer/authoring-drafts/{draft_record.draft_id}").json()
+    assert retired["source_compatibility"]["skill_design_status"] == "REDESIGN_REQUIRED"
+    assert retired["source_compatibility"]["formal_design_association"] == "NO_FORMAL_DESIGN"
+    assert retired["runtime_candidate"]["canon_written"] is False
+    assert retired["canon_publication_status"] == "NOT_PUBLISHED"
+    runtime = client.get(f"/api/combat-designer/drafts/{reviewed['draft_id']}").json()
+    assert runtime["canon_publication_status"] == "NOT_PUBLISHED"
 
 
 def test_runtime_compile_failure_preserves_the_finalized_design(tmp_path, monkeypatch):
@@ -784,6 +938,154 @@ def test_runtime_compile_failure_preserves_the_finalized_design(tmp_path, monkey
     assert after["runtime_candidate"] is None
     assert after["canon_publication_status"] == "NOT_PUBLISHED"
     assert canon_path.read_bytes() == canon_before
+
+
+def test_publish_creative_design_writes_separate_canon_block_without_faking_runtime_verification(tmp_path):
+    client, adapter, _database_path, character, _run_id, draft_record = _authoring_finalization_app(tmp_path)
+    canon_path = tmp_path / "canon-data" / "characters" / "characters.yaml"
+    original_canon = canon_path.read_bytes()
+    base = f"/api/combat-designer/authoring-drafts/{draft_record.draft_id}"
+
+    # Must be finalized first.
+    unfinalized = client.post(
+        f"{base}/publish-creative-design",
+        json={
+            "expected_revision": draft_record.revision,
+            "confirmation": "CONFIRM_COMBAT_CREATIVE_DESIGN_CANON_WRITEBACK",
+        },
+    )
+    assert unfinalized.status_code == 409
+    assert canon_path.read_bytes() == original_canon
+
+    finalized = client.post(
+        f"{base}/finalize",
+        json={"expected_revision": draft_record.revision, "accept_runtime_gaps": True},
+    )
+    assert finalized.status_code == 200, finalized.text
+    fin_body = finalized.json()
+
+    # Must carry explicit confirmation.
+    bad_confirm = client.post(
+        f"{base}/publish-creative-design",
+        json={"expected_revision": fin_body["revision"], "confirmation": "WRONG"},
+    )
+    assert bad_confirm.status_code == 422
+    assert canon_path.read_bytes() == original_canon
+
+    # Explicit confirmation writes combat.creative_design only, never skillkit_v2.
+    published = client.post(
+        f"{base}/publish-creative-design",
+        json={
+            "expected_revision": fin_body["revision"],
+            "confirmation": "CONFIRM_COMBAT_CREATIVE_DESIGN_CANON_WRITEBACK",
+        },
+    )
+    assert published.status_code == 200, published.text
+    pub_body = published.json()
+    assert pub_body["canon_publication_status"] == "CREATIVE_DESIGN_WRITTEN"
+    assert pub_body["creative_finalized"] is True
+
+    reloaded_char = adapter.get_character(character.character_id)
+    assert reloaded_char.creative_design is not None
+    assert reloaded_char.creative_design["schema_version"] == "combat-creative-design-canon/1.0"
+    assert reloaded_char.creative_design["status"] == "CREATIVE_FINALIZED"
+    assert reloaded_char.creative_design["runtime_status"] == "NOT_VERIFIED"
+    assert reloaded_char.creative_design["source_authoring_draft_id"] == draft_record.draft_id
+    roster = client.get("/api/combat-designer/characters")
+    assert roster.status_code == 200
+    entry = next(row for row in roster.json()["characters"] if row["character_id"] == character.character_id)
+    assert entry["skill_design_status"] == "CANON_FINALIZED"
+    assert entry["published_design_draft_id"] == draft_record.draft_id
+    assert len(reloaded_char.creative_design["constellations"]) == 6
+    assert reloaded_char.creative_design["numeric"]["values"]
+    assert reloaded_char.kit["combat_identity"] == pub_body["draft"]["combat_identity"]
+    # Formal skillkit_v2 was NOT written or faked.
+    parsed_yaml = yaml.safe_load(canon_path.read_text(encoding="utf-8"))
+    char_entry = next(item for item in parsed_yaml["characters"] if item["id"] == character.character_id)
+    assert "creative_design" in char_entry["combat"]
+    assert "skillkit_v2" not in char_entry["combat"]
+
+    reopened = client.get(base).json()
+    assert reopened["source_compatibility"]["skill_design_status"] == entry["skill_design_status"]
+    assert reopened["source_compatibility"]["formal_design_association"] == "THIS_DRAFT"
+    assert reopened["source_compatibility"]["formal_design_source_draft_id"] == draft_record.draft_id
+    assert reopened["canon_publication_status"] == "CREATIVE_DESIGN_WRITTEN"
+    changed = copy.deepcopy(reopened["draft"])
+    changed["skills"]["e"]["name"] = "尚未发布的新版 E"
+    saved = client.put(base, json={
+        "expected_revision": reopened["revision"], "base_draft": reopened["draft"], "draft": changed,
+    })
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["source_compatibility"]["formal_design_association"] == "OTHER_REVISION"
+    assert saved.json()["canon_publication_status"] == "NOT_PUBLISHED"
+    assert client.get(base).json()["source_compatibility"] == saved.json()["source_compatibility"]
+
+
+@pytest.mark.parametrize("edit_skill_after_publication", [False, True])
+def test_creative_design_filled_identity_is_not_an_external_profile_conflict(tmp_path, edit_skill_after_publication):
+    client, adapter, _, character, _, record = _authoring_finalization_app(
+        tmp_path, unresolved_identity=True,
+    )
+    assert set(character.kit["combat_identity"].values()) == {"unresolved"}
+    base = f"/api/combat-designer/authoring-drafts/{record.draft_id}"
+    finalized = client.post(
+        f"{base}/finalize",
+        json={"expected_revision": record.revision, "accept_runtime_gaps": True},
+    )
+    assert finalized.status_code == 200, finalized.text
+    published = client.post(f"{base}/publish-creative-design", json={
+        "expected_revision": finalized.json()["revision"],
+        "confirmation": "CONFIRM_COMBAT_CREATIVE_DESIGN_CANON_WRITEBACK",
+    })
+    assert published.status_code == 200, published.text
+    assert published.json()["source_compatibility"]["changed_fields"] == []
+    assert adapter.get_character(character.character_id).kit["combat_identity"] == record.payload["combat_identity"]
+
+    # The registry fingerprint also changes when another character is edited.
+    path = tmp_path / "canon-data" / "characters" / "characters.yaml"
+    registry = yaml.safe_load(path.read_text(encoding="utf-8"))
+    registry["characters"][1]["personality"] = ["沉稳"]
+    path.write_text(yaml.safe_dump(registry, allow_unicode=True), encoding="utf-8")
+    source = client.get(base).json()["source_compatibility"]
+    assert source["draft_source_matches_current"] is False
+    assert source["status"] == "SOURCE_VERSION_CHANGED"
+    assert source["changed_fields"] == []
+    assert source["formal_design_association"] == "THIS_DRAFT"
+    assert source["can_reassociate"] is False
+
+    if edit_skill_after_publication:
+        # Changing a skill makes a new draft revision, not a new character identity.
+        current = client.get(base).json()
+        changed = copy.deepcopy(current["draft"])
+        changed["skills"]["e"]["name"] = "新版技能"
+        saved = client.put(base, json={
+            "expected_revision": current["revision"], "base_draft": current["draft"], "draft": changed,
+        })
+        assert saved.status_code == 200, saved.text
+        revised = saved.json()["source_compatibility"]
+        assert revised["formal_design_association"] == "OTHER_REVISION"
+        assert revised["status"] == "SOURCE_VERSION_CHANGED"
+        assert revised["changed_fields"] == []
+        assert revised["can_reassociate"] is False
+        assert saved.json()["canon_publication_status"] == "NOT_PUBLISHED"
+
+    # A concrete, conflicting Canon value must still override the published fallback.
+    profile = registry["characters"][0]["combat"]
+    profile["element"] = "frost"
+    path.write_text(yaml.safe_dump(registry, allow_unicode=True), encoding="utf-8")
+    conflict = client.get(base).json()["source_compatibility"]
+    assert conflict["status"] == "PROFILE_CONFLICT"
+    assert conflict["changed_fields"] == [{"field_path": "combat_identity.element", "change_kind": "CHANGED"}]
+    assert conflict["can_reassociate"] is False
+
+    profile["retired_skill_design_id"] = profile["creative_design"]["design_id"]
+    path.write_text(yaml.safe_dump(registry, allow_unicode=True), encoding="utf-8")
+    retired = client.get(base).json()
+    assert retired["canon_publication_status"] == "NOT_PUBLISHED"
+    assert retired["source_compatibility"]["skill_design_status"] == "REDESIGN_REQUIRED"
+    assert retired["source_compatibility"]["formal_design_association"] == "NO_FORMAL_DESIGN"
+    assert retired["source_compatibility"]["formal_design_id"] is None
+    assert adapter.get_character(character.character_id).kit["combat_identity"]["team_role"] == "unresolved"
 
 
 def test_explicit_runtime_gap_ack_is_required_but_does_not_bypass_typed_structure(tmp_path):
@@ -892,9 +1194,9 @@ def test_authoring_finalization_never_calls_canon_atomic_writer(tmp_path, monkey
 @pytest.mark.combat_browser
 @pytest.mark.skipif(
     os.environ.get("COMBAT_AUTHORING_PHASE3_BROWSER") != "1",
-    reason="Requires the original frontend on port 3000",
+    reason="Requires the isolated Combat browser frontend",
 )
-def test_authoring_finalization_and_runtime_status_are_distinct_in_browser(tmp_path):
+def test_authoring_finalization_and_runtime_status_are_distinct_in_browser(tmp_path, combat_browser_url):
     """Use real UI clicks while all data requests stay in temporary TestClient state."""
     from playwright.sync_api import expect, sync_playwright
 
@@ -943,8 +1245,9 @@ def test_authoring_finalization_and_runtime_status_are_distinct_in_browser(tmp_p
 
             page.route("**/api/**", route_api)
             page.goto(
-                "http://localhost:3000/skills"
-                f"?character_id={character.character_id}&draft_id={draft_record.draft_id}"
+                combat_browser_url(
+                    f"/skills?character_id={character.character_id}&draft_id={draft_record.draft_id}"
+                )
             )
 
             editor = page.get_by_label("可编辑创作草稿")
@@ -969,6 +1272,7 @@ def test_authoring_finalization_and_runtime_status_are_distinct_in_browser(tmp_p
             expect(status).to_contain_text("创作已定稿")
             expect(status).to_contain_text("Runtime 状态：尚未编译或验证")
             assert canon_path.read_bytes() == canon_before
+
             status.get_by_text("高级操作 · Runtime 候选", exact=True).click()
 
             with page.expect_response(
@@ -1221,14 +1525,20 @@ def test_stage_b_c_compiler_output_executes_axis_and_c6_events(tmp_path):
     assert c5_result["states"]["axis"]["first_beat_deadline_ms"] == 2500
 
 
-def test_generic_mechanic_trace_tracks_supported_resource_and_state_effects(tmp_path):
+def test_mahiru_ir_tracks_resource_and_state_but_marks_unsupported_timing_features(tmp_path):
     concept = _creative_concept_v2()
     mechanics = _creative_mechanics_v2()
     numeric = _creative_numeric(concept, mechanics)
+    from character_intelligence.combat_skillkit_creative_ir import build_numeric_targets
+
+    # This focused trace uses Basic Attack to fill the declared cap before Q;
+    # keep E's independent gain at zero so the synthetic input stays legal.
+    for target in build_numeric_targets(concept, mechanics):
+        if target.key.startswith("resource_e_"):
+            numeric.values[target.key] = Decimal("0")
     kit = compile_creative_ir_to_skillkit_v2(
         concept, mechanics, numeric, base_kit=_creative_base_kit()
     )
-    kit = kit.model_copy(update={"execution_backend": "generic"})
     service = CombatSkillKitDesignerApplication(tmp_path / "studio.db")
     events = [
         {"at_ms": 0, "kind": "use_skill", "actor_id": kit.character_id, "skill_id": "basic_attack", "source_action_id": "normal_1", "target_id": "enemy_1"},
@@ -1252,29 +1562,27 @@ def test_generic_mechanic_trace_tracks_supported_resource_and_state_effects(tmp_
     })
 
     json.dumps(result, ensure_ascii=False)
-    assert result["status"] == "COMPLETED_WITH_REJECTIONS"
-    assert all(event.get("outcome") == "ACCEPTED" for event in result["events"])
-    generic = result["generic_mechanic"]
-    assert generic["status"] == "COMPLETED_WITH_GAPS"
-    trace = generic["traces_by_actor"][kit.character_id]
-    assert trace["resources"]["frost_momentum"] == 0
-    assert trace["execution_evidence"]["resource_changes"] == 2
-    assert trace["execution_evidence"]["state_changes"] == 2
-    assert trace["execution_evidence"]["rejected_operations"] == 1
-    resource_deltas = [
-        operation["delta"]
-        for event in trace["events"]
-        for rule in event["rules"]
-        for operation in rule.get("operations", [])
-        if operation.get("resource") == "frost_momentum"
-    ]
-    assert resource_deltas == [30.0, -30.0]
-    assert [effect["effect_type"] for effect in trace["effects"]] == [
-        "state_apply",
-        "state_consume",
-    ]
+    assert result["status"] == "COMPLETED"
+    trace = result["generic_mechanic"]["traces_by_actor"][kit.character_id]
+    assert trace["resources_by_actor"][kit.character_id]["frost_momentum"] == 0
+    assert trace["execution_evidence"]["rejected_operations"] == 0
+    assert any(
+        item["effect_type"] == "state_apply"
+        and item["state_id"] == "frost_line"
+        and item["source"]["skill_slot"] == "e"
+        for item in trace["effects"]
+    )
+    assert any(
+        item["effect_type"] == "state_consume"
+        and item["state_id"] == "frost_line"
+        and item["source"]["skill_slot"] == "q"
+        for item in trace["effects"]
+    )
     execution = kit.validation_metadata["mechanism_execution"]
     assert execution["status"] == "STRUCTURED_NOT_EXECUTABLE"
+    assert kit.mechanic_program is not None
+    bound_features = {binding.feature_id for binding in kit.mechanic_program.feature_bindings}
+    assert {"resource_tracking", "state_lifecycle"} <= bound_features
     assert execution["unsupported_features"] == [
         "delayed_settlement", "offbeat_timing", "ordered_sampling"
     ]
@@ -1734,7 +2042,10 @@ def test_live_ai_provider_authentication_failure_is_distinct_from_response_failu
 
 
 def test_full_ai_generation_applies_requested_identity_and_complete_skills(tmp_path):
-    from test_combat_designer_staged_generation import _legacy_mechanics_as_intent
+    from test_combat_designer_staged_generation import (
+        _fake_integrated_numeric_proposal,
+        _legacy_mechanics_as_intent,
+    )
     root = _world_root(tmp_path)
     registry_path = root / "characters" / "characters.yaml"
     registry = yaml.safe_load(registry_path.read_text(encoding="utf-8"))
@@ -1768,11 +2079,7 @@ def test_full_ai_generation_applies_requested_identity_and_complete_skills(tmp_p
     }
     concept = CombatSkillKitConceptIRV2.model_validate(concept_payload)
     mechanics = _creative_mechanics_v2()
-    from test_combat_designer_staged_generation import _integrated_numeric_proposal
-
-    from test_combat_designer_staged_generation import _integrated_numeric_proposal
-
-    numeric_proposal = _integrated_numeric_proposal(concept, mechanics)
+    numeric = _creative_numeric(concept, mechanics)
 
     class CompleteModel:
         calls = 0
@@ -1787,10 +2094,17 @@ def test_full_ai_generation_applies_requested_identity_and_complete_skills(tmp_p
                 assert prompt.response_format == COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1
                 assert "brief" not in prompt.authoring_payload
                 return ModelTurn(structured_output=_legacy_mechanics_as_intent(mechanics.model_dump(mode="python")))
+            # V5 designs the initial numbers and then calibrates the same targets.
             assert prompt.response_format == COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2
+            assert prompt.authoring_payload["design_phase"] == {
+                3: "stage_b_initial_numeric_design",
+                4: "stage_c_numeric_calibration",
+            }[self.calls]
             assert prompt.authoring_payload["brief"] == "合成突击手：凝霜强袭开服主 C，围绕晶裂设计完整技能组。"
             return ModelTurn(
-                structured_output=numeric_proposal.model_dump(mode="json")
+                structured_output=_fake_integrated_numeric_proposal(
+                    prompt.authoring_payload, numeric.model_dump(mode="json")
+                )
             )
 
     model = CompleteModel()
@@ -1819,6 +2133,7 @@ def test_full_ai_generation_applies_requested_identity_and_complete_skills(tmp_p
     assert response.status_code == 200, response.text
     result = response.json()
     assert result["review_state"] == "REVIEW_REQUIRED"
+    assert model.calls == 4
     assert result["kit"]["combat_identity"] == {
         "element": "frost",
         "combat_profession": "assault",

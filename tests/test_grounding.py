@@ -22,12 +22,14 @@ from agents import (
     ToolCall,
 )
 from story import StoryRuntime
-from synthetic_story_world import STORY_ID, build_synthetic_story_repository
+
+
+STORY_ID = "story_after_the_show_001"
 
 
 @pytest.fixture
 def story_setup():
-    runtime = StoryRuntime(build_synthetic_story_repository())
+    runtime = StoryRuntime()
     state = runtime.initial_state(STORY_ID)
     for transition_id in (
         "transition_accept_commission",

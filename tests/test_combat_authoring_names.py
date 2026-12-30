@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import json
-from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -96,75 +95,18 @@ def _start_authoring(client: TestClient, *, typed: bool = False) -> str:
     return run_id
 
 
-def _clone_completed_run_as_legacy_full(client: TestClient, source_run_id: str) -> str:
-    """Create an isolated legacy-scope projection for historical UI acceptance."""
-    service = client.app.state.combat_designer
-    with PersistenceUnitOfWork(service.database_path) as unit:
-        source = unit.combat_skillkit_generation_runs.get(source_run_id)
-        legacy_run_id = uuid4().hex
-        legacy = unit.combat_skillkit_generation_runs.create(
-            legacy_run_id,
-            character_id=source.character_id,
-            source_fingerprint=source.source_fingerprint,
-            brief=source.brief,
-            character_context=source.character_context,
-            provider=source.provider,
-            model=source.model,
-            scope=["all"],
-            base_kit=source.base_kit,
-            pipeline_version=source.pipeline_version,
-        )
-
-        def rebind_run_ids(value):
-            if isinstance(value, dict):
-                return {
-                    key: legacy_run_id if key == "run_id" and item == source_run_id else rebind_run_ids(item)
-                    for key, item in value.items()
-                }
-            if isinstance(value, list):
-                return [rebind_run_ids(item) for item in value]
-            return value
-
-        unit.combat_skillkit_generation_runs.update(
-            legacy_run_id,
-            expected_revision=legacy.revision,
-            status=source.status,
-            current_stage=source.current_stage,
-            stage_status=source.stage_status,
-            core_proposal=source.core_proposal,
-            skill_proposal=source.skill_proposal,
-            numeric_proposal=source.numeric_proposal,
-            final_kit=source.final_kit,
-            error=source.error,
-            audits=rebind_run_ids(source.audits),
-        )
-
-        draft = next(
-            item for item in unit.combat_skillkit_drafts.list()
-            if item.payload.get("run_id") == source_run_id
-        )
-        payload = copy.deepcopy(draft.payload)
-        payload["run_id"] = legacy_run_id
-        unit.combat_skillkit_drafts.update(
-            draft.draft_id,
-            draft.revision,
-            payload=payload,
-            source_fingerprint=draft.source_fingerprint,
-        )
-    return legacy_run_id
-
-
 def _url(run_id: str) -> str:
     return f"/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft"
 
 
 def _assert_authoring_draft_unchanged(before: dict, after: dict) -> None:
-    # The linked run is a read-only projection whose audit state can advance asynchronously.
+    # These projections follow linked Run audit state; they do not belong to Draft content.
+    derived_keys = {"linked_generation_run", "finalization_blockers"}
     before_draft = {
-        key: value for key, value in before.items() if key != "linked_generation_run"
+        key: value for key, value in before.items() if key not in derived_keys
     }
     after_draft = {
-        key: value for key, value in after.items() if key != "linked_generation_run"
+        key: value for key, value in after.items() if key not in derived_keys
     }
     assert after_draft == before_draft
 
@@ -220,6 +162,9 @@ def test_name_proposals_are_idempotent_scoped_persisted_and_partially_accepted(t
         assert proposal.status_code == 200, proposal.text
         saved_proposal = proposal.json()
         assert len(saved_proposal["proposal"]["items"][0]["candidates"]) == 3
+        reopened_proposal = client.get(draft_url).json()["linked_generation_run"]["authoring_name_proposals"][0]
+        assert reopened_proposal["compatibility_status"] == "CURRENT"
+        assert reopened_proposal["proposal"]["target_type"] == "skill"
         repeated = client.post(f"{draft_url}/propose-name", json=name_request)
         assert repeated.status_code == 200, repeated.text
         assert repeated.json()["attempt_id"] == saved_proposal["attempt_id"]
@@ -413,6 +358,7 @@ def test_invalid_provider_names_fail_without_changing_the_draft(tmp_path):
         (json.dumps(concept.model_dump(mode="json"), ensure_ascii=False), "stop"),
         (json.dumps(authoring, ensure_ascii=False), "stop"),
         (json.dumps(invalid, ensure_ascii=False), "stop"),
+        (json.dumps(invalid, ensure_ascii=False), "stop"),
     ])
     service, _ = _service(tmp_path, provider)
     with TestClient(create_app(database_path=tmp_path / "studio.sqlite3", combat_designer_service=service)) as client:
@@ -433,7 +379,7 @@ def test_invalid_provider_names_fail_without_changing_the_draft(tmp_path):
         failure = next(audit for audit in reversed(run["audits"]) if audit["stage"] == "authoring_name")
         assert failure["outcome"] == "FAILED"
         assert run["authoring_name_proposals"] == []
-        assert len(provider.requests) == 3
+        assert len(provider.requests) == 4
 
 
 def test_partly_valid_single_target_names_survive_filtering_and_refresh(tmp_path):
@@ -472,10 +418,12 @@ def test_partly_valid_single_target_names_survive_filtering_and_refresh(tmp_path
         assert generated.status_code == 200, generated.text
         proposal = generated.json()
         assert [item["name"] for item in proposal["proposal"]["items"][0]["candidates"]] == [
-            "可信候选", "另一候选",
+            "可信候选",
+            "通过连续记录声纹片段并在节拍点生成回响标记来强化本次技能输出。",
+            "另一候选",
         ]
         assert proposal["validation_warnings"]
-        assert any("长篇说明" in warning for warning in proposal["validation_warnings"])
+        assert any("机制说明" in warning for warning in proposal["validation_warnings"])
         _assert_authoring_draft_unchanged(before, client.get(draft_url).json())
         restored = client.get(f"/api/combat-designer/ai/generation-runs/{run_id}").json()
         assert restored["authoring_name_proposals"][0]["attempt_id"] == proposal["attempt_id"]
@@ -714,7 +662,8 @@ def test_pending_constellation_candidates_edit_name_and_mechanics_before_accepta
         c3_pending = next(
             item for item in parent["numeric"]["constellations"] if item["id"] == "C3"
         )
-        assert c3_pending["effect"] == c3_effect
+        generated_c3_effect, _ = _authoring_c3_rule_values(include_r=False, skills=base["draft"]["skills"])
+        assert c3_pending["effect"] == generated_c3_effect
         assert c3_pending["progression_modifiers"] == {"skill_level_bonus": 3, "skill_slots": c3_slots}
 
         redesigned = client.post(f"{draft_url}/propose-numeric", json={
@@ -1106,7 +1055,7 @@ def test_constellation_batch_names_follow_pending_and_saved_sources(tmp_path):
         assert request_context["comparison_only_not_style_examples"]["C1"] == "机制候选名1"
         assert provider.requests[-1]["max_output_tokens"] == 4608
         schema_text = provider.requests[-1]["messages"][0]["content"].split("Authoritative JSON Schema for the root response:\n")[-1]
-        assert json.loads(schema_text)["$defs"]["CombatAuthoringNameItemV1"]["properties"]["candidates"]["minItems"] == 3
+        assert json.loads(schema_text)["$defs"]["CombatAuthoringNameItemV1"]["properties"]["candidates"]["minItems"] == 1
         assert request_context["user_preference"] == "整体协调，但每项意象不同。"
 
         endpoint = f"/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/name-proposals/{first['attempt_id']}"
@@ -1144,8 +1093,9 @@ def test_constellation_batch_names_follow_pending_and_saved_sources(tmp_path):
         first_parent_items = {item["id"]: item for item in after_names["numeric"]["constellations"]}
         assert first_parent_items["C1"]["name"] == "手写名称一"
         assert first_parent_items["C2"]["name"] == "手写名称二"
+        generated_c3_effect, _ = _authoring_c3_rule_values(include_r=False, skills=base["draft"]["skills"])
         for index in range(1, 7):
-            expected_effect = c3_effect if index == 3 else f"第二版机制{index}"
+            expected_effect = generated_c3_effect if index == 3 else f"第二版机制{index}"
             assert first_parent_items[f"C{index}"]["effect"] == expected_effect
         assert first_parent_items["C3"]["progression_modifiers"] == {
             "skill_level_bonus": 3,
@@ -1265,10 +1215,7 @@ def test_constellation_name_reviews_sync_only_matching_name_across_sources(tmp_p
         ],
         "rotations": [],
     }
-    pending_numeric["constellations"][2].update({
-        "effect": c3_effect,
-        "progression_modifiers": {"skill_level_bonus": 3, "skill_slots": c3_slots},
-    })
+    pending_numeric["constellations"][2]["effect"] = ""
     group_response = _name_response(
         "constellation_group", None, [f"C{index}" for index in range(1, 7)], "整组",
     )

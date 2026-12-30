@@ -14,7 +14,7 @@ from test_combat_designer_staged_generation import (
     _poll,
     _service,
 )
-from test_combat_optional_r import _r_response
+from test_combat_optional_r import _assert_authoring_draft_unchanged, _r_response
 from test_combat_skillkit_compact_generation import _base_kit, _concept_v2, _mechanics_v2, _numeric
 
 from character_intelligence.combat_skillkit_creative_ir import (
@@ -277,17 +277,6 @@ def _mode_conditioned_r_response():
     }
 
 
-def _assert_authoring_draft_unchanged(before, after):
-    """Ignore the linked run's read-only audit projection, which can advance."""
-    stable_before = {
-        key: value for key, value in before.items() if key != "linked_generation_run"
-    }
-    stable_after = {
-        key: value for key, value in after.items() if key != "linked_generation_run"
-    }
-    assert stable_after == stable_before
-
-
 def test_typed_intent_resolves_resource_and_state_ids_in_separate_namespaces():
     """A stable ID is valid only in its declared domain and typed reference slot."""
     concept = _concept_v2()
@@ -380,7 +369,7 @@ def test_r_correction_gets_resource_free_design_path_and_actual_field_values(tmp
         response = client.post(url + "/propose-skill", json={"slot": "r", "expected_revision": before["revision"]})
         assert response.status_code == 200, response.text
         assert response.json()["provider_call_count"] == 2
-        _assert_authoring_draft_unchanged(before, client.get(url).json())
+        _assert_authoring_draft_unchanged(before, client.get(url).json(), pending_attempt=response.json()["attempt_id"])
     text = json.dumps(provider.requests[-1], ensure_ascii=False)
     for key in ("field_repair_feedback", "actual_value", "resource_independent_allowed", "resource_spend", "condition_state_id", "R_ACTION_EVENT_REQUIRED"):
         assert key in text
@@ -416,7 +405,7 @@ def test_typed_r_state_lifecycle_repairs_compiles_saves_and_executes(tmp_path, l
         )
         assert response.status_code == 200, response.text
         assert response.json()["provider_call_count"] == 2
-        _assert_authoring_draft_unchanged(before, client.get(url).json())
+        _assert_authoring_draft_unchanged(before, client.get(url).json(), pending_attempt=response.json()["attempt_id"])
 
         repair_request = json.dumps(provider.requests[-1], ensure_ascii=False)
         for value in (
@@ -584,7 +573,7 @@ def test_typed_reactive_r_compiles_executes_is_reviewed_and_survives_save(tmp_pa
         )
         assert response.status_code == 200, response.text
         assert response.json()["provider_call_count"] == 2
-        _assert_authoring_draft_unchanged(before, client.get(url).json())
+        _assert_authoring_draft_unchanged(before, client.get(url).json(), pending_attempt=response.json()["attempt_id"])
 
         repair_request = json.dumps(provider.requests[-1], ensure_ascii=False)
         for value in (
@@ -1081,7 +1070,7 @@ def test_legal_r_proposal_compiles_and_executes_real_runtime(tmp_path, resource_
         before = client.get(url).json()
         response = client.post(url + "/propose-skill", json={"slot": "r", "expected_revision": before["revision"]})
         assert response.status_code == 200, response.text
-        _assert_authoring_draft_unchanged(before, client.get(url).json())
+        _assert_authoring_draft_unchanged(before, client.get(url).json(), pending_attempt=response.json()["attempt_id"])
         run = service._load_generation_run(run_id)
         accepted_ir = next(a["proposal_ir"]["skill"] for a in reversed(run.audits) if a.get("proposal_ir"))
         assert accepted_ir == CombatAuthoringSkillIRV1.model_validate(proposal).skill.model_dump(mode="json")
@@ -1258,7 +1247,7 @@ def test_r_consumes_only_a_stage_b_legal_cross_skill_state_in_generic_runtime(tm
         runtime_paths = request_payload.get("runtime_state_creation_paths", [])
         assert any(path.get("state_id") == "frost_line" and path.get("slot") == "support"
                    for path in runtime_paths), runtime_paths
-        _assert_authoring_draft_unchanged(before, client.get(url).json())
+        _assert_authoring_draft_unchanged(before, client.get(url).json(), pending_attempt=response.json()["attempt_id"])
         updated = copy.deepcopy(before["draft"])
         updated["skills"]["r"] = response.json()["skill"]
         updated["r_status"] = "DEFINED"

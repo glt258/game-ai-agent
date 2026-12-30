@@ -98,19 +98,23 @@ def test_official_skill_route_is_explicit_and_does_not_change_character_route() 
     )
 
 
-def test_retired_provider_environment_route_fails_closed_without_fallback() -> None:
-    with pytest.raises(ModelConfigurationError, match="Unsupported NPC_LLM_PROVIDER"):
-        resolve_provider_route(
-            "character_generation",
-            environment=_environment(
-                NPC_LLM_PROVIDER="opencode_go",
-                NPC_LLM_MODEL="deepseek-v4-flash",
-            ),
-        )
+def test_restored_opencode_go_environment_route_resolves_without_fallback() -> None:
+    """Restored 2026-12-14: the new inference gateway is a supported route."""
+
+    route = resolve_provider_route(
+        "character_generation",
+        environment=_environment(
+            NPC_LLM_PROVIDER="opencode_go",
+            NPC_LLM_MODEL="deepseek-v4.1-flash",
+        ),
+    )
+    assert route.provider_id == "opencode_go"
+    assert route.base_url == "https://opencode.ai/inference/go/openai/v1"
+    assert route.profile.default_headers.get("x-opencode-session")
 
 
 def test_official_route_is_restricted_to_approved_skill_model() -> None:
-    with pytest.raises(ModelConfigurationError, match="deepseek_official permits Flash"):
+    with pytest.raises(ModelConfigurationError, match="restricted to the approved"):
         resolve_provider_route(
             "character_generation",
             environment=_environment(
@@ -118,7 +122,7 @@ def test_official_route_is_restricted_to_approved_skill_model() -> None:
                 NPC_LLM_MODEL="deepseek-flash",
             ),
         )
-    with pytest.raises(ModelConfigurationError, match="deepseek_official permits Flash"):
+    with pytest.raises(ModelConfigurationError, match="restricted to the approved"):
         resolve_provider_route(
             "skill_generation",
             environment=_environment(
@@ -188,8 +192,8 @@ def test_saved_character_studio_route_ignores_stale_operation_and_environment_ro
     route = resolve_provider_route(
         "character_generation",
         environment=_environment(
-            NPC_LLM_PROVIDER="opencode_go",
-            NPC_LLM_MODEL="deepseek-v4-flash",
+            NPC_LLM_PROVIDER="openai",
+            NPC_LLM_MODEL="legacy-model",
             NPC_LLM_CHARACTER_GENERATION_PROVIDER="openai",
             NPC_LLM_CHARACTER_GENERATION_MODEL="legacy-operation-model",
             NPC_LLM_BASE_URL="https://legacy.example/v1",

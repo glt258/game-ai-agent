@@ -32,7 +32,7 @@ def test_canon_search_and_type_filter_use_backend_entity_type_metadata() -> None
     client = TestClient(create_app())
 
     search = client.get("/api/canon/entities", params={"q": "临洲市公共安全联席体系"})
-    assert [item["entity_id"] for item in search.json()["entities"]] == ["faction_005"]
+    assert [item["entity_id"] for item in search.json()["entities"]] == ["faction_005", "lore_053"]
 
     by_id = client.get("/api/canon/entities", params={"q": "faction_005"})
     assert [item["entity_id"] for item in by_id.json()["entities"]] == ["faction_005"]
@@ -100,6 +100,12 @@ def test_canon_character_and_story_details_keep_families_distinct() -> None:
     assert character.status_code == 200
     assert character.json()["entity_type"] == "character"
     assert character.json()["sections"]["character"]["display_name"] == "纪衡"
+    profile = character.json()["sections"]["character"]["profile"]
+    assert profile["name"]["display_name"] == "纪衡"
+    assert "personality" in profile
+    assert "gameplay" in profile
+    assert "sensitive_topics" not in character.text
+    assert len(character.json()["source_fingerprint"]) == 64
 
     story = client.get("/api/canon/entities/story_after_the_show_001")
     assert story.status_code == 200

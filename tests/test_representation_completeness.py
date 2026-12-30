@@ -1,7 +1,11 @@
 from __future__ import annotations
 
-from agents import CharacterDesignRequest, CharacterGenerationAudit, CharacterGenerationResult
-from agents import CharacterDraft
+from agents import (
+    CharacterDesignRequest,
+    CharacterDraft,
+    CharacterGenerationAudit,
+    CharacterGenerationResult,
+)
 from agents.evaluation import (
     EvaluationOutcome,
     EvaluationRunner,
@@ -35,8 +39,7 @@ def _subject(**overrides) -> EvaluationSubject:
         "status": "draft",
         "name": values["name"],
         "canonical_character_id": None,
-        "age": None,
-        "age_range": None,
+        "legal_age_status": "unknown",
         "gender": None,
         "faction_id": None,
         "occupation": "职业",

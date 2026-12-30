@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import threading
-import time
+from dataclasses import replace
 
 import pytest
 
@@ -22,6 +22,7 @@ from agents import (
     default_invocation_context,
     invocation_context,
 )
+from agents.reliability import generation_phase
 from web.errors import WebApplicationError
 from web.services.live_jobs import LiveJobRegistry
 
@@ -59,6 +60,32 @@ def test_operation_deadline_uses_monotonic_remaining_budget() -> None:
     assert deadline.expired()
 
 
+def test_character_v2_stage_timeline_fits_600_seconds_but_not_240() -> None:
+    stage_durations = (
+        ("search_and_selector", 122.0),
+        ("planner", 122.171),
+        ("generator", 30.0),
+    )
+
+    def elapsed_stages(budget: float) -> tuple[str, ...]:
+        now = [0.0]
+        deadline = OperationDeadline(budget, monotonic=lambda: now[0])
+        completed = []
+        for stage, duration in stage_durations:
+            now[0] += duration
+            if deadline.expired():
+                break
+            completed.append(stage)
+        return tuple(completed)
+
+    assert elapsed_stages(240.0) == ("search_and_selector",)
+    assert elapsed_stages(600.0) == (
+        "search_and_selector",
+        "planner",
+        "generator",
+    )
+
+
 def test_parent_invocation_context_owns_one_session_affinity_id():
     with default_invocation_context(budget_seconds=2.0):
         first = current_invocation_context().provider_session_id
@@ -79,6 +106,53 @@ def test_adapter_retries_transient_failure_with_bounded_attempts() -> None:
     _adapter(client, max_retries=1).generate(_prompt())
     assert len(client.calls) == 2
     assert client.calls[0]["timeout_seconds"] == 30.0
+
+
+@pytest.mark.parametrize(
+    ("attempt_timeout_cap", "deadline_seconds", "expected_timeout_seconds"),
+    (
+        (120.0, 240.0, 120.0),
+        (90.0, 240.0, 90.0),
+        (120.0, 60.0, 60.0),
+        (600.0, 600.0, 180.0),
+        (600.0, 50.0, 50.0),
+    ),
+)
+def test_prompt_timeout_is_not_truncated_to_legacy_30_seconds_and_respects_limits(
+    attempt_timeout_cap: float,
+    deadline_seconds: float,
+    expected_timeout_seconds: float,
+) -> None:
+    response = ProviderCompletion(
+        text=(
+            '{"segments":[{"segment_id":"1","kind":"non_factual",'
+            '"text":"这件事值得继续核实。","evidence_ids":[]}]}'
+        )
+    )
+    client = _Client([response])
+    deadline = OperationDeadline(deadline_seconds, monotonic=lambda: 0.0)
+    policy = InvocationPolicy(
+        max_attempts=1,
+        attempt_timeout_cap=attempt_timeout_cap,
+        operation_deadline_seconds=deadline_seconds,
+    )
+    prompt = replace(_prompt(), request_timeout_seconds=180.0)
+
+    with invocation_context(
+        deadline=deadline,
+        cancellation=CancellationToken(),
+        policy=policy,
+    ):
+        turn = _adapter(
+            client,
+            timeout_seconds=180.0,
+            max_retries=0,
+        ).generate(prompt)
+
+    assert client.calls[0]["timeout_seconds"] == expected_timeout_seconds
+    assert turn.invocation.attempts[0].effective_attempt_timeout_ms == pytest.approx(
+        expected_timeout_seconds * 1000.0
+    )
 
 
 def test_adapter_maps_non_retryable_provider_categories() -> None:
@@ -104,8 +178,9 @@ def test_adapter_does_not_call_provider_after_cancellation() -> None:
 
 def test_adapter_does_not_retry_after_expired_deadline() -> None:
     client = _Client([ProviderCompletion(text="unused")])
-    deadline = OperationDeadline(0.05)
-    time.sleep(0.1)
+    now = [10.0]
+    deadline = OperationDeadline(1, monotonic=lambda: now[0])
+    now[0] += 1
     with pytest.raises(ModelDeadlineExceededError):
         with invocation_context(
             deadline=deadline,
@@ -116,55 +191,75 @@ def test_adapter_does_not_retry_after_expired_deadline() -> None:
     assert client.calls == []
 
 
-def test_job_timeout_keeps_physical_capacity_until_worker_settles() -> None:
-    registry = LiveJobRegistry(max_workers=1, max_in_flight=1, timeout_seconds=0.02, ttl_seconds=1)
+def test_invalid_live_job_timeout_is_rejected_before_work() -> None:
+    registry = LiveJobRegistry(max_workers=1, max_in_flight=1)
+    started = threading.Event()
+    try:
+        with pytest.raises(WebApplicationError) as invalid:
+            registry.submit(
+                kind="skill_playground", provider="openai", model="m",
+                work=started.set, timeout_seconds=0.02,
+            )
+        assert invalid.value.code == "LIVE_JOB_TIMEOUT_INVALID"
+        assert invalid.value.status_code == 400
+        assert not started.is_set()
+    finally:
+        registry.shutdown()
+
+
+def _exercise_running_timeout(registry: LiveJobRegistry, *, late_error: bool) -> None:
+    """Keep the worker inside work() until the timeout and 429 have been observed."""
     started = threading.Event()
     release = threading.Event()
+    resumed = threading.Event()
 
     def work() -> str:
         started.set()
-        release.wait(1)
+        assert release.wait(10)
+        resumed.set()
+        if late_error:
+            raise RuntimeError("late provider detail")
         return "late-success"
 
     first = registry.submit(kind="skill_playground", provider="openai", model="m", work=work)
-    assert started.wait(1)
-    time.sleep(0.05)
-    assert registry.get(first.job_id).error is not None
-    with pytest.raises(WebApplicationError) as busy:
-        registry.submit(kind="skill_playground", provider="openai", model="m", work=lambda: "second")
-    assert busy.value.code == "LIVE_EXECUTION_BUSY"
-    release.set()
-    deadline = time.monotonic() + 1
-    while time.monotonic() < deadline:
-        try:
-            second = registry.submit(kind="skill_playground", provider="openai", model="m", work=lambda: "second")
-            assert second.status in {"PENDING", "RUNNING", "SUCCEEDED"}
-            break
-        except WebApplicationError:
-            time.sleep(0.01)
-    else:
-        raise AssertionError("physical worker capacity did not recover")
-    registry.shutdown()
+    try:
+        assert started.wait(5)
+        assert registry.get(first.job_id).status == "RUNNING"
+        registry._mark_timeout(first.job_id)
+        timed_out = registry.get(first.job_id)
+        assert timed_out.status == "FAILED"
+        assert timed_out.error is not None and timed_out.error.code == "BACKEND_REQUEST_TIMEOUT"
+        with pytest.raises(WebApplicationError) as busy:
+            registry.submit(kind="skill_playground", provider="openai", model="m", work=lambda: None)
+        assert busy.value.code == "LIVE_EXECUTION_BUSY"
+        assert busy.value.status_code == 429
+    finally:
+        release.set()
+    # A single-worker fence waits for the previous Future's callbacks as well as work().
+    registry._executor.submit(lambda: None).result(timeout=5)
+    assert resumed.is_set()
+    final = registry.get(first.job_id)
+    assert final.status == "FAILED" and final.result is None
+    assert final.error is not None and final.error.code == "BACKEND_REQUEST_TIMEOUT"
+    second = registry.submit(kind="skill_playground", provider="openai", model="m", work=lambda: "second")
+    registry._executor.submit(lambda: None).result(timeout=5)
+    assert registry.get(second.job_id).result == "second"
+
+
+def test_job_timeout_keeps_physical_capacity_until_worker_settles() -> None:
+    registry = LiveJobRegistry(max_workers=1, max_in_flight=1, timeout_seconds=1)
+    try:
+        _exercise_running_timeout(registry, late_error=False)
+    finally:
+        registry.shutdown()
 
 
 def test_late_failure_cannot_replace_timeout_and_shutdown_rejects_new_work() -> None:
-    registry = LiveJobRegistry(max_workers=1, max_in_flight=1, timeout_seconds=0.02, ttl_seconds=1)
-    release = threading.Event()
-
-    def work() -> None:
-        release.wait(1)
-        raise RuntimeError("late provider detail")
-
-    first = registry.submit(kind="skill_playground", provider="openai", model="m", work=work)
-    time.sleep(0.05)
-    timed_out = registry.get(first.job_id)
-    assert timed_out.status == "FAILED"
-    assert timed_out.error is not None and timed_out.error.code == "BACKEND_REQUEST_TIMEOUT"
-    release.set()
-    time.sleep(0.05)
-    final = registry.get(first.job_id)
-    assert final.error is not None and final.error.code == "BACKEND_REQUEST_TIMEOUT"
-    registry.shutdown()
+    registry = LiveJobRegistry(max_workers=1, max_in_flight=1, timeout_seconds=1)
+    try:
+        _exercise_running_timeout(registry, late_error=True)
+    finally:
+        registry.shutdown()
     with pytest.raises(WebApplicationError) as closed:
         registry.submit(kind="skill_playground", provider="openai", model="m", work=lambda: None)
     assert closed.value.code == "LIVE_EXECUTION_SHUTDOWN"
@@ -203,8 +298,28 @@ def test_timeout_progress_snapshot_freezes_and_suppresses_late_updates() -> None
         "current_provider_attempt_index": 1,
         "provider_attempts_started": 1,
         "logical_invocations_started": 0,
+        "current_generation_phase": None,
     }
     assert progress.snapshot() == frozen
+
+
+def test_generation_phase_is_visible_and_restored_in_live_progress() -> None:
+    deadline = OperationDeadline(5.0)
+    progress = LiveExecutionProgress(deadline=deadline)
+    policy = InvocationPolicy(max_attempts=1, attempt_timeout_cap=5.0)
+
+    with invocation_context(
+        deadline=deadline,
+        cancellation=CancellationToken(),
+        policy=policy,
+        progress=progress,
+    ):
+        with generation_phase("v2_generation"):
+            assert progress.snapshot().current_generation_phase == "v2_generation"
+            with generation_phase("planner"):
+                assert progress.snapshot().current_generation_phase == "planner"
+            assert progress.snapshot().current_generation_phase == "v2_generation"
+        assert progress.snapshot().current_generation_phase is None
 
 
 def test_registry_timeout_exposes_safe_progress_and_keeps_terminal_state() -> None:

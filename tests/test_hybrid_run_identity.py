@@ -32,7 +32,7 @@ def _identity() -> HybridExperimentIdentity:
         model_facing_contract_digest="8716a5770d4b1d12c92c546990b5274d7de4f95528cbd06445540a404efa806b",
         compiler_version="skillkit-compiler/0.1.0",
         canonical_schema_version="skill-kit-candidate/0.1.1",
-        provider="opencode_go",
+        provider="deepseek",
         model="deepseek-v4-pro",
         case_id="case_13",
         timeout_seconds=60,

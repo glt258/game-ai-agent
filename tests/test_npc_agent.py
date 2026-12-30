@@ -17,17 +17,16 @@ from agents import (
 )
 from knowledge import KnowledgeContext, KnowledgeResolver
 from story import StoryRuntime
-from synthetic_story_world import (
-    CASE_ID,
-    INCIDENT_ID,
-    STORY_ID,
-    build_synthetic_story_repository,
-)
+
+
+STORY_ID = "story_after_the_show_001"
+CASE_ID = "case_nanzhan_theater_anomaly_investigation_001"
+INCIDENT_ID = "incident_nanzhan_theater_reenactment_001"
 
 
 @pytest.fixture
 def story_setup():
-    runtime = StoryRuntime(build_synthetic_story_repository())
+    runtime = StoryRuntime()
     state = runtime.initial_state(STORY_ID)
     for transition_id in (
         "transition_accept_commission",
@@ -56,8 +55,8 @@ def test_npc_agent_can_answer_from_public_lore(agent, story_setup):
     _, response = _chat(
         agent, state, "char_launch_007", "公共安全联席体系公开是做什么的？"
     )
-    assert response.source_lore_ids == ("lore_023",)
-    assert "警务、消防、急救和大型活动安全" in response.text
+    assert response.source_lore_ids == ("lore_053",)
+    assert "警察、消防、急救" in response.text
     assert response.tool_calls[0].tool_name == "search_lore"
 
 

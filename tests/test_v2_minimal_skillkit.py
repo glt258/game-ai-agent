@@ -36,7 +36,7 @@ def _audit(outcome: str = "success") -> ModelInvocationAudit:
     return ModelInvocationAudit(
         session_id="minimal-skillkit-test",
         turn_number=1,
-        provider="opencode_go",
+        provider="deepseek",
         model="deepseek-v4-pro",
         outcome=outcome,
         latency_ms=12.0,

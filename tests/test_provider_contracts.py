@@ -221,9 +221,26 @@ def test_direct_deepseek_profile_keeps_tool_and_structured_output_contract():
     assert profile.provider_options == {"extra_body": {"thinking": {"type": "disabled"}}}
 
 
-def test_retired_opencode_go_route_is_not_registered():
-    with pytest.raises(ModelConfigurationError, match="Unsupported NPC_LLM_PROVIDER"):
-        resolve_provider_profile("opencode_go", "deepseek-v4-flash")
+def test_opencode_go_route_is_registered_with_its_required_session_header():
+    """Restored 2026-12-14 for the new inference gateway.
+
+    The gateway refuses to route a completion without `x-opencode-session`, so
+    the header is declared on the trusted profile instead of request options.
+    """
+
+    from agents.provider_profiles import (
+        OPENCODE_GO_BASE_URL,
+        OPENCODE_GO_PROVIDER_ID,
+        OPENCODE_GO_SESSION_HEADER,
+    )
+
+    profile = resolve_provider_profile(OPENCODE_GO_PROVIDER_ID, "deepseek-v4.1-flash")
+    assert profile.default_base_url == OPENCODE_GO_BASE_URL
+    assert profile.transport_family is TransportFamily.OPENAI_CHAT_COMPLETIONS
+    assert profile.default_headers.get(OPENCODE_GO_SESSION_HEADER)
+    # The header requirement must not leak into request options, which stay
+    # barred from injecting headers.
+    assert "extra_headers" not in dict(profile.provider_options)
 
 
 class ContractClient:
@@ -421,13 +438,35 @@ def test_capability_mismatch_fails_before_provider_call(
     assert client.requests == []
 
 
-def test_retired_opencode_go_cannot_be_reenabled_by_transport_override():
-    with pytest.raises(ModelConfigurationError, match="Unsupported NPC_LLM_PROVIDER"):
-        resolve_provider_profile(
-            "opencode_go",
-            "deepseek-v4-flash",
-            transport_override="chat_completions",
-        )
+def test_opencode_go_profile_headers_reach_the_client_construction(monkeypatch):
+    """A profile header must be applied without going through request options."""
+
+    import agents.openai_provider as provider_module
+    from agents.provider_profiles import (
+        OPENCODE_GO_PROVIDER_ID,
+        OPENCODE_GO_SESSION_HEADER,
+    )
+
+    profile = resolve_provider_profile(OPENCODE_GO_PROVIDER_ID, "deepseek-v4.1-flash")
+    captured: dict[str, Any] = {}
+
+    class _FakeOpenAI:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+    monkeypatch.setattr(provider_module.openai, "OpenAI", _FakeOpenAI)
+    provider_module.OpenAIChatClient(
+        api_key="placeholder-test-key",
+        base_url=profile.default_base_url,
+        provider=profile.logical_provider,
+        timeout_seconds=5,
+        request_options=dict(profile.provider_options),
+        default_headers=dict(profile.default_headers),
+    )
+
+    assert captured["default_headers"][OPENCODE_GO_SESSION_HEADER]
+    # request_options still cannot carry headers.
+    assert "extra_headers" not in captured
 
 
 @pytest.mark.parametrize("transport", ["responses", "messages"])

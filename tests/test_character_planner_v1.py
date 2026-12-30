@@ -24,6 +24,7 @@ from character_intelligence.intent import CharacterDesignIntent
 from character_intelligence.planner import (
     CharacterDesignPlan,
     CharacterPlannerV1Error,
+    build_character_planner_prompt,
     plan_character_v2,
     run_character_planner_v1,
 )
@@ -227,6 +228,13 @@ def test_planner_prompt_keeps_name_identity_and_cultural_evidence_separate() -> 
     assert "versioned `naming_proposal_v2` contract" in prompt
     assert "Do not output `candidate_id`" in prompt
     assert "do not repeat the candidate's name or ID" in prompt
+    assert "positive in-world facts" in prompt
+    assert "避免看成XX制服" in prompt
+    assert "bureaucracy" in prompt
+    assert "标记矛·预判匣" in prompt
+    assert "generic battlefield" in prompt
+    assert "pre-existing wall" in prompt
+    assert "one strong visual memory anchor" in prompt
     schema_marker = "Authoritative JSON Schema for character_naming only:\n"
     assert json.loads(prompt.split(schema_marker, 1)[1]) == naming_proposal_v2_schema()
 
@@ -343,7 +351,10 @@ def test_gaps_stay_visible_and_product_acceptance_story_claims_cannot_be_added()
     assert result.plan.product_roster_positioning.roster_role is None
     assert all(f"CONTEXT_GAP:{gap.code.value}" in result.plan.warnings for gap in gaps)
     assert set(result.diagnostics.gap_codes) == {gap.code.value for gap in gaps}
-    serialized_prompt = json.dumps(model.prompts[0].authoring_payload, ensure_ascii=False)
+    serialized_prompt = json.dumps(
+        LiveLLMAdapter._provider_messages(model.prompts[0]),
+        ensure_ascii=False,
+    )
     assert "PRODUCT_POSITIONING_UNAVAILABLE" in serialized_prompt
     assert "ACCEPTANCE_STATE_UNKNOWN" in serialized_prompt
 
@@ -362,6 +373,39 @@ def test_focused_planner_fixtures_produce_a_proposed_plan(case_output: dict) -> 
     result, _ = _run(case_output)
     assert result.plan.status is CharacterDesignPlanV2Status.PROPOSED
     assert result.diagnostics.structured_parse_succeeded is True
+
+
+def test_planner_prompt_includes_section_field_types_and_omits_empty_optional_fields() -> None:
+    context = _context()
+    prompt = build_character_planner_prompt(context)
+    assert "Do not restate the input, Canon evidence, GAP details, or facts already covered in another field." in prompt.system_contract
+    messages = LiveLLMAdapter._provider_messages(prompt)
+    user_payload = json.loads(str(messages[1]["content"]))
+    section_types = user_payload["section_field_types"]
+    assert section_types["character_core"]["core_desire"] == "non-empty string"
+    assert section_types["gameplay_identity"]["resource_model"] == "array of non-empty strings"
+    assert section_types["risks"]["roster_overlap_risks"] == "array of non-empty strings"
+
+    result, _ = _run(
+        {
+            "character_core": {
+                "core_desire": "Keep patrol protocols grounded.",
+                "false_belief": "",
+            },
+            "gameplay_identity": {
+                "gameplay_fantasy": "Anchor frontline breaks.",
+                "resource_model": [],
+            },
+            "risks": {
+                "roster_overlap_risks": [],
+            },
+        },
+        context=context,
+    )
+    assert result.plan.character_core.core_desire == "Keep patrol protocols grounded."
+    assert result.plan.character_core.false_belief is None
+    assert result.plan.gameplay_identity.resource_model == ()
+    assert result.plan.risks.roster_overlap_risks == ()
 
 
 @pytest.mark.parametrize(

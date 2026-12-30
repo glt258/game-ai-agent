@@ -254,3 +254,91 @@ def test_legacy_enemy_target_preserves_the_explicit_resource_reference():
     resource = next(obj for obj in catalog.objects if obj.get("type") == "resource" and obj.get("resource_id") == "charge")
     assert resource["relations"][0]["skill_slot"] == "e"
     assert resource["relations"][0]["operation"] == "resource_gain"
+
+
+def test_all_available_spend_has_no_false_compiler_mismatch_and_still_checks_slot_auth():
+    draft = _draft()
+    spend = {
+        "kind": "resource_spend",
+        "machine_event": "on_use",
+        "trigger_text": "消耗全部可用电荷",
+        "target": "self",
+        "reference_id": "charge",
+        "spend_policy": "ALL_AVAILABLE",
+        "receipt_ref": "e_spend_receipt",
+    }
+    mechanic = SkillMechanicIRV2.model_validate({
+        **draft.skills["e"].typed_mechanic.model_dump(mode="json"),
+        "actions": [typed_damage("放电伤害"), spend],
+    })
+    _replace_skill(draft, "e", mechanic)
+
+    catalog = build_authoring_numeric_catalog(draft)
+    assert not any(gap["rule_code"] == "TYPED_NUMERIC_TARGET_COMPILER_MISMATCH" for gap in catalog.gaps)
+    resource = next(obj for obj in catalog.objects if obj.get("type") == "resource" and obj.get("resource_id") == "charge")
+    assert any(rel["operation"] == "resource_spend" and rel["skill_slot"] == "e" for rel in resource["relations"])
+
+    draft.core_concept["resources"][0]["spent_by_slots"] = ["q"]
+    unauthorized = build_authoring_numeric_catalog(draft)
+    assert any(gap["rule_code"] == "RESOURCE_DIRECTION_CONFLICT" for gap in unauthorized.gaps)
+
+
+def test_action_runtime_gap_stays_in_runtime_gaps_but_does_not_block_static_finalization():
+    from web.services.combat_designer import _authoring_finalization_issues, _authoring_runtime_gaps
+
+    draft = _draft()
+    unmapped_damage = {
+        "kind": "damage",
+        "machine_event": None,
+        "trigger_text": "尾段收招伤害",
+        "target": "enemy",
+        "unit": "percent_atk",
+        "detail": "尚无独立 Runtime 事件",
+    }
+    mechanic = SkillMechanicIRV2.model_validate({
+        **draft.skills["e"].typed_mechanic.model_dump(mode="json"),
+        "actions": [unmapped_damage],
+    })
+    _replace_skill(draft, "e", mechanic)
+
+    catalog = build_authoring_numeric_catalog(draft)
+    assert any(gap["rule_code"] == "ACTION_RUNTIME_GAP" for gap in catalog.gaps)
+    runtime_gaps = _authoring_runtime_gaps(draft)
+    assert any(gap["rule_code"] == "ACTION_RUNTIME_EVENT_GAP" for gap in runtime_gaps)
+
+    finalization_issues = _authoring_finalization_issues(draft, reference_catalog=catalog)
+    assert not any(
+        "尚未映射到可执行 Runtime 事件" in issue["message"]
+        for issue in finalization_issues
+    )
+
+
+def test_receipt_bound_spend_without_program_reports_exact_skill_and_action():
+    from web.services.combat_designer import _authoring_finalization_issues
+
+    draft = _draft()
+    for slot in ("basic_attack", "passive", "q", "support"):
+        _replace_skill(draft, slot, typed_skill(slot, [typed_damage(f"{slot}伤害")]))
+    spend = {
+        "kind": "resource_spend",
+        "machine_event": "on_use",
+        "trigger_text": "施放时清空残存电荷",
+        "target": "self",
+        "reference_id": "charge",
+        "spend_policy": "ALL_AVAILABLE",
+        "receipt_ref": "e_spend_receipt",
+    }
+    mechanic = SkillMechanicIRV2.model_validate({
+        **draft.skills["e"].typed_mechanic.model_dump(mode="json"),
+        "actions": [typed_damage("放电伤害"), spend],
+    })
+    _replace_skill(draft, "e", mechanic)
+
+    catalog = build_authoring_numeric_catalog(draft)
+    issues = _authoring_finalization_issues(draft, reference_catalog=catalog)
+    contract_issues = [item for item in issues if item["rule_code"] == "TYPED_MECHANIC_CONTRACT_INVALID"]
+    assert len(contract_issues) == 1
+    assert contract_issues[0]["field_path"] == "skills.e.mechanic_ir.main.actions[1]"
+    assert "e_spend_receipt" in contract_issues[0]["message"]
+    assert "ALL_AVAILABLE" in contract_issues[0]["message"]
+    assert "施放时清空残存电荷" in contract_issues[0]["message"]

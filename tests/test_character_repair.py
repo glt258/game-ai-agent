@@ -85,7 +85,7 @@ def test_bad_draft_repairs_to_pass_without_rewriting_its_known_minor_status():
 def test_repair_is_one_attempt_and_regression_keeps_original():
     draft, _request, model, result = _repair("shenzhao", mode="regression")
     assert model.call_count == 1
-    assert result.status == RepairResultStatus.REPAIR_SCOPE_VIOLATION
+    assert result.status == RepairResultStatus.REPAIR_HARD_CONSTRAINT_VIOLATION
     assert result.recommended_draft == draft
     assert result.repaired_draft is not None
     assert "legal_age_status" in result.changed_fields

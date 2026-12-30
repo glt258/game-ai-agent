@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from web.app import create_app
 from web.services.llm_provider_settings import (
+    SETTINGS_SCHEMA_VERSION,
     LLMProviderSettingsError,
     LLMProviderSettingsService,
     LocalLLMProviderSettingsStore,
@@ -108,7 +109,7 @@ def test_saved_key_is_encrypted_with_provider_and_normalized_origin_binding(tmp_
     assert stored.credential_origin == "https://api.example.com:443"
     assert service.store.decrypt_api_key(stored) == FAKE_KEY
     assert FAKE_KEY not in persisted
-    assert json.loads(persisted)["schema_version"] == 2
+    assert json.loads(persisted)["schema_version"] == SETTINGS_SCHEMA_VERSION
 
 
 @pytest.mark.parametrize(

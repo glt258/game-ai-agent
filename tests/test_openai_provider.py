@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
 import httpx
@@ -11,7 +13,7 @@ from agents import (
     OpenAIChatClient,
     ProviderClientError,
     ResponseMode,
-    default_invocation_context,
+    openai_provider,
 )
 
 
@@ -27,6 +29,72 @@ class FakeCompletions:
         if isinstance(self.response, BaseException):
             raise self.response
         return self.response
+
+
+class FakeRawCompletions(FakeCompletions):
+    @property
+    def with_raw_response(self):
+        return self
+
+    def create(self, **request):
+        self.request = request
+        self.requests.append(request)
+        if isinstance(self.response, BaseException):
+            raise self.response
+        return SimpleNamespace(status_code=200, parse=lambda: self.response)
+
+
+def test_openai_sdk_transport_retries_are_disabled(monkeypatch):
+    captured = {}
+
+    def fake_openai(**options):
+        captured.update(options)
+        return SimpleNamespace()
+
+    monkeypatch.setattr(openai_provider.openai, "OpenAI", fake_openai)
+    OpenAIChatClient(api_key="test-only-key", provider="deepseek")
+
+    assert captured["max_retries"] == 0
+    assert captured["http_client"].follow_redirects is False
+    captured["http_client"].close()
+
+
+def test_openai_sdk_redirect_does_not_create_an_untracked_transport_send():
+    received_paths: list[str] = []
+
+    class RedirectHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            received_paths.append(self.path)
+            self.send_response(307)
+            self.send_header("Location", "/redirected")
+            self.end_headers()
+
+        def log_message(self, _format, *_args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    client = OpenAIChatClient(
+        api_key="test-only-key",
+        provider="deepseek",
+        base_url=f"http://127.0.0.1:{server.server_port}/v1",
+        timeout_seconds=2,
+    )
+    try:
+        with pytest.raises(ProviderClientError):
+            client.complete(
+                model="deepseek-flash",
+                messages=[{"role": "user", "content": "offline redirect test"}],
+                tools=[],
+                timeout_seconds=2,
+            )
+        assert received_paths == ["/v1/chat/completions"]
+    finally:
+        client._client.close()
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=2)
 
 
 def test_openai_client_maps_chat_completion_without_sdk_leaking_upward():
@@ -85,6 +153,8 @@ def test_openai_client_maps_chat_completion_without_sdk_leaking_upward():
     assert result.tool_calls[0].arguments == '{"query":"公开资料"}'
     assert result.finish_reason == "tool_calls"
     assert result.usage is not None and result.usage.total_tokens == 14
+    assert result.usage.cached_input_tokens is None
+    assert result.usage.cache_miss_input_tokens is None
     assert result.request_id == "req_sdk"
     assert completions.request == {
         "model": "configured-model",
@@ -92,6 +162,128 @@ def test_openai_client_maps_chat_completion_without_sdk_leaking_upward():
         "timeout": 12,
         "tools": tools,
     }
+
+
+def test_openai_client_extracts_deepseek_prompt_cache_usage() -> None:
+    sdk_response = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                finish_reason="stop",
+                message=SimpleNamespace(content='{"ok":true}', tool_calls=None),
+            )
+        ],
+        usage=SimpleNamespace(
+            prompt_tokens=100,
+            completion_tokens=8,
+            total_tokens=108,
+            prompt_cache_hit_tokens=72,
+            prompt_cache_miss_tokens=28,
+            prompt_tokens_details=SimpleNamespace(cached_tokens=70),
+        ),
+        _request_id="req_cache_usage",
+    )
+    client = OpenAIChatClient(
+        api_key="placeholder-test-key",
+        sdk_client=SimpleNamespace(
+            chat=SimpleNamespace(completions=FakeCompletions(sdk_response))
+        ),
+    )
+
+    result = client.complete(
+        model="deepseek-chat",
+        messages=[{"role": "user", "content": "fixture"}],
+        tools=[],
+        timeout_seconds=30,
+    )
+
+    assert result.usage is not None
+    assert result.usage.cached_input_tokens == 72
+    assert result.usage.cache_miss_input_tokens == 28
+
+    fallback_response = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                finish_reason="stop",
+                message=SimpleNamespace(content='{"ok":true}', tool_calls=None),
+            )
+        ],
+        usage=SimpleNamespace(
+            prompt_tokens=100,
+            completion_tokens=8,
+            total_tokens=108,
+            prompt_tokens_details=SimpleNamespace(cached_tokens=64),
+        ),
+        _request_id="req_cache_details",
+    )
+    fallback_client = OpenAIChatClient(
+        api_key="placeholder-test-key",
+        sdk_client=SimpleNamespace(
+            chat=SimpleNamespace(completions=FakeCompletions(fallback_response))
+        ),
+    )
+
+    fallback_result = fallback_client.complete(
+        model="deepseek-chat",
+        messages=[{"role": "user", "content": "fixture"}],
+        tools=[],
+        timeout_seconds=30,
+    )
+
+    assert fallback_result.usage is not None
+    assert fallback_result.usage.cached_input_tokens == 64
+    assert fallback_result.usage.cache_miss_input_tokens is None
+
+
+def test_openai_client_records_actual_http_status_from_sdk_raw_response():
+    completion = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                finish_reason="stop",
+                message=SimpleNamespace(content='{"ok":true}', tool_calls=None),
+            )
+        ],
+        usage=SimpleNamespace(prompt_tokens=11, completion_tokens=3, total_tokens=14),
+        _request_id="ds-req-http-status",
+    )
+    completions = FakeRawCompletions(completion)
+    client = OpenAIChatClient(
+        api_key="placeholder-test-key",
+        sdk_client=SimpleNamespace(
+            chat=SimpleNamespace(completions=completions)
+        ),
+    )
+
+    result = client.complete(
+        model="deepseek-flash",
+        messages=[{"role": "user", "content": "safe fixture"}],
+        tools=[],
+        timeout_seconds=30,
+    )
+
+    assert result.http_status == 200
+    assert result.request_id == "ds-req-http-status"
+
+
+def test_openai_client_keeps_http_status_for_malformed_success_envelope():
+    completion = SimpleNamespace(_request_id="ds-req-envelope-safe")
+    client = OpenAIChatClient(
+        api_key="placeholder-test-key",
+        sdk_client=SimpleNamespace(
+            chat=SimpleNamespace(completions=FakeRawCompletions(completion))
+        ),
+    )
+
+    with pytest.raises(ProviderClientError) as captured:
+        client.complete(
+            model="deepseek-flash",
+            messages=[{"role": "user", "content": "safe fixture"}],
+            tools=[],
+            timeout_seconds=30,
+        )
+
+    assert captured.value.kind == "malformed_response"
+    assert captured.value.status_code == 200
+    assert captured.value.provider_request_id == "ds-req-envelope-safe"
 
 
 def test_openai_client_omits_tools_when_runtime_allows_none():
@@ -150,6 +342,35 @@ def test_openai_client_translates_structured_json_intent_to_official_json_mode()
     )
 
     assert completions.request["response_format"] == {"type": "json_object"}
+
+
+def test_openai_client_maps_bounded_stage_output_limit_to_chat_completion_parameter():
+    sdk_response = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                finish_reason="stop",
+                message=SimpleNamespace(content='{"ok":true}', tool_calls=None),
+            )
+        ],
+        usage=None,
+        _request_id=None,
+    )
+    completions = FakeCompletions(sdk_response)
+    client = OpenAIChatClient(
+        api_key="placeholder-test-key",
+        sdk_client=SimpleNamespace(chat=SimpleNamespace(completions=completions)),
+    )
+
+    client.complete(
+        model="deepseek-flash",
+        messages=[{"role": "user", "content": "bounded stage fixture"}],
+        tools=[],
+        timeout_seconds=30,
+        max_output_tokens=6144,
+    )
+
+    assert completions.request["max_tokens"] == 6144
+    assert "max_output_tokens" not in completions.request
 
 
 def test_openai_client_translates_negotiated_strict_json_schema():
@@ -341,7 +562,7 @@ def test_deepseek_compatible_request_disables_thinking_only_via_extra_body():
     assert client.base_url == "https://api.deepseek.com"
 
 
-def test_thinking_option_is_encoded_in_extra_body_without_overwriting_other_options():
+def test_deepseek_thinking_option_merges_with_other_request_options():
     sdk_response = SimpleNamespace(
         choices=[
             SimpleNamespace(
@@ -360,15 +581,14 @@ def test_thinking_option_is_encoded_in_extra_body_without_overwriting_other_opti
         sdk_client=SimpleNamespace(chat=SimpleNamespace(completions=completions)),
     )
 
-    with default_invocation_context(budget_seconds=30.0):
-        client.complete(
-            model="deepseek-v4-flash",
-            messages=[{"role": "system", "content": "Retrieve evidence."}],
-            tools=[{"type": "function", "function": {"name": "search"}}],
-            timeout_seconds=20,
-            tool_choice="required",
-            thinking="disabled",
-        )
+    client.complete(
+        model="deepseek-flash",
+        messages=[{"role": "system", "content": "Retrieve evidence."}],
+        tools=[{"type": "function", "function": {"name": "search"}}],
+        timeout_seconds=20,
+        tool_choice="required",
+        thinking="disabled",
+    )
 
     assert completions.request["tool_choice"] == "required"
     assert completions.request["extra_body"] == {
@@ -419,108 +639,26 @@ def test_provider_request_options_cannot_override_core_fields():
         )
 
 
-def test_supported_provider_keeps_legacy_session_headers_out_of_context_requests():
-    sdk_response = SimpleNamespace(
-        choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="ok", tool_calls=None))],
-        usage=None,
-        _request_id=None,
-    )
-    completions = FakeCompletions(sdk_response)
-    client = OpenAIChatClient(
-        api_key="placeholder-test-key",
-        provider="deepseek",
-        sdk_client=SimpleNamespace(chat=SimpleNamespace(completions=completions)),
-    )
-
-    with default_invocation_context(budget_seconds=30.0):
-        client.complete(
-            model="deepseek-v4-flash",
-            messages=[{"role": "user", "content": "hello"}],
-            tools=[],
-            timeout_seconds=10,
+def test_direct_provider_needs_no_gateway_session_context():
+    completions = FakeCompletions(
+        SimpleNamespace(
+            choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="ok", tool_calls=None))],
+            usage=None,
+            _request_id=None,
         )
-
-    assert "extra_headers" not in completions.request
-
-
-def test_invocation_contexts_do_not_add_legacy_session_state_to_requests():
-    sdk_response = SimpleNamespace(
-        choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="ok", tool_calls=None))],
-        usage=None,
-        _request_id=None,
     )
-    completions = FakeCompletions(sdk_response)
     client = OpenAIChatClient(
         api_key="placeholder-test-key",
         provider="deepseek",
         sdk_client=SimpleNamespace(chat=SimpleNamespace(completions=completions)),
     )
 
-    with default_invocation_context(budget_seconds=30.0):
-        for _ in range(2):
-            client.complete(
-                model="deepseek-v4-flash",
-                messages=[{"role": "user", "content": "hello"}],
-                tools=[],
-                timeout_seconds=10,
-            )
-    with default_invocation_context(budget_seconds=30.0):
-        client.complete(
-            model="deepseek-v4-flash",
-            messages=[{"role": "user", "content": "hello"}],
-            tools=[],
-            timeout_seconds=10,
-        )
-
-    assert len(completions.requests) == 3
-    assert all("extra_headers" not in request for request in completions.requests)
-
-
-def test_supported_provider_does_not_require_invocation_context_for_transport():
-    sdk_response = SimpleNamespace(
-        choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="ok", tool_calls=None))],
-        usage=None,
-        _request_id=None,
-    )
-    completions = FakeCompletions(sdk_response)
-    client = OpenAIChatClient(
-        api_key="placeholder-test-key",
-        provider="deepseek",
-        sdk_client=SimpleNamespace(chat=SimpleNamespace(completions=completions)),
-    )
-
-    result = client.complete(
-        model="deepseek-v4-flash",
+    client.complete(
+        model="deepseek-flash",
         messages=[{"role": "user", "content": "hello"}],
         tools=[],
         timeout_seconds=10,
     )
-
-    assert result.text == "ok"
-    assert len(completions.requests) == 1
-    assert "extra_headers" not in completions.request
-
-
-def test_non_opencode_provider_omits_opencode_session_header():
-    sdk_response = SimpleNamespace(
-        choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="ok", tool_calls=None))],
-        usage=None,
-        _request_id=None,
-    )
-    completions = FakeCompletions(sdk_response)
-    client = OpenAIChatClient(
-        api_key="placeholder-test-key",
-        provider="deepseek",
-        sdk_client=SimpleNamespace(chat=SimpleNamespace(completions=completions)),
-    )
-
-    with default_invocation_context(budget_seconds=30.0):
-        client.complete(
-            model="deepseek-chat",
-            messages=[{"role": "user", "content": "hello"}],
-            tools=[],
-            timeout_seconds=10,
-        )
 
     assert "extra_headers" not in completions.request
 
@@ -529,7 +667,7 @@ def test_provider_request_options_cannot_inject_headers():
     with pytest.raises(ValueError, match="core request fields"):
         OpenAIChatClient(
             api_key="placeholder-test-key",
-            request_options={"extra_headers": {"x-opencode-session": "unsafe"}},
+            request_options={"extra_headers": {"x-custom-session": "unsafe"}},
             sdk_client=SimpleNamespace(),
         )
 

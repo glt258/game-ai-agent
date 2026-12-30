@@ -4,34 +4,52 @@ import json
 import os
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from combat_typed_fixtures import bound_draft, typed_damage, typed_skill
 from fastapi.testclient import TestClient
-from test_combat_authoring_names import (
-    _authoring_response,
-    _clone_completed_run_as_legacy_full,
-    _start_authoring,
-    _url,
-)
+from test_combat_authoring_names import _authoring_response, _start_authoring, _url
 from test_combat_designer_staged_generation import FakeProvider, _service
-from test_combat_skillkit_compact_generation import _concept_v2
+from test_combat_skillkit_compact_generation import _concept_v2, _mechanics_v2
 
 from character_intelligence.combat_mechanic_decisions import (
+    active_decision_rules,
     apply_decision,
     bind_accepted_sources,
     build_decision_candidates,
+    decision_resolution_status,
+    decision_target_resolution,
+    reconcile_applied_decisions,
 )
 from character_intelligence.combat_numeric_references import build_authoring_numeric_catalog
 from character_intelligence.combat_skillkit_creative_ir import (
+    CombatAuthoringDraftV1,
     CombatAuthoringNumericIRV1,
     bind_authoring_skill_mechanic,
+    build_numeric_targets,
     expand_authoring_numeric_curve,
     numeric_action_target_id,
 )
 from combat_semantics.mechanic_ir import MechanicProgramProposalV1
 from persistence import PersistenceUnitOfWork
 from web.app import create_app
+from web.errors import WebApplicationError
+from web.services import combat_designer as combat_designer_service_module
+from web.services.combat_designer import (
+    _authoring_finalization_issues,
+    _authoring_numeric_audit_history,
+)
+from web.services.combat_v6_candidate_review import (
+    _validate_partial_numeric_merge as _v6_validate_partial_numeric_merge,
+)
+from web.services.combat_v6_candidate_review import (
+    decision_numeric_issue_context,
+)
+from web.services.combat_v6_candidate_review import (
+    merge_v6_candidate_selection as _merge_v6_candidate_selection,
+)
 
 
 def decision_fixture():
@@ -205,6 +223,488 @@ def test_accepted_rules_cannot_validate_a_later_changed_source_with_an_old_finge
     _, errors = build_authoring_numeric_catalog(changed, audits).resolve(bound)
     assert errors
     assert bound.values[0].target_fingerprint == old_fingerprint
+
+
+def _accepted_decision(draft, decision_id):
+    candidate = next(
+        item for item in build_decision_candidates(draft, draft.numeric, {})
+        if item["id"] == decision_id
+    )
+    applied = apply_decision(draft, candidate)
+    accepted = {
+        "status": "APPLIED",
+        "applied_revision": 17,
+        "rules": bind_accepted_sources(applied, candidate),
+    }
+    return applied, accepted
+
+
+def test_audit_decision_recovers_missing_key_even_when_draft_has_other_decisions():
+    draft, _ = decision_fixture()
+    draft, accepted = _accepted_decision(draft, "3A")
+    draft.approved_mechanic_decisions = {
+        "historical_state_source:0": {"status": "APPLIED", "rules": []},
+    }
+    before = draft.model_dump(mode="json")
+    audits = [{"attempt_id": "approved-3a", "mechanic_decisions": {"3A": accepted}}]
+
+    rules = active_decision_rules(draft, audits)
+
+    assert any(
+        rule["target_id"] == "constellation_c5_layer"
+        and rule["recovered_from_attempt_id"] == "approved-3a"
+        for rule in rules
+    )
+    assert draft.model_dump(mode="json") == before
+    assert decision_resolution_status(draft, audits, "constellation_c5_layer") == "SOURCE_MATCHES_TARGET_UNAVAILABLE"
+
+
+def test_explicit_draft_decision_wins_over_applied_history_and_rejected_history_is_not_recovered():
+    draft, _ = decision_fixture()
+    draft, accepted = _accepted_decision(draft, "3A")
+    draft.approved_mechanic_decisions = {"3A": {"status": "REJECTED", "rules": []}}
+    older = {"attempt_id": "old-applied", "mechanic_decisions": {"3A": accepted}}
+
+    assert active_decision_rules(draft, [older]) == []
+    assert decision_resolution_status(draft, [older], "constellation_c5_layer") == "REJECTED"
+
+    draft.approved_mechanic_decisions = {}
+    latest_rejection = {
+        "attempt_id": "later-rejected",
+        "mechanic_decisions": {"3A": {"status": "REJECTED", "rules": accepted["rules"]}},
+    }
+    assert active_decision_rules(draft, [older, latest_rejection]) == []
+
+
+def test_audit_rule_fingerprint_mismatch_or_missing_source_path_never_recovers():
+    draft, _ = decision_fixture()
+    draft, accepted = _accepted_decision(draft, "3A")
+    changed = copy.deepcopy(draft)
+    changed.numeric.constellations[4].effect += " C5 效果已修改。"
+    audit = {"attempt_id": "old-3a", "mechanic_decisions": {"3A": accepted}}
+    assert active_decision_rules(changed, [audit]) == []
+    assert decision_resolution_status(changed, [audit], "constellation_c5_layer") == "SOURCE_MISMATCH"
+
+    missing_path = copy.deepcopy(accepted)
+    missing_path["rules"][0]["sources"] = [{
+        "path": ["numeric", "constellations", 99, "effect"],
+        "fingerprint": "not-a-real-source",
+    }]
+    missing_audit = {"attempt_id": "bad-source", "mechanic_decisions": {"3A": missing_path}}
+    assert active_decision_rules(draft, [missing_audit]) == []
+    assert decision_resolution_status(draft, [missing_audit], "constellation_c5_layer") == "SOURCE_MISSING"
+
+
+def test_decision_target_diagnostic_uses_rule_metadata_for_non_c5_targets():
+    draft, _ = decision_fixture()
+    draft, accepted = _accepted_decision(draft, "3A")
+    target_id = "constellation_c2_e_bonus"
+    rule = copy.deepcopy(accepted["rules"][0])
+    rule.update({
+        "target_id": target_id,
+        "constellation_id": "C2",
+        "skill_slot": "e",
+        "field_path": "numeric.constellations.C2.effect",
+    })
+    accepted["rules"] = [rule]
+    draft.approved_mechanic_decisions = {}
+    audit = {"attempt_id": "reviewed-c2", "mechanic_decisions": {"3A": accepted}}
+    changed = copy.deepcopy(draft)
+    changed.numeric.constellations[4].effect += " 隔离测试：来源发生变化。"
+
+    resolution = decision_target_resolution(changed, [audit], target_id)
+    diagnostic = decision_numeric_issue_context(
+        changed,
+        [audit],
+        {"target_id": target_id, "source_path": "numeric.constellations.C2.effect"},
+        parameter_label="二命 E 额外倍率",
+    )
+
+    assert diagnostic is not None
+    assert diagnostic["decision_constellation_id"] == "C2"
+    assert diagnostic["decision_skill_slot"] == "e"
+    assert diagnostic["decision_status"] == resolution["status"]
+    message = diagnostic["message"]
+    assert resolution["decision_id"] == "3A"
+    assert resolution["status"] == "SOURCE_MISMATCH"
+    assert "C2 命座" in message
+    assert "二命 E 额外倍率" in message
+    assert "来源指纹与当前机制文本不一致" in message
+    assert "C5" not in message
+    assert "constellation_c2_e_bonus" not in message
+
+
+def test_full_replacement_marks_changed_applied_decisions_superseded_but_keeps_matching_rules():
+    draft, _ = decision_fixture()
+    draft, applied = _accepted_decision(draft, "3A")
+    draft.approved_mechanic_decisions = {"3A": applied}
+    unchanged, invalidated = reconcile_applied_decisions(draft)
+    assert unchanged["3A"]["status"] == "APPLIED"
+    assert invalidated == []
+
+    changed = copy.deepcopy(draft)
+    changed.numeric.constellations[4].effect += " 全量候选替换了 C5 效果。"
+    superseded, invalidated = reconcile_applied_decisions(changed)
+    changed.approved_mechanic_decisions = superseded
+    assert superseded["3A"]["status"] == "SUPERSEDED"
+    assert invalidated[0]["target_id"] == "constellation_c5_layer"
+    assert active_decision_rules(changed, [{"mechanic_decisions": {"3A": applied}}]) == []
+
+
+def test_full_v6_merge_preserves_matching_decisions_and_supersedes_changed_sources():
+    current, _ = decision_fixture()
+    current, applied = _accepted_decision(current, "3A")
+    rejected = {"status": "REJECTED", "rules": []}
+    current.approved_mechanic_decisions = {"3A": applied, "5A": rejected}
+    record = SimpleNamespace(payload=current.model_dump(mode="json"))
+    run = SimpleNamespace(run_id="full-v6-acceptance")
+
+    def full_plan(candidate):
+        return {
+            "selection": {
+                "mode": "FULL",
+                "skill_slots": list(candidate.skills),
+                "include_core_concept": True,
+                "include_states": True,
+            },
+            "_selected_numeric_values": [
+                item.model_dump(mode="json") for item in candidate.numeric.values
+            ],
+            "_selected_constellations": [
+                item.model_dump(mode="json") for item in candidate.numeric.constellations
+            ],
+        }
+
+    unchanged_plan = full_plan(current.model_copy(deep=True))
+    unchanged = _merge_v6_candidate_selection(
+        record,
+        current.model_copy(deep=True),
+        unchanged_plan,
+        run,
+    )
+    assert unchanged.approved_mechanic_decisions["3A"]["status"] == "APPLIED"
+    assert unchanged.approved_mechanic_decisions["5A"] == rejected
+    assert unchanged_plan["_invalidated_mechanic_decisions"] == []
+
+    changed_candidate = current.model_copy(deep=True)
+    changed_candidate.numeric.constellations[4].effect += " 完整候选修改了 C5 规则。"
+    changed_plan = full_plan(changed_candidate)
+    changed = _merge_v6_candidate_selection(
+        record,
+        changed_candidate,
+        changed_plan,
+        run,
+    )
+    assert changed.approved_mechanic_decisions["3A"]["status"] == "SUPERSEDED"
+    assert changed.approved_mechanic_decisions["3A"]["rules"] == []
+    assert changed.approved_mechanic_decisions["5A"] == rejected
+    assert changed_plan["_invalidated_mechanic_decisions"][0]["target_id"] == "constellation_c5_layer"
+    assert active_decision_rules(changed, [{"mechanic_decisions": {"3A": applied}}]) == []
+
+
+def _partial_numeric_context(audits):
+    concept = _concept_v2()
+    mechanics = _mechanics_v2()
+    return {
+        "numeric_audits": audits,
+        "candidate_concept": concept,
+        "candidate_mechanics": mechanics,
+        "targets": {item.key: item for item in build_numeric_targets(concept, mechanics)},
+        "initial_by_id": {},
+    }
+
+
+def _only_c5_numeric_draft(draft, *, bind_with_audit):
+    value = next(item for item in draft.numeric.values if item.authoring_id == "c5_layer")
+    value = value.model_copy(update={
+        "authoring_id": "c5_q_per_stack_extra",
+        "label": "五命Q每层采样额外提升",
+        "target_id": "constellation_c5_layer",
+        "target_fingerprint": None,
+    })
+    draft.numeric = CombatAuthoringNumericIRV1(
+        values=[value],
+        constellations=draft.numeric.constellations,
+    )
+    if bind_with_audit:
+        catalog = build_authoring_numeric_catalog(draft, bind_with_audit)
+        resolved, errors = catalog.resolve(draft.numeric)
+        assert not [item for item in errors if item.get("authoring_id") == "c5_q_per_stack_extra"]
+        draft.numeric = resolved
+    return draft
+
+
+def test_partial_numeric_review_blocks_c5_fingerprint_change_even_when_passive_is_selected():
+    draft, _ = decision_fixture()
+    draft, accepted = _accepted_decision(draft, "3A")
+    draft = _only_c5_numeric_draft(draft, bind_with_audit=[{
+        "attempt_id": "source-3a",
+        "mechanic_decisions": {"3A": accepted},
+    }])
+    audits = [{"attempt_id": "source-3a", "mechanic_decisions": {"3A": accepted}}]
+    current = draft.model_copy(deep=True)
+    merged = current.model_copy(deep=True)
+    merged.numeric.constellations[4].effect += " 用户改过 C5 来源文字。"
+    context = _partial_numeric_context(audits)
+    selection = {
+        "mode": "PARTIAL",
+        "skill_slots": ["passive"],
+        "constellation_ids": [],
+        "numeric_target_ids": [],
+    }
+
+    _, blockers, known = _v6_validate_partial_numeric_merge(
+        current,
+        merged,
+        run=SimpleNamespace(audits=audits),
+        context=context,
+        selection=selection,
+    )
+
+    c5_blocker = next(item for item in blockers if item.get("authoring_id") == "c5_q_per_stack_extra")
+    assert c5_blocker["code"] == "NUMERIC_TARGET_UNKNOWN"
+    assert "来源指纹与当前机制文本不一致" in c5_blocker["message"]
+    assert not any(item.get("authoring_id") == "c5_q_per_stack_extra" for item in known)
+
+    edited_c5 = merged.model_copy(deep=True)
+    edited_c5.numeric.values[0] = edited_c5.numeric.values[0].model_copy(update={
+        "value": Decimal("13"),
+        "unit": "%ATK",
+    })
+    edited_selection = {
+        "mode": "PARTIAL",
+        "skill_slots": [],
+        "constellation_ids": ["C5"],
+        "numeric_target_ids": ["constellation_c5_layer"],
+    }
+    _, edited_blockers, edited_known = _v6_validate_partial_numeric_merge(
+        current,
+        edited_c5,
+        run=SimpleNamespace(audits=audits),
+        context=context,
+        selection=edited_selection,
+    )
+    assert any(item.get("authoring_id") == "c5_q_per_stack_extra" for item in edited_blockers)
+    assert not any(item.get("authoring_id") == "c5_q_per_stack_extra" for item in edited_known)
+
+
+def test_partial_numeric_review_preserves_unrelated_known_issue_but_keeps_full_gate_strict():
+    draft, _ = decision_fixture()
+    draft, accepted = _accepted_decision(draft, "3A")
+    audits = [{"attempt_id": "source-3a", "mechanic_decisions": {"3A": accepted}}]
+    current = _only_c5_numeric_draft(draft, bind_with_audit=audits)
+    orphan = current.numeric.values[0].model_copy(update={
+        "authoring_id": "legacy_orphan",
+        "label": "既有历史参数",
+        "target_id": "ghost_historical_target",
+        "target_fingerprint": None,
+    })
+    current.numeric = current.numeric.model_copy(update={
+        "values": [*current.numeric.values, orphan],
+    })
+    merged = current.model_copy(deep=True)
+    merged.skills["passive"].description += " 本次只改被动说明。"
+    context = _partial_numeric_context(audits)
+    selection = {
+        "mode": "PARTIAL",
+        "skill_slots": ["passive"],
+        "constellation_ids": [],
+        "numeric_target_ids": [],
+    }
+
+    resolved, blockers, known = _v6_validate_partial_numeric_merge(
+        current,
+        merged,
+        run=SimpleNamespace(audits=audits),
+        context=context,
+        selection=selection,
+    )
+
+    assert blockers == []
+    issue = next(item for item in known if item.get("authoring_id") == "legacy_orphan")
+    assert issue["target_id"] == "ghost_historical_target"
+    resolved_orphan = next(item for item in resolved.values if item.authoring_id == "legacy_orphan")
+    assert resolved_orphan == orphan
+    catalog = build_authoring_numeric_catalog(current, audits)
+    _, full_errors = catalog.resolve(current.numeric)
+    assert any(item.get("authoring_id") == "legacy_orphan" for item in full_errors)
+    finalization_issues = _authoring_finalization_issues(current, reference_catalog=catalog)
+    assert any(item["rule_code"] == "NUMERIC_TARGET_UNKNOWN" for item in finalization_issues)
+
+    relocated = merged.model_copy(deep=True)
+    relocated.numeric = relocated.numeric.model_copy(update={
+        "values": list(reversed(relocated.numeric.values)),
+    })
+    _, relocated_blockers, relocated_known = _v6_validate_partial_numeric_merge(
+        current,
+        relocated,
+        run=SimpleNamespace(audits=audits),
+        context=context,
+        selection=selection,
+    )
+    assert any(item.get("authoring_id") == "legacy_orphan" for item in relocated_blockers)
+    assert not any(item.get("authoring_id") == "legacy_orphan" for item in relocated_known)
+
+
+def test_partial_numeric_review_blocks_an_existing_target_error_when_its_constellation_is_selected():
+    draft, _ = decision_fixture()
+    current = _only_c5_numeric_draft(draft, bind_with_audit=False)
+    audits: list[dict] = []
+    merged = current.model_copy(deep=True)
+    context = _partial_numeric_context(audits)
+    selection = {
+        "mode": "PARTIAL",
+        "skill_slots": [],
+        "constellation_ids": ["C5"],
+        "numeric_target_ids": [],
+    }
+
+    _, blockers, known = _v6_validate_partial_numeric_merge(
+        current,
+        merged,
+        run=SimpleNamespace(audits=audits),
+        context=context,
+        selection=selection,
+    )
+
+    assert any(item.get("authoring_id") == "c5_q_per_stack_extra" for item in blockers)
+    assert not any(item.get("authoring_id") == "c5_q_per_stack_extra" for item in known)
+
+
+def test_linked_run_audit_history_restores_the_same_c5_target_used_by_strict_paths(tmp_path):
+    service, _, client, run_id, _ = seeded_decision_service(tmp_path)
+    try:
+        with PersistenceUnitOfWork(service.database_path) as unit:
+            run = unit.combat_skillkit_generation_runs.get(run_id)
+            stored = next(
+                item for item in unit.combat_skillkit_drafts.list()
+                if item.schema_version == "combat_authoring_draft_v1"
+                and item.payload.get("run_id") == run_id
+            )
+            draft = CombatAuthoringDraftV1.model_validate(stored.payload)
+            draft, accepted = _accepted_decision(draft, "3A")
+            audit = {
+                "attempt_id": "linked-source-3a",
+                "mechanic_decisions": {"3A": accepted},
+            }
+            draft = _only_c5_numeric_draft(draft, bind_with_audit=[audit])
+            draft.run_id = run_id
+            updated_draft = unit.combat_skillkit_drafts.update(
+                stored.draft_id,
+                stored.revision,
+                payload=draft.model_dump(mode="json"),
+                source_fingerprint=stored.source_fingerprint,
+            )
+            unit.combat_skillkit_generation_runs.update(
+                run_id,
+                expected_revision=run.revision,
+                audits=[*run.audits, audit],
+            )
+
+        with PersistenceUnitOfWork(service.database_path) as unit:
+            current = unit.combat_skillkit_drafts.get(updated_draft.draft_id)
+            current_draft = CombatAuthoringDraftV1.model_validate(current.payload)
+            audits = _authoring_numeric_audit_history(unit, current)
+            catalog = build_authoring_numeric_catalog(current_draft, audits)
+            resolved, errors = catalog.resolve(current_draft.numeric)
+
+        assert "constellation_c5_layer" in catalog.targets
+        assert not [item for item in errors if item.get("authoring_id") == "c5_q_per_stack_extra"]
+        c5 = next(item for item in resolved.values if item.authoring_id == "c5_q_per_stack_extra")
+        assert c5.target_id == "constellation_c5_layer"
+        assert c5.value == Decimal("12")
+        assert any(
+            item.get("attempt_id") == "linked-source-3a"
+            and item.get("mechanic_decisions", {}).get("3A", {}).get("status") == "APPLIED"
+            for item in audits
+        )
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_compile_catalog_uses_the_draft_linked_run_audit_before_strict_gate(tmp_path, monkeypatch):
+    provider = FakeProvider([])
+    service, _ = _service(tmp_path, provider)
+    prepared = service._prepare_staged_generation({
+        "character_id": "test_striker",
+        "brief": "隔离编译路径审计验证。",
+        "scope": ["all"],
+    })
+    draft, _ = decision_fixture()
+    draft, accepted = _accepted_decision(draft, "3A")
+    audit = {"attempt_id": "compile-source-3a", "mechanic_decisions": {"3A": accepted}}
+    draft = _only_c5_numeric_draft(draft, bind_with_audit=[audit])
+    draft.run_id = "compile-linked-run"
+    draft.creative_brief = "隔离编译路径审计验证。"
+    draft.finalization = draft.finalization.model_copy(update={
+        "status": "FINALIZED",
+        "finalized_revision": 1,
+        "content_digest": combat_designer_service_module._content_sha256(
+            combat_designer_service_module._authoring_canon_snapshot(draft)
+        ),
+        "runtime_gap_acknowledgement_digest": combat_designer_service_module._authoring_runtime_gap_digest(
+            combat_designer_service_module._authoring_runtime_gaps(draft)
+        ),
+    })
+    with PersistenceUnitOfWork(service.database_path) as unit:
+        unit.combat_skillkit_generation_runs.create(
+            "compile-linked-run",
+            character_id="test_striker",
+            source_fingerprint=prepared["source_fingerprint"],
+            brief=draft.creative_brief or "",
+            character_context=prepared["character_context"],
+            provider="deepseek",
+            model="fake",
+            scope=["all"],
+            base_kit=prepared["current_kit"],
+            pipeline_version=4,
+        )
+        stored = unit.combat_skillkit_drafts.create(
+            "test_striker",
+            draft.schema_version,
+            prepared["source_fingerprint"],
+            draft.model_dump(mode="json"),
+        )
+        run = unit.combat_skillkit_generation_runs.get("compile-linked-run")
+        unit.combat_skillkit_generation_runs.update(
+            run.run_id,
+            expected_revision=run.revision,
+            audits=[audit],
+        )
+
+    captured: dict[str, Any] = {}
+    original_build = combat_designer_service_module.build_authoring_numeric_catalog
+
+    def capture_catalog(candidate_draft, audits=None):
+        catalog = original_build(candidate_draft, audits)
+        captured["audits"] = audits
+        captured["c5_target_present"] = "constellation_c5_layer" in catalog.targets
+        _, errors = catalog.resolve(candidate_draft.numeric)
+        captured["c5_errors"] = [
+            item for item in errors
+            if item.get("authoring_id") == "c5_q_per_stack_extra"
+        ]
+        return catalog
+
+    monkeypatch.setattr(combat_designer_service_module, "build_authoring_numeric_catalog", capture_catalog)
+    monkeypatch.setattr(
+        combat_designer_service_module,
+        "_authoring_finalization_issues",
+        lambda draft, reference_catalog=None: [{
+            "field_path": "skills.passive",
+            "rule_code": "TEST_STRICT_GATE",
+            "message": "Test-only full gate remains strict.",
+        }],
+    )
+
+    with pytest.raises(WebApplicationError) as raised:
+        service.compile_authoring_draft_by_id(stored.draft_id, {"expected_revision": stored.revision})
+
+    assert raised.value.status_code == 422
+    assert captured["c5_target_present"] is True
+    assert captured["c5_errors"] == []
+    assert any(item.get("attempt_id") == "compile-source-3a" for item in captured["audits"])
+    assert provider.requests == []
 
 
 def test_history_snapshots_are_not_rewritten_by_current_recipe_definitions():
@@ -385,13 +885,12 @@ def test_manual_wording_rejection_and_conflicts_do_not_accept_other_policies(tmp
 
 
 @pytest.mark.combat_browser
-@pytest.mark.skipif(os.environ.get('COMBAT_MECHANIC_DECISION_BROWSER') != '1', reason='Requires original port 3000')
-def test_decisions_are_reviewed_by_real_clicks_without_accepting_the_whole_numeric_proposal(tmp_path):
-    """Original UI; every API request is served by the existing isolated Fake app."""
+@pytest.mark.skipif(os.environ.get('COMBAT_MECHANIC_DECISION_BROWSER') != '1', reason='Requires the isolated Combat browser frontend')
+def test_decisions_are_reviewed_by_real_clicks_without_accepting_the_whole_numeric_proposal(tmp_path, combat_browser_url):
+    """Real UI clicks use the isolated frontend and this test's Fake app."""
     from playwright.sync_api import expect, sync_playwright
 
     service, provider, client, run_id, fixture = seeded_decision_service(tmp_path)
-    run_id = _clone_completed_run_as_legacy_full(client, run_id)
     try:
         before = client.get(_url(run_id)).json()
         mutations = []
@@ -433,7 +932,7 @@ def test_decisions_are_reviewed_by_real_clicks_without_accepting_the_whole_numer
                 route.fulfill(status=response.status_code, body=response.content, content_type='application/json')
 
             page.route('**/api/**', route_api)
-            page.goto('http://127.0.0.1:3000/skills?character_id=test_striker&draft_id=' + before['draft_id'] + '&run_id=' + run_id)
+            page.goto(combat_browser_url('/skills?character_id=test_striker&draft_id=' + before['draft_id']))
             editor = page.get_by_label('可编辑创作草稿')
             expect(editor).to_be_visible(timeout=30000)
             editor.locator('[data-product-step="numbers"]').click()

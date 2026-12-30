@@ -93,7 +93,7 @@ def test_v2_live_fake_observation_is_single_and_sanitized(tmp_path: Path) -> Non
             return ModelTurn(
                 text='{"status":"ok"}',
                 invocation=ModelInvocationAudit(
-                    session_id="v2-test", turn_number=1, provider="opencode_go",
+                    session_id="v2-test", turn_number=1, provider="deepseek",
                     model="deepseek-v4-pro", outcome="success", latency_ms=1.0,
                     retry_count=0, transport="openai_chat_completions",
                     response_contract="json_object",
@@ -128,7 +128,7 @@ def test_v2_complete_cohort_blocks_second_sample(tmp_path: Path) -> None:
                 text='{"status":"ok"}',
                 invocation=ModelInvocationAudit(
                     session_id="v2-complete-test", turn_number=1,
-                    provider="opencode_go", model="deepseek-v4-pro", outcome="success",
+                    provider="deepseek", model="deepseek-v4-pro", outcome="success",
                     latency_ms=1.0, retry_count=0, transport="openai_chat_completions",
                     response_contract="json_object",
                 ),

@@ -24,7 +24,7 @@ class ProviderFailureModel:
             session_id=prompt.session_id,
             turn_number=prompt.turn_number,
             provider="deepseek",
-            model="deepseek-v4.1-flash",
+            model="deepseek-flash",
             outcome="provider",
             latency_ms=2875.0,
             retry_count=0,
@@ -128,7 +128,7 @@ def test_model_provider_error_preserves_known_retryability() -> None:
         session_id="retryable-provider-failure",
         turn_number=1,
         provider="deepseek",
-        model="deepseek-v4.1-flash",
+        model="deepseek-flash",
         outcome="provider",
         latency_ms=5.0,
         retry_count=1,
@@ -147,7 +147,7 @@ def test_unknown_provider_retryability_stays_unknown_in_safe_details() -> None:
         session_id="unknown-provider-retryability",
         turn_number=1,
         provider="deepseek",
-        model="deepseek-v4.1-flash",
+        model="deepseek-flash",
         outcome="provider",
         latency_ms=5.0,
         retry_count=0,
@@ -163,7 +163,7 @@ def test_unknown_provider_retryability_stays_unknown_in_safe_details() -> None:
 def test_failed_character_job_preserves_safe_provider_diagnostics(monkeypatch) -> None:
     monkeypatch.setenv("NPC_LLM_API_KEY", "test-only-placeholder")
     monkeypatch.setenv("NPC_LLM_PROVIDER", "deepseek")
-    monkeypatch.setenv("NPC_LLM_MODEL", "deepseek-v4.1-flash")
+    monkeypatch.setenv("NPC_LLM_MODEL", "deepseek-flash")
     registry = LiveJobRegistry(
         max_workers=1,
         max_in_flight=1,
@@ -196,7 +196,7 @@ def test_failed_character_job_preserves_safe_provider_diagnostics(monkeypatch) -
         assert error["retryable"] is False
         expected_details = {
             "provider": "deepseek",
-            "model": "deepseek-v4.1-flash",
+            "model": "deepseek-flash",
             "upstream_status": 400,
             "upstream_error_type": "invalid_request_error",
             "upstream_error_code": "unsupported_tool_schema",
@@ -213,7 +213,7 @@ def test_failed_character_job_preserves_safe_provider_diagnostics(monkeypatch) -
         assert error["details"]["diagnostic_reference"]
         audit = error["audit"]["model_invocations"][0]
         assert audit["provider"] == "deepseek"
-        assert audit["model"] == "deepseek-v4.1-flash"
+        assert audit["model"] == "deepseek-flash"
         assert audit["outcome"] == "provider"
         assert audit["attempts"][0]["attempt_number"] == 1
         assert audit["attempts"][0]["outcome"] == "provider"
@@ -228,3 +228,86 @@ def test_failed_character_job_preserves_safe_provider_diagnostics(monkeypatch) -
         assert "S1E_PROVIDER_FAILURE_SUPER_SECRET" not in json.dumps(failed)
     finally:
         registry.shutdown()
+
+
+def test_v2_domain_value_errors_map_without_collapsing_to_internal_error() -> None:
+    from character_intelligence.draft_proposal_v1 import CharacterDraftProposalError
+    from character_intelligence.finalization_input import (
+        FinalizationInputError,
+        FinalizationInputFailureReason,
+    )
+    from character_intelligence.naming_design import NamingDesignError
+    from character_intelligence.planner.character_concept_v2 import CharacterConceptV2Error
+    from character_intelligence.planner.character_generation_spec import (
+        GenerationSpecFreezeError,
+        GenerationSpecValidationReason,
+    )
+    from character_intelligence.planner.decision_metadata import DecisionMetadataError
+
+    concept_error = map_generation_exception(
+        CharacterConceptV2Error("SECRET_CONCEPT_TEXT", reason_code="concept_field_invalid", field_path="concepts[0]")
+    )
+    assert concept_error.code == "CONCEPT_CONTRACT_INVALID"
+    assert concept_error.status_code == 422
+    assert concept_error.details["reason_code"] == "concept_field_invalid"
+    assert concept_error.details["field_path"] == "concepts[0]"
+    assert "SECRET_CONCEPT_TEXT" not in concept_error.message
+
+    decision_error = map_generation_exception(DecisionMetadataError("SECRET_DECISION_TEXT"))
+    assert decision_error.code == "DECISION_RESOLUTION_INVALID"
+    assert decision_error.status_code == 422
+    assert "SECRET_DECISION_TEXT" not in decision_error.message
+
+    conflict_error = map_generation_exception(
+        GenerationSpecFreezeError(
+            GenerationSpecValidationReason.HARD_FORBIDDEN_CONFLICT,
+            "SECRET_CONSTRAINT_TEXT",
+        )
+    )
+    assert conflict_error.code == "GENERATION_SPEC_CONFLICT"
+    assert conflict_error.status_code == 422
+    assert conflict_error.details["reason_code"] == "HARD_FORBIDDEN_CONFLICT"
+    assert "SECRET_CONSTRAINT_TEXT" not in conflict_error.message
+
+    freeze_error = map_generation_exception(
+        GenerationSpecFreezeError(
+            GenerationSpecValidationReason.BLOCKING_GAP,
+            "SECRET_GAP_TEXT",
+        )
+    )
+    assert freeze_error.code == "GENERATION_SPEC_FREEZE_FAILED"
+    assert freeze_error.status_code == 502
+    assert freeze_error.details["reason_code"] == "BLOCKING_GAP"
+    assert "SECRET_GAP_TEXT" not in freeze_error.message
+
+    finalization_error = map_generation_exception(
+        FinalizationInputError(
+            FinalizationInputFailureReason.SPEC_INPUT_MISMATCH,
+            "SECRET_FINALIZATION_TEXT",
+        )
+    )
+    assert finalization_error.code == "FINALIZATION_INPUT_INVALID"
+    assert finalization_error.status_code == 502
+    assert finalization_error.details["reason_code"] == "SPEC_INPUT_MISMATCH"
+    assert "SECRET_FINALIZATION_TEXT" not in finalization_error.message
+
+    naming_error = map_generation_exception(
+        NamingDesignError(
+            "SECRET_NAMING_TEXT",
+            reason_code="naming_contract_invalid",
+            field_path="character_naming",
+            validation_rule_id="NAMING.CONTRACT",
+        )
+    )
+    assert naming_error.code == "MODEL_RESPONSE_INVALID"
+    assert naming_error.status_code == 502
+    assert naming_error.stage == "planner.naming"
+    assert "SECRET_NAMING_TEXT" not in naming_error.message
+
+    proposal_error = map_generation_exception(
+        CharacterDraftProposalError("PROPOSAL_FIELD_INVALID", "personality")
+    )
+    assert proposal_error.code == "CHARACTER_PROPOSAL_CONTRACT_INVALID"
+    assert proposal_error.status_code == 502
+    assert proposal_error.details["reason_code"] == "PROPOSAL_FIELD_INVALID"
+    assert proposal_error.details["field_path"] == "personality"

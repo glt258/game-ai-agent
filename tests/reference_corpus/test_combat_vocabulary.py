@@ -13,8 +13,17 @@ from reference_corpus.combat_vocabulary import (
 )
 from reference_corpus.loader import load_combat_vocabulary
 
-
 VOCABULARY_PATH = data_resource("reference_corpus", "combat_vocabulary.yaml")
+
+
+def test_combat_vocabulary_fixture_cannot_read_project_canon_or_write_references() -> None:
+    packaged = Path(__file__).resolve().parents[2] / "src/along_street_resources/data"
+    with pytest.raises(AssertionError, match="private Canon access"):
+        (packaged / "characters/absent-probe.yaml").read_text(encoding="utf-8")
+    # A non-creating mode on a nonexistent file keeps this check safe even if the guard breaks.
+    with pytest.raises(AssertionError, match="private Canon access"):
+        with (packaged / "reference_corpus/absent-probe.yaml").open("r+", encoding="utf-8"):
+            pytest.fail("reference files must be read-only in the combat vocabulary suite")
 
 
 def test_combat_vocabulary_loads_with_all_controlled_domains() -> None:

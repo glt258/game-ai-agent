@@ -1,0 +1,262 @@
+{
+  "schema_version": "combat_authoring_draft_v1",
+  "run_id": "fake_mechanic_recovery_run",
+  "character_name": "合成历史机制角色",
+  "creative_brief": "隔离合成历史草稿；仅用于 Fake Provider 机制恢复验收。",
+  "combat_identity": {
+    "combat_profession": "assault",
+    "element": "frost",
+    "team_role": "main_dps"
+  },
+  "skills": {
+    "basic_attack": {
+      "name": "合成技能 basic_attack",
+      "description": "用于结构化机制编辑器隔离验收。",
+      "trigger": "按手动确认的动作输入。",
+      "actions": [
+        "历史动作说明等待结构化确认。"
+      ],
+      "required_numeric_fields": [],
+      "typed_mechanic": null,
+      "mechanic_binding_fingerprint": null
+    },
+    "e": {
+      "name": "合成技能 e",
+      "description": "用于结构化机制编辑器隔离验收。",
+      "trigger": "按手动确认的动作输入。",
+      "actions": [
+        "历史动作说明等待结构化确认。"
+      ],
+      "required_numeric_fields": [
+        "skill_e_cooldown_seconds"
+      ],
+      "typed_mechanic": {
+        "status": "DEFINED",
+        "name": "合成技能 e",
+        "description": "用于结构化机制编辑器隔离验收。",
+        "input_type": "direct_action",
+        "trigger": "按手动确认的动作输入。",
+        "role_in_loop": "build",
+        "activation_cost_mode": "COOLDOWN",
+        "actions": [
+          {
+            "machine_event": "direct_hit",
+            "trigger_text": "E 命中后获得采样",
+            "target": "self",
+            "detail": "",
+            "kind": "resource_gain",
+            "reference_id": "sample_stack"
+          },
+          {
+            "machine_event": "direct_hit",
+            "trigger_text": "E 命中后施加状态",
+            "target": "selected_enemy",
+            "detail": "",
+            "kind": "state_apply",
+            "reference_id": "manual_state_1",
+            "state_operation": "create"
+          }
+        ],
+        "modes": [],
+        "numeric_fields": [
+          "cooldown_seconds"
+        ]
+      },
+      "mechanic_binding_fingerprint": "104b96cc757b39f0be64912110d4c2eb49cd26f1b6207ab2a6a46445c2557630"
+    },
+    "passive": {
+      "name": "合成技能 passive",
+      "description": "用于结构化机制编辑器隔离验收。",
+      "trigger": "按手动确认的动作输入。",
+      "actions": [
+        "历史动作说明等待结构化确认。"
+      ],
+      "required_numeric_fields": [],
+      "typed_mechanic": null,
+      "mechanic_binding_fingerprint": null
+    },
+    "q": {
+      "name": "合成技能 q",
+      "description": "用于结构化机制编辑器隔离验收。",
+      "trigger": "按手动确认的动作输入。",
+      "actions": [
+        "历史动作说明等待结构化确认。"
+      ],
+      "required_numeric_fields": [],
+      "typed_mechanic": {
+        "status": "DEFINED",
+        "name": "合成技能 q",
+        "description": "用于结构化机制编辑器隔离验收。",
+        "input_type": "direct_action",
+        "trigger": "按手动确认的动作输入。",
+        "role_in_loop": "payoff",
+        "activation_cost_mode": "RESOURCE",
+        "actions": [
+          {
+            "machine_event": "on_use",
+            "trigger_text": "Q 使用时消耗采样",
+            "target": "self",
+            "detail": "",
+            "kind": "resource_spend",
+            "reference_id": "sample_stack"
+          }
+        ],
+        "modes": [],
+        "numeric_fields": []
+      },
+      "mechanic_binding_fingerprint": "27185eca7ca521b71f1bf678824c6cbad755629a004f6546617329cc2474ed8e"
+    },
+    "r": {
+      "name": "合成技能 r",
+      "description": "用于结构化机制编辑器隔离验收。",
+      "trigger": "按手动确认的动作输入。",
+      "actions": [
+        "历史动作说明等待结构化确认。"
+      ],
+      "required_numeric_fields": [],
+      "typed_mechanic": null,
+      "mechanic_binding_fingerprint": null
+    },
+    "support": {
+      "name": "合成技能 support",
+      "description": "用于结构化机制编辑器隔离验收。",
+      "trigger": "按手动确认的动作输入。",
+      "actions": [
+        "历史动作说明等待结构化确认。"
+      ],
+      "required_numeric_fields": [],
+      "typed_mechanic": null,
+      "mechanic_binding_fingerprint": null
+    }
+  },
+  "core_concept": {
+    "advanced_rotation": [
+      "basic_attack",
+      "basic_attack",
+      "e",
+      "basic_attack",
+      "q",
+      "support_switch"
+    ],
+    "combat_identity": {
+      "combat_profession": "assault",
+      "element": "frost",
+      "team_role": "main_dps"
+    },
+    "core_mechanic": {
+      "limitation": "保留现有 Generic Runtime 能力边界。",
+      "mechanic_features": [
+        "resource_tracking",
+        "state_lifecycle",
+        "ordered_sampling",
+        "two_beat_axis",
+        "offbeat_timing",
+        "delayed_settlement",
+        "sequence_stack",
+        "cooldown_charge"
+      ],
+      "name": "合成事件机制",
+      "payoff": "资源与状态结算。",
+      "rule": "由用户在隔离编辑器中手动确认规则。",
+      "trigger": "用户选择的战斗事件。"
+    },
+    "design_tradeoffs": [
+      "采样序列增加输入复杂度与窗口压力，换取可辨识的早结算/满序列两档决策；若实战窗口过短需在审核中调窗口时长而非加新层数。",
+      "晶裂队协同依赖塞维琳的抢轴或稳轴，脱离队伍时真昼仍可依靠自身采样结算独立作战，但迟响收益下降。"
+    ],
+    "normal_rotation": [
+      "basic_attack",
+      "e",
+      "basic_attack",
+      "q"
+    ],
+    "resources": [
+      {
+        "accumulates": true,
+        "gained_by_slots": [
+          "basic_attack",
+          "e",
+          "support"
+        ],
+        "name": "采样",
+        "purpose": "记录合成技能的有效命中。",
+        "resource_id": "sample_stack",
+        "spent_by_slots": [
+          "e",
+          "q"
+        ]
+      }
+    ],
+    "schema_version": "combat_skillkit_concept_ir_v2",
+    "team_synergy": {
+      "effect": "合成协同反馈。",
+      "limitation": "只用于隔离验收。",
+      "partner_ids": [
+        "char_office_shuo_mio",
+        "char_office_severin"
+      ],
+      "trigger": "合成队友事件。"
+    }
+  },
+  "mechanism_notes": [
+    "隔离测试用自由文本；不代表 Typed 来源。"
+  ],
+  "states": [
+    "manual_state_1 · 合成采样窗口 · E 命中后创建的限时状态。 · timed",
+    "manual_state_2 · 合成回响状态 · 由直接命中事件结束的状态。 · event_bound · direct_hit",
+    "合成历史状态来源三待确认 · timed"
+  ],
+  "typed_states": [
+    {
+      "state_id": "manual_state_1",
+      "name": "合成采样窗口",
+      "purpose": "E 命中后创建的限时状态。",
+      "lifecycle": "timed"
+    },
+    {
+      "state_id": "manual_state_2",
+      "name": "合成回响状态",
+      "purpose": "由直接命中事件结束的状态。",
+      "lifecycle": "event_bound",
+      "expires_on": "direct_hit"
+    }
+  ],
+  "typed_states_binding_fingerprint": "e43fb2b2bd4e76c7b40544a3bcd98bce020c41359372b9dfa9c39df387624049",
+  "typed_mechanic_program": null,
+  "typed_mechanic_source_fingerprint": null,
+  "approved_mechanic_decisions": {},
+  "mechanism_gap": false,
+  "r_status": "DEFINED",
+  "numeric": {
+    "schema_version": "combat_authoring_numeric_ir_v1",
+    "values": [
+      {
+        "authoring_id": "state_manual_state_1_duration_seconds",
+        "label": "合成采样窗口持续时间",
+        "value": "8",
+        "unit": "seconds",
+        "target_id": null,
+        "target_fingerprint": null,
+        "level_12": null,
+        "level_15": null,
+        "level_values": []
+      }
+    ],
+    "constellations": [],
+    "rotations": []
+  },
+  "stage_c_proposal": null,
+  "skill_growth_curves": {},
+  "standard_growth_curve": null,
+  "source_artifact_id": null,
+  "finalization": {
+    "status": "IN_PROGRESS",
+    "finalized_at": null,
+    "finalized_revision": null,
+    "source_revision": null,
+    "design_id": null,
+    "content_version": null,
+    "content_digest": null,
+    "runtime_gap_acknowledgement_digest": null
+  }
+}

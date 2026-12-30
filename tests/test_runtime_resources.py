@@ -19,6 +19,11 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DATA_ROOT = REPOSITORY_ROOT / "src" / "along_street_resources" / "data"
 
 
+@pytest.fixture(autouse=True)
+def _use_packaged_data_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ALONG_STREET_DATA_ROOT", raising=False)
+
+
 def _source_resource_names() -> set[str]:
     return {
         path.relative_to(SOURCE_DATA_ROOT).as_posix()
@@ -46,7 +51,7 @@ def test_packaged_resources_match_the_source_checkout() -> None:
     expected = _source_resource_names()
     actual = _traversable_resource_names(data_root())
 
-    assert len(expected) == 70
+    assert len(expected) == 71
     assert actual == expected
     assert data_resource("characters", "characters.yaml").is_file()
     manifest = load_corpus_manifest(
@@ -135,6 +140,50 @@ def test_explicit_filesystem_overrides_remain_supported(tmp_path: Path) -> None:
     )
     assert override_grounding.total_records == 16
     assert override_grounding.corpus_baseline_id == "reference-corpus-v0.5"
+
+
+def test_configured_data_root_loads_the_complete_external_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    external_root = tmp_path / "external-data"
+    shutil.copytree(SOURCE_DATA_ROOT, external_root)
+    monkeypatch.setenv("ALONG_STREET_DATA_ROOT", str(external_root))
+
+    assert data_root() == external_root
+    assert _traversable_resource_names(data_root()) == _source_resource_names()
+    assert load_canon()["characters"]
+    assert load_story_repository().definitions
+
+
+def test_incomplete_configured_data_root_fails_without_packaged_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    external_root = tmp_path / "external-data"
+    shutil.copytree(SOURCE_DATA_ROOT, external_root)
+    (external_root / "stories" / "story_canon.yaml").unlink()
+    monkeypatch.setenv("ALONG_STREET_DATA_ROOT", str(external_root))
+
+    with pytest.raises(FileNotFoundError, match="ALONG_STREET_DATA_ROOT is incomplete"):
+        data_root()
+
+
+@pytest.mark.parametrize(
+    ("configured_root", "expected_error", "message"),
+    [
+        ("relative/data", ValueError, "absolute directory"),
+        ("", ValueError, "non-empty absolute directory"),
+    ],
+)
+def test_invalid_configured_data_root_fails_explicitly(
+    configured_root: str,
+    expected_error: type[Exception],
+    message: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ALONG_STREET_DATA_ROOT", configured_root)
+
+    with pytest.raises(expected_error, match=message):
+        data_root()
 
 
 def test_runtime_resource_smoke_output_is_json_serializable() -> None:

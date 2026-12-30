@@ -77,6 +77,8 @@ def _event(
     action_id: str | None = "action_1",
     target_id: str | None = "target_1",
     damage_id: str | None = None,
+    execution_id: str | None = None,
+    cause_event_id: str | None = None,
     sequence: int = 0,
     parameters: dict | None = None,
     replacement_target_id: str | None = None,
@@ -90,6 +92,8 @@ def _event(
             "skill_slot": slot,
             "skill_mode_id": mode_id,
             "source_action_id": action_id,
+            "skill_execution_id": execution_id,
+            "cause_event_id": cause_event_id,
             "target_id": target_id,
             "cause_damage_id": damage_id,
         },
@@ -130,6 +134,256 @@ def _program(
         constellation_modifiers=modifiers or [],
         capability_gaps=gaps or [],
     )
+
+
+def test_combat_start_initializes_only_the_owner_once_before_any_time_zero_action():
+    program = _program(
+        parameters={}, units={},
+        states=[MechanicStateSpecV1(state_id="stance", state_type="qualification", owner_scope="owner")],
+        rules=[MechanicRuleV1(
+            rule_id="opening_stance", event_type="combat_start", actor_scope="owner",
+            operations=[MechanicOperationV1(
+                operation_id="apply_stance", operation="emit_effect",
+                effect=MechanicEffectV1(
+                    effect_id="stance_effect", effect_type="state_apply", target="owner", state_id="stance",
+                ),
+            )],
+        )],
+    )
+    result = interpret_mechanic_program(program, [
+        _event("aaa", "skill_used", 0),
+        _event("again", "actor_switched", 1, actor_id="other"),
+        _event("cast", "skill_used", 2, slot="passive"),
+    ])
+    opening = result["events"][0]
+    assert opening["event_type"] == "combat_start" and opening["at_ms"] == 0
+    assert opening["source"]["actor_id"] == "owner" and opening["source"]["skill_slot"] == "passive"
+    assert result["states"]["stance"]["available"] is True
+    assert "stance" not in result["states_by_actor"]["other"]
+    assert len(result["effects"]) == 1
+    assert result["execution_evidence"]["events_received"] == 3
+    assert interpret_mechanic_program(program, [])["status"] == "EXECUTED"
+    assert interpret_mechanic_program(_program(parameters={}, units={}, rules=[]), [])["events"] == []
+    with pytest.raises(MechanicProgramExecutionError, match="MECHANIC_EXTERNAL_DERIVED_EVENT_FORBIDDEN"):
+        interpret_mechanic_program(program, [_event("forged", "combat_start", 0)])
+
+
+def _two_press_program():
+    return MechanicProgramV1(
+        owner_actor_id="owner", recast_window_ms=4000,
+        states=[MechanicStateSpecV1(state_id="mark", state_type="target_mark", owner_scope="target")],
+        parameters={"damage": 120}, parameter_units={"damage": "percent_atk"},
+        rules=[MechanicRuleV1(
+            rule_id="second_impact", event_type="second_hit", actor_scope="owner",
+            conditions=[MechanicConditionBindingV1(
+                condition_id="source_e", expression=MechanicConditionV1(
+                    operator="skill_slot", expected_skill_slot="e", actor_scope="owner",
+                ),
+            )],
+            operations=[
+                MechanicOperationV1(
+                    operation_id="apply_mark", operation="emit_effect",
+                    effect=MechanicEffectV1(
+                        effect_id="mark_effect", effect_type="state_apply", target="target", state_id="mark",
+                    ),
+                ),
+                MechanicOperationV1(
+                    operation_id="deal_damage", operation="emit_effect",
+                    effect=MechanicEffectV1(
+                        effect_id="impact", effect_type="damage", target="target",
+                        amount_parameter_id="damage", unit="percent_atk",
+                    ),
+                ),
+            ],
+        )],
+    )
+
+
+def _recast_events(*, cast_ms=4000, hit_ms=4100, **hit_overrides):
+    # The first cast is a legacy action without an explicit execution ID.
+    first = _event("first", "skill_used", 0, action_id="one", target_id="first_target")
+    second = _event(
+        "second", "second_cast", cast_ms, action_id="two", execution_id="exec_2",
+        target_id="enemy", cause_event_id="first",
+    )
+    source = dict(action_id="two", execution_id="exec_2", target_id="enemy", cause_event_id="second")
+    source.update(hit_overrides)
+    hit = _event("impact", "second_hit", hit_ms, sequence=1, **source)
+    return first, second, hit
+
+
+@pytest.mark.parametrize("hit_ms", [4000, 4100])
+def test_second_press_uses_cast_window_and_only_real_second_hit_marks_target(hit_ms):
+    first, second, hit = _recast_events(hit_ms=hit_ms)
+    program = _two_press_program()
+    prefix = [first, _event("first_hit", "direct_hit", 1, action_id="one"), second]
+    assert not interpret_mechanic_program(program, prefix)["effects"]
+    trace = interpret_mechanic_program(program, [hit, *prefix])
+    assert trace["states_by_actor"]["enemy"]["mark"]["target_id"] == "enemy"
+    assert len(trace["damage_intents"]) == 1
+    assert trace["damage_intents"][0]["source_event_type"] == "second_hit"
+    assert trace["damage_intents"][0]["skill_execution_id"] == "exec_2"
+    assert trace["damage_intents"][0]["target_id"] == "enemy"
+
+
+@pytest.mark.parametrize("case", [
+    "late", "same_time", "missing_first", "missing_second", "wrong_parent", "wrong_mode",
+    "wrong_action", "wrong_execution", "wrong_target", "reuse_first_action", "other_actor",
+])
+def test_recast_requires_an_unbroken_owner_and_execution_chain(case):
+    first, second, hit = _recast_events()
+    if case in ("late", "same_time"):
+        second = second.model_copy(update={"at_ms": 4001 if case == "late" else 0})
+    if case == "reuse_first_action":
+        first = _event("first", "skill_used", 0, action_id="two")
+    if case == "other_actor":
+        first = _event("first", "skill_used", 0, actor_id="other")
+    overrides = {
+        "wrong_parent": {"cause_event_id": "first"}, "wrong_mode": {"mode_id": "other"},
+        "wrong_action": {"action_id": "one"}, "wrong_execution": {"execution_id": "other"},
+        "wrong_target": {"target_id": "other"},
+    }
+    if case in overrides:
+        hit = _recast_events(**overrides[case])[-1]
+    events = [item for item in (first, second, hit) if case != f"missing_{item.event_id}"]
+    trace = interpret_mechanic_program(_two_press_program(), events)
+    assert trace["events"][-1]["status"] == "REJECTED"
+    assert not trace["effects"] and not trace["damage_intents"]
+    assert all("mark" not in actor for actor in trace["states_by_actor"].values())
+
+
+def test_recast_replays_cannot_reopen_the_window_or_duplicate_impact():
+    first, second, hit = _recast_events(cast_ms=50, hit_ms=100)
+    repeated_first = first.model_copy(update={"event_id": "first_again", "at_ms": 2})
+    repeated_cast = second.model_copy(update={"event_id": "second_again", "at_ms": 60})
+    reopened = _event("reopen", "second_cast", 70, cause_event_id="first_again",
+                      action_id="three", execution_id="exec_3")
+    repeated_hit = hit.model_copy(update={"event_id": "impact_again", "at_ms": 101})
+    events = [first, repeated_first, second, repeated_cast, reopened, hit, repeated_hit]
+    trace = interpret_mechanic_program(_two_press_program(), events)
+    rejected = {item["event_id"] for item in trace["events"] if item["status"] == "REJECTED"}
+    assert rejected == {"second_again", "reopen", "impact_again"}
+    assert len(trace["damage_intents"]) == 1 and len(trace["effects"]) == 2
+    teammate = _two_press_program().model_copy(update={"owner_actor_id": "teammate", "recast_window_ms": None})
+    other = interpret_mechanic_program(teammate, [first, second, hit])
+    assert not other["effects"] and not other["execution_evidence"]["rejected_operations"]
+
+
+def test_untargeted_recast_locks_only_the_first_hit_with_a_valid_damage_source():
+    first, _, hit = _recast_events()
+    second = _event(
+        "second", "second_cast", 100, action_id="two", execution_id="exec_2",
+        target_id=None, cause_event_id="first",
+    )
+    invalid = MechanicEventV1.model_validate({
+        **hit.model_dump(), "at_ms": 120, "event_id": "forged_damage",
+        "damage_application": {"damage_action_id": "unrelated", "application_id": "app_0"},
+    })
+    result = interpret_mechanic_program(_two_press_program(), [first, second, invalid, hit])
+    assert result["events"][2]["reason_code"] == "MECHANIC_DAMAGE_ACTION_UNKNOWN"
+    assert result["states_by_actor"]["enemy"]["mark"]["target_id"] == "enemy"
+    assert len(result["damage_intents"]) == 1
+
+
+@pytest.mark.parametrize("press", ["skill_used", "second_cast"])
+def test_recast_cannot_chain_from_a_press_whose_resource_payment_was_rejected(press):
+    payload = _two_press_program().model_dump()
+    payload["resources"] = [{"resource_id": "charge", "cap": 1}]
+    payload["parameters"]["cost"] = Decimal(1)
+    payload["parameter_units"]["cost"] = "resource_units"
+    payload["rules"].append({
+        "rule_id": "pay_for_press", "event_type": press,
+        "operations": [{
+            "operation_id": "pay", "operation": "resource_delta", "resource_id": "charge",
+            "amount_parameter_id": "cost", "direction": "spend",
+        }],
+    })
+    program = MechanicProgramV1.model_validate(payload)
+    events = list(_recast_events())
+    blocked = interpret_mechanic_program(program, events)
+    index = 0 if press == "skill_used" else 1
+    # An observed event still belongs in the ordinary trace. Its rejected
+    # operation cannot authorize the next part of the action, though.
+    assert blocked["events"][index]["status"] == "ACCEPTED"
+    assert blocked["events"][index]["rules"][0]["reason_code"] == "MECHANIC_RESOURCE_OUT_OF_RANGE"
+    assert all(event["status"] == "REJECTED" for event in blocked["events"][index + 1:])
+    assert not blocked["effects"] and not blocked["damage_intents"]
+    assert "mark" not in blocked["states_by_actor"].get("enemy", {})
+    funded = interpret_mechanic_program(program, events, initial_resources={"charge": 1})
+    assert funded["resources"]["charge"] == 0
+    assert len(funded["damage_intents"]) == 1
+
+
+@pytest.mark.parametrize("ordinary_first", [False, True])
+def test_second_cast_execution_cannot_reenter_first_segment_by_relabelling_hit(ordinary_first):
+    payload = _two_press_program().model_dump()
+    payload["resources"] = [{"resource_id": "charge", "cap": 3}]
+    payload["parameters"]["gain"] = Decimal(1)
+    payload["parameter_units"]["gain"] = "resource_units"
+    payload["rules"].append({
+        "rule_id": "ordinary_gain", "event_type": "direct_hit", "actor_scope": "owner",
+        "operations": [{
+            "operation_id": "gain", "operation": "resource_delta", "resource_id": "charge",
+            "amount_parameter_id": "gain", "direction": "gain",
+        }],
+    })
+    program = MechanicProgramV1.model_validate(payload)
+    first, second, hit = _recast_events(cast_ms=50, hit_ms=100)
+    spoofed = hit.model_copy(update={
+        "event_type": "direct_hit", "event_id": "relabelled", "at_ms": 75 if ordinary_first else 125,
+    })
+    trace = interpret_mechanic_program(program, [first, second, hit, spoofed])
+    rejected = next(item for item in trace["events"] if item["event_id"] == "relabelled")
+    assert rejected["status"] == "REJECTED"
+    assert trace["resources"]["charge"] == 0
+    assert len(trace["damage_intents"]) == 1
+    # The action label can recur in a genuinely new execution.
+    other = _event("different", "direct_hit", 130, action_id="two", execution_id="exec_3")
+    valid = interpret_mechanic_program(program, [first, second, hit, other])
+    assert valid["resources"]["charge"] == 1
+    assert len(valid["damage_intents"]) == 1
+
+
+def test_ordinary_hit_execution_cannot_later_be_claimed_as_a_second_cast():
+    first, second, hit = _recast_events(cast_ms=50, hit_ms=100)
+    earlier = _event("ordinary", "direct_hit", 10, action_id="two", execution_id="exec_2")
+    result = interpret_mechanic_program(_two_press_program(), [first, earlier, second, hit])
+    assert result["events"][2]["reason_code"] == "MECHANIC_RECAST_EXECUTION_MISMATCH"
+    assert not result["effects"] and not result["damage_intents"]
+
+
+def test_scheduled_or_extra_events_cannot_impersonate_a_recast_source():
+    program = _two_press_program()
+    first, second, hit = _recast_events()
+    for event in (
+        _event("first", "scheduled", 0), first.model_copy(update={"derived_depth": 1}),
+        second.model_copy(update={"derived_depth": 1}), hit.model_copy(update={"derived_depth": 1}),
+    ):
+        with pytest.raises(MechanicProgramExecutionError, match="MECHANIC_EXTERNAL_DERIVED_EVENT_FORBIDDEN"):
+            interpret_mechanic_program(program, [event])
+    forged = _event("first", "time_advanced", 0, action_id="one")
+    trace = interpret_mechanic_program(program, [forged, second, hit])
+    assert trace["events"][1]["reason_code"] == "MECHANIC_RECAST_SOURCE_MISMATCH"
+    assert not trace["effects"] and not trace["damage_intents"]
+
+
+def test_recast_requires_an_opted_in_program_and_explicit_source_fields():
+    first, second, hit = _recast_events()
+    legacy = _program(parameters={}, units={}, rules=[])
+    assert "recast_window_ms" not in legacy.model_dump(mode="json")
+    trace = interpret_mechanic_program(legacy, [first, second, hit])
+    assert [event["reason_code"] for event in trace["events"][1:]] == ["MECHANIC_RECAST_UNAVAILABLE"] * 2
+    for field in ("skill_execution_id", "source_action_id", "cause_event_id", "target_id", "actor_id"):
+        payload = hit.model_dump()
+        payload["source"].pop(field)
+        with pytest.raises(ValidationError):
+            MechanicEventV1.model_validate(payload)
+
+
+@pytest.mark.parametrize("window", [0, -1, 60001, 1.5, True, "4000"])
+def test_recast_window_is_a_strict_bounded_millisecond_count(window):
+    with pytest.raises(ValidationError):
+        MechanicProgramV1(owner_actor_id="owner", recast_window_ms=window)
 
 
 def test_prototype_a_direct_damage_and_cooldown_emit_typed_effect() -> None:
@@ -830,6 +1084,34 @@ def test_timed_window_adjustment_extends_then_expires_at_the_new_deadline() -> N
     assert result["events"][2]["expired_states"] == []
     assert result["events"][3]["expired_states"] == [{"state_id": "timed_window", "owner_id": "owner", "reason": "TIMEOUT"}]
     assert result["states"] == {}
+
+
+@pytest.mark.parametrize(
+    "event_type",
+    ["area_enter", "area_exit", "distance_threshold", "waypoint_reached", "target_range_enter"],
+)
+def test_unimplemented_spatial_event_types_are_rejected(event_type: str) -> None:
+    """No movement or geometry producer exists for these candidate event names."""
+
+    with pytest.raises(ValidationError):
+        MechanicEventV1(
+            event_id="unsupported_spatial_event",
+            event_type=event_type,
+            at_ms=0,
+        )
+
+
+def test_state_owner_scope_cannot_select_another_teammate() -> None:
+    """The IR cannot directly bind a timed State store to an arbitrary teammate."""
+
+    with pytest.raises(ValidationError):
+        MechanicStateSpecV1(
+            state_id="ally_window",
+            state_type="window",
+            lifecycle="timed",
+            duration_parameter_id="duration",
+            owner_scope="other",
+        )
 
 
 def test_counter_decrement_rejects_underflow_without_partial_mutation() -> None:

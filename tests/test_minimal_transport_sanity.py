@@ -24,7 +24,7 @@ class _FakeModel:
             invocation=ModelInvocationAudit(
                 session_id="minimal-sanity-test",
                 turn_number=1,
-                provider="opencode_go",
+                provider="deepseek",
                 model="deepseek-v4-pro",
                 outcome="success",
                 latency_ms=1.0,

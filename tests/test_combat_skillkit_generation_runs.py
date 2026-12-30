@@ -1,11 +1,35 @@
 from __future__ import annotations
 
 import sqlite3
+from multiprocessing import get_context
 
 import pytest
 
 from persistence import PersistenceUnitOfWork
 from persistence.errors import PersistenceWriteConflictError
+
+
+def _attempt_stale_run_update_from_child(database_path, ready, continue_event, outcomes) -> None:
+    with PersistenceUnitOfWork(database_path) as unit:
+        record = unit.combat_skillkit_generation_runs.get("run-cross-process-cas")
+    outcomes.put(("READ", record.revision))
+    ready.set()
+    if not continue_event.wait(timeout=5):
+        outcomes.put(("TIMEOUT", record.revision))
+        return
+
+    try:
+        with PersistenceUnitOfWork(database_path) as unit:
+            unit.combat_skillkit_generation_runs.update(
+                record.run_id,
+                expected_revision=record.revision,
+                status="RUNNING",
+                error=None,
+            )
+    except PersistenceWriteConflictError:
+        outcomes.put(("CAS_CONFLICT", record.revision))
+    else:
+        outcomes.put(("UNEXPECTED_UPDATE", record.revision))
 
 
 def _create_run(unit: PersistenceUnitOfWork, run_id: str = "run-mahiru"):
@@ -152,6 +176,51 @@ def test_success_transition_cannot_overwrite_a_concurrent_cancel_request(tmp_pat
     assert cancelled.cancel_requested is True
     assert current.cancel_requested is True
     assert current.status == "QUEUED"
+
+
+def test_generation_run_revision_cas_rejects_stale_writer_in_another_process(tmp_path) -> None:
+    database_path = tmp_path / "cross-process-cas.sqlite3"
+    with PersistenceUnitOfWork(database_path) as unit:
+        record = _create_run(unit, "run-cross-process-cas")
+
+    context = get_context("spawn")
+    ready = context.Event()
+    continue_event = context.Event()
+    outcomes = context.Queue()
+    process = context.Process(
+        target=_attempt_stale_run_update_from_child,
+        args=(database_path, ready, continue_event, outcomes),
+    )
+    process.start()
+    try:
+        assert ready.wait(timeout=10)
+        child_read = outcomes.get(timeout=5)
+        assert child_read == ("READ", record.revision)
+
+        with PersistenceUnitOfWork(database_path) as unit:
+            parent_update = unit.combat_skillkit_generation_runs.update(
+                record.run_id,
+                expected_revision=record.revision,
+                status="FAILED",
+                error={"code": "PARENT_WRITE"},
+            )
+        continue_event.set()
+        child_result = outcomes.get(timeout=10)
+        process.join(timeout=10)
+    finally:
+        continue_event.set()
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=5)
+
+    assert process.exitcode == 0
+    assert parent_update.revision == record.revision + 1
+    assert child_result == ("CAS_CONFLICT", record.revision)
+    with PersistenceUnitOfWork(database_path) as unit:
+        saved = unit.combat_skillkit_generation_runs.get(record.run_id)
+    assert saved.revision == parent_update.revision
+    assert saved.status == "FAILED"
+    assert saved.error == {"code": "PARENT_WRITE"}
 
 
 def test_cancel_request_loses_cleanly_after_success_commits(tmp_path) -> None:

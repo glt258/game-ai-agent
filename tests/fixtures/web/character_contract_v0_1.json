@@ -38,7 +38,7 @@
   },
   "generate_failure": {
     "http_status": 502,
-    "error_fields": ["code", "message", "stage", "retryable"]
+    "error_fields": ["code", "status_code", "message", "stage", "retryable"]
   },
   "repair_success": {
     "repair_performed": true,

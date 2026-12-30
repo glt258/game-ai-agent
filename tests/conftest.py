@@ -1,6 +1,7 @@
 import sys
+from collections.abc import Callable
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 import pytest
 
@@ -11,6 +12,27 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 def isolate_default_studio_database(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Keep default-app tests out of the developer's real app-data directory."""
     monkeypatch.setenv("GAME_AI_AGENT_DB_PATH", str(tmp_path / "studio.db"))
+
+
+@pytest.fixture(autouse=True)
+def isolate_web_diagnostics(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Keep TestClient diagnostics out of the developer's AppData directory."""
+
+    from web import app as web_app
+
+    monkeypatch.setattr(
+        web_app,
+        "_diagnostic_log_path",
+        lambda: tmp_path / "diagnostics" / "web-errors.jsonl",
+    )
+
+
+@pytest.fixture
+def combat_browser_url() -> Callable[[str], str]:
+    """Build URLs for the isolated browser frontend used by Combat acceptance."""
+
+    base_url = "http://127.0.0.1:3100/"
+    return lambda path: urljoin(base_url, path.lstrip("/"))
 
 
 @pytest.fixture(autouse=True)
@@ -47,19 +69,6 @@ def loopback_testclient_default(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(TestClient, "__init__", original_init, raising=True)
 
 
-@pytest.fixture
-def combat_browser_url():
-    """Build URLs for the isolated frontend launched by Combat browser acceptance."""
-    import os
-
-    base_url = os.environ.get("COMBAT_BROWSER_URL", "http://127.0.0.1:3000").rstrip("/")
-
-    def build_url(path: str) -> str:
-        return f"{base_url}/{path.lstrip('/')}"
-
-    return build_url
-
-
 @pytest.fixture(autouse=True)
 def isolate_combat_world(request, monkeypatch, tmp_path):
     """Fail closed on real Canon, user settings, databases and network in Combat tests.
@@ -68,13 +77,11 @@ def isolate_combat_world(request, monkeypatch, tmp_path):
     a standalone root into existing loader seams, including already imported
     aliases, so a missing fixture cannot fall back to packaged private data.
     """
-    if (
-        not request.path.name.startswith("test_combat_")
-        or request.path.parent.name == "reference_corpus"
-    ):
+    if not request.path.name.startswith("test_combat_"):
         return
+    import os
+
     if request.node.get_closest_marker("private_canon"):
-        import os
         if os.environ.get("COMBAT_PRIVATE_CANON") != "1":
             pytest.fail("Local-only Canon replay requires explicit COMBAT_PRIVATE_CANON=1; use -m 'not private_canon' for offline scope.", pytrace=False)
         return
@@ -82,8 +89,10 @@ def isolate_combat_world(request, monkeypatch, tmp_path):
     import io
     import socket
     import sqlite3
-    import along_street_resources
+
     from synthetic_combat_world import build_synthetic_combat_world
+
+    import along_street_resources
     from web.services import combat_world, llm_provider_settings, reference_characters
 
     world = build_synthetic_combat_world(tmp_path / "synthetic-world")
@@ -114,6 +123,10 @@ def isolate_combat_world(request, monkeypatch, tmp_path):
 
     monkeypatch.setattr(llm_provider_settings.LocalLLMProviderSettingsStore, "__init__", isolated_store)
     repository = Path(__file__).resolve().parents[1]
+    # The Reference Corpus has its own combat vocabulary and provenance tests.
+    # These may read packaged reference YAML, never project Canon or user data.
+    corpus_test = request.path.parent == repository / "tests/reference_corpus"
+    corpus_root = repository / "src/along_street_resources/data/reference_corpus"
     from runtime_paths import resolve_app_data_directory
     forbidden = (
         repository / "src/along_street_resources/data",
@@ -121,29 +134,30 @@ def isolate_combat_world(request, monkeypatch, tmp_path):
         resolve_app_data_directory().resolve(),
     )
     real_open, real_io_open = builtins.open, io.open
-    real_path_open = Path.open
 
-    def check_file(file):
+    def check_file(file, mode):
         if isinstance(file, (str, bytes, Path)):
             path = Path(file).resolve()
+            if (
+                corpus_test
+                and mode in {"r", "rt", "rb"}
+                and path.suffix == ".yaml"
+                and path.is_relative_to(corpus_root)
+            ):
+                return
             if any(path.is_relative_to(root) for root in forbidden):
                 raise AssertionError(f"Combat test attempted private Canon access: {path}")
 
     def guarded_open(file, *args, **kwargs):
-        check_file(file)
+        check_file(file, args[0] if args else kwargs.get("mode", "r"))
         return real_open(file, *args, **kwargs)
 
     def guarded_io_open(file, *args, **kwargs):
-        check_file(file)
+        check_file(file, args[0] if args else kwargs.get("mode", "r"))
         return real_io_open(file, *args, **kwargs)
-
-    def guarded_path_open(path, *args, **kwargs):
-        check_file(path)
-        return real_path_open(path, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "open", guarded_open)
     monkeypatch.setattr(io, "open", guarded_io_open)
-    monkeypatch.setattr(Path, "open", guarded_path_open)
     connect = sqlite3.connect
 
     def isolated_connect(database, *args, **kwargs):
@@ -154,12 +168,7 @@ def isolate_combat_world(request, monkeypatch, tmp_path):
                 if parsed.netloc not in {"", "localhost"}:
                     raise AssertionError("Combat tests cannot open remote SQLite file URIs")
                 raw_path = unquote(parsed.path)
-                if (
-                    sys.platform == "win32"
-                    and raw_path.startswith("/")
-                    and len(raw_path) > 2
-                    and raw_path[2] == ":"
-                ):
+                if os.name == "nt" and raw_path.startswith("/") and len(raw_path) > 2 and raw_path[2] == ":":
                     raw_path = raw_path[1:]
                 path = Path(raw_path).resolve()
             else:

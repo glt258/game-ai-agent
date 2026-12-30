@@ -11,6 +11,7 @@ from test_combat_skillkit_compact_generation import _concept_v2, _mechanics_v2
 from character_intelligence.combat_skillkit_creative_ir import (
     ALL_SKILL_SLOTS,
     COMBAT_SKILLKIT_AUTHORING_IR_V1,
+    COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1,
     CombatSkillKitAuthoringIRV1,
     CombatSkillKitMechanicIRV2,
     CreativeIRValidationError,
@@ -96,6 +97,21 @@ def _authoring_ir_v1_payload() -> dict:
         "states": mechanics["states"],
         "mechanism_notes": [],
     }
+
+
+def test_only_an_empty_extra_slot_placeholder_can_be_removed():
+    source = {"schema_version": COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1,
+              "skills": {**_mechanics_v2().model_dump(mode="json")["skills"], "extra": None}}
+    normalized, operations = normalize_stage_b_response_v2(source, _concept_v2())
+    validate_stage_b_skill_slots(normalized)
+    assert "extra" not in normalized["skills"] and source["skills"]["extra"] is None
+    assert any(op["source_path"] == "skills.extra" for op in operations)
+    for value in ({}, {"name": "another slot"}, False):
+        source["skills"]["extra"] = value
+        normalized, _ = normalize_stage_b_response_v2(source, _concept_v2())
+        with pytest.raises(CreativeIRValidationError) as blocked:
+            validate_stage_b_skill_slots(normalized)
+        assert any(issue["rule_code"] == "SKILL_SLOT_UNKNOWN" for issue in blocked.value.details["issues"])
 
 
 def test_stage_b_normalizer_applies_only_lossless_mechanic_field_rewrites() -> None:

@@ -61,6 +61,31 @@ def test_final_acceptance_console_rendering_is_cp1252_safe() -> None:
     assert r"\u6e38\u620f" in rendered
 
 
+def test_platform_acceptance_saves_and_reopens_an_offline_skill_kit(tmp_path, monkeypatch):
+    """Exercise both real API calls across a restart, without a frontend or external model."""
+    from fastapi.testclient import TestClient
+
+    from scripts.ci import final_platform_acceptance as acceptance
+    from web.app import create_app
+
+    database = tmp_path / "acceptance.sqlite3"
+
+    def request_json(base_url, method, path, payload=None):
+        response = client.request(method, path, json=payload)
+        response.raise_for_status()
+        return response.json()
+
+    monkeypatch.setattr(acceptance, "_request_json", request_json)
+    with TestClient(create_app(database_path=database, generation_mode="offline")) as client:
+        saved = acceptance._persist_once("http://127.0.0.1")
+        [association] = saved["associations"]
+        assert association["binding"]["artifact_digest"] == association["artifact"]["identity"]["artifact_digest"]
+        assert association["slot"] == "primary"
+    acceptance._assert_schema(database)
+    with TestClient(create_app(database_path=database, generation_mode="offline")) as client:
+        acceptance._verify_open("http://127.0.0.1", saved)
+
+
 def test_pyproject_has_explicit_p2_quality_boundaries() -> None:
     project = _toml()
     dev_dependencies = set(project["project"]["optional-dependencies"]["dev"])

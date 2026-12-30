@@ -40,7 +40,9 @@ def _preparer(world: _World, *, loaded_snapshots: list[dict | None] | None = Non
         return None
 
     def conflict_error(message: str) -> WebApplicationError:
-        return WebApplicationError("COMBAT_SKILLKIT_CONFLICT", message, status_code=409)
+        return WebApplicationError(
+            "COMBAT_SKILLKIT_CONFLICT", message, status_code=409, stage="combat_persistence", retryable=False,
+        )
 
     def world_error(error: CombatWorldError) -> WebApplicationError:
         return WebApplicationError("COMBAT_WORLD_RESOURCE_ERROR", str(error), status_code=422)
@@ -105,3 +107,47 @@ def test_request_preparation_bounds_context_and_carries_the_growth_snapshot() ->
     assert len(snapshots) == 1
     assert snapshots[0]["brief"] == "design a test skill"
     assert snapshots[0]["allow_unsaved_brief"] is False
+
+
+@pytest.mark.parametrize(("option", "allowed"), [
+    ({}, True),
+    ({"reuse_core_from_run_id": "a" * 32}, False),
+    ({"stop_after_stage": "skill_mechanics"}, False),
+    ({"stage_b_model_experiment": "experiment"}, False),
+    ({"comparison_run_id": "a" * 32}, False),
+    ({"authoring_bridge": {"allowed_skill_slots": ["q"]}}, False),
+])
+def test_full_v6_brief_is_independent_only_for_fresh_candidates(option, allowed) -> None:
+    character = SimpleNamespace(
+        kit={"source_world": "local_canon"}, context={}, source_fingerprint="current", display_name="合成角色",
+    )
+    preparer, snapshots = _preparer(_World(character))
+    payload = {
+        "character_id": "character-a", "brief": "新方向", "scope": ["all"],
+        "workflow_mode": "product_workbench_vnext", "generation_contract": "combat_designer_v6_unified",
+        **option,
+    }
+    if "authoring_bridge" in option:
+        with pytest.raises(WebApplicationError) as raised:
+            preparer.prepare(payload)
+        assert raised.value.code == "COMBAT_DESIGN_REQUEST_INVALID"
+    else:
+        preparer.prepare(payload)
+    assert snapshots[0]["allow_unsaved_brief"] is allowed
+
+
+def test_fresh_v6_does_not_start_from_an_old_character_source(monkeypatch) -> None:
+    character = SimpleNamespace(
+        kit={"source_world": "local_canon"}, context={}, source_fingerprint="current", display_name="合成角色",
+    )
+    preparer, _ = _preparer(_World(character))
+    monkeypatch.setattr(preparer, "_load_authoring_draft_snapshot", lambda *args, **kwargs: {
+        "draft_id": "draft-a", "revision": 1, "source_fingerprint": "stale",
+    })
+    with pytest.raises(WebApplicationError) as raised:
+        preparer.prepare({
+            "character_id": "character-a", "brief": "新方向", "scope": ["all"],
+            "workflow_mode": "product_workbench_vnext", "generation_contract": "combat_designer_v6_unified",
+            "authoring_draft_id": "draft-a", "authoring_draft_revision": 1,
+        })
+    assert raised.value.status_code == 409

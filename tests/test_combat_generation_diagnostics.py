@@ -51,6 +51,10 @@ def test_failure_category_uses_bounded_mechanic_and_provider_codes() -> None:
 
     assert mechanism_category == "MECHANISM_CONTRACT_INVALID"
     assert provider_category == "PROVIDER_TIMEOUT"
+    assert _generation_failure_category(
+        {"code": "COMBAT_SKILLKIT_AI_FAILED", "reason_code": "UNKNOWN"},
+        {"failure_category": "provider"}, stage="skill_mechanics", field_errors=[],
+    ) == "PROVIDER_REQUEST_FAILED"
 
 
 def test_unknown_failure_stages_use_a_fixed_safe_label() -> None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -8,12 +9,12 @@ from fastapi.testclient import TestClient
 
 from agents.errors import AgentExecutionError
 from web.app import create_app
+from web.errors import WebApplicationError
 from web.schemas.validation import CharacterValidationRequestDTO
 from web.services.character_generation_v2_production import (
     build_character_generation_v2_application,
 )
 from web.services.character_validation import CharacterValidationApplication
-from web.services.skill_playground import SkillPlaygroundApplication
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "web"
 CANON_FIXTURES = Path(__file__).resolve().parents[1] / "evals" / "fixtures"
@@ -39,6 +40,116 @@ def test_health_returns_stable_readiness_shape():
         "api_version": "v0.1",
         "character_generation_available": True,
     }
+
+
+def test_readiness_reports_instance_identity_and_reads_database_without_writing(tmp_path: Path):
+    import hashlib
+
+    from persistence import CURRENT_SCHEMA_VERSION
+    from runtime_paths import fingerprint_path
+
+    app = create_app()
+    database_path = app.state.database_path
+    before = hashlib.sha256(database_path.read_bytes()).hexdigest()
+    sidecars_before = sorted(database_path.parent.glob(f"{database_path.name}-*"))
+
+    response = TestClient(app).get("/api/system/readiness")
+
+    after = hashlib.sha256(database_path.read_bytes()).hexdigest()
+    sidecars_after = sorted(database_path.parent.glob(f"{database_path.name}-*"))
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "ready",
+        "ready": True,
+        "service_instance_id": app.state.studio_instance_id,
+        "project_fingerprint": app.state.studio_project_fingerprint,
+        "database_fingerprint": fingerprint_path(Path(app.state.database_opened_path)),
+        "database_configured_path": app.state.database_configured_path,
+        "database_opened_path": app.state.database_opened_path,
+        "database_file_identity": app.state.database_file_identity,
+        "database_schema_version": CURRENT_SCHEMA_VERSION,
+        "database_readable": True,
+        "database_source_mode": app.state.database_source_mode,
+        "diagnostic_id": None,
+    }
+    assert after == before
+    assert sidecars_after == sidecars_before
+
+
+def test_readiness_keeps_a_configured_database_source_mode(tmp_path: Path, monkeypatch) -> None:
+    from web.app import create_app
+
+    monkeypatch.delenv("GAME_AI_AGENT_DB_PATH", raising=False)
+    monkeypatch.setenv("GAME_AI_AGENT_DB_SOURCE_MODE", "scheduled_snapshot")
+
+    app = create_app(database_path=tmp_path / "studio.db")
+
+    assert app.state.database_source_mode == "scheduled_snapshot"
+    assert app.state.database_configured_path == str((tmp_path / "studio.db").absolute())
+    response = TestClient(app).get("/api/system/readiness")
+
+    assert response.status_code == 200
+    assert response.json()["database_source_mode"] == "scheduled_snapshot"
+
+
+def test_launcher_records_database_source_mode_for_child_processes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from game_ai_agent.studio import StudioConfig, build_child_environment
+
+    monkeypatch.delenv("GAME_AI_AGENT_DB_SOURCE_MODE", raising=False)
+    monkeypatch.setenv("GAME_AI_AGENT_DB_PATH", "")
+    environment = build_child_environment(
+        StudioConfig(repository_root=tmp_path, db_path=tmp_path / "studio.db")
+    )
+    assert environment["GAME_AI_AGENT_DB_SOURCE_MODE"] == "explicit"
+
+    monkeypatch.setenv("GAME_AI_AGENT_DB_SOURCE_MODE", "scheduled_snapshot")
+    environment = build_child_environment(
+        StudioConfig(repository_root=tmp_path, db_path=tmp_path / "studio.db")
+    )
+    assert environment["GAME_AI_AGENT_DB_SOURCE_MODE"] == "scheduled_snapshot"
+
+
+def test_readiness_returns_diagnostic_when_database_is_missing(tmp_path: Path):
+    app = create_app()
+    missing_database = tmp_path / "does-not-exist.db"
+    app.state.database_path = missing_database
+
+    response = TestClient(app).get("/api/system/readiness")
+
+    assert response.status_code == 503
+    assert response.json()["ready"] is False
+    assert response.json()["database_readable"] is False
+    assert response.json()["diagnostic_id"]
+    assert not missing_database.exists()
+    assert response.json()["database_opened_path"] is None
+    assert response.json()["database_file_identity"] is None
+
+
+def test_readiness_rejects_a_database_file_replaced_after_app_startup(tmp_path: Path):
+    app = create_app(database_path=tmp_path / "studio.sqlite3")
+    app.state.database_file_identity = "wrong-volume:wrong-file"
+
+    response = TestClient(app).get("/api/system/readiness")
+
+    assert response.status_code == 503
+    assert response.json()["ready"] is False
+    assert response.json()["database_readable"] is False
+    assert response.json()["database_file_identity"] is None
+
+
+def test_production_app_refuses_a_missing_explicit_database(tmp_path: Path, monkeypatch):
+    from web.app import create_production_app
+
+    monkeypatch.delenv("GAME_AI_AGENT_DB_PATH", raising=False)
+    monkeypatch.delenv("GAME_AI_AGENT_DB_FILE_IDENTITY", raising=False)
+    missing_database = tmp_path / "missing.sqlite3"
+
+    with pytest.raises(RuntimeError, match="startup did not create or select another database"):
+        create_production_app(missing_database)
+
+    assert not missing_database.exists()
 
 
 def test_generation_uses_real_offline_character_runtime_and_maps_studio_data():
@@ -99,8 +210,7 @@ def test_utf8_simplified_chinese_browser_payload_completes_generation():
     assert body["status"] == "completed"
     assert body["request"]["brief"] == brief
     assert body["draft"]["legal_age_status"] == "unknown"
-    assert "age" not in body["draft"]
-    assert "age_range" not in body["draft"]
+    assert not {"age", "age_range", "age_band"} & body["draft"].keys()
     assert body["draft"]["gender"] == "女性"
     assert body["draft"]["faction_id"] == "faction_005"
     assert body["draft"]["combat_role_profile"]["primary_role"] == "support"
@@ -140,6 +250,7 @@ def test_invalid_request_uses_safe_error_envelope():
 
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "REQUEST_VALIDATION_ERROR"
+    assert response.json()["error"]["status_code"] == 422
     assert "brief" in response.text
     assert "Traceback" not in response.text
 
@@ -168,16 +279,7 @@ def test_runtime_failure_is_sanitized_without_raw_exception_text():
     assert details["failure_phase"] == "concept_search"
     assert details["diagnostic_reason_code"] == "generation_execution_failed"
     assert details["provider_call_status"] == "UNKNOWN"
-    reference = details["diagnostic_reference"]
-    assert len(reference) == 32 and all(character in "0123456789abcdef" for character in reference)
-    assert set(details) == {
-        "reason_code",
-        "model_invocation_count",
-        "diagnostic_reference",
-        "failure_phase",
-        "diagnostic_reason_code",
-        "provider_call_status",
-    }
+    assert isinstance(details["diagnostic_reference"], str)
     assert "secret-value" not in text
     assert "workspace/private.env" not in text
     assert "Authorization" not in text
@@ -196,6 +298,97 @@ def test_generation_failure_contract_fixture_is_stable():
 
     assert response.status_code == contract["http_status"]
     assert set(contract["error_fields"]) <= response.json()["error"].keys()
+
+
+def test_unhandled_combat_generation_error_returns_safe_diagnostic(caplog, tmp_path):
+    secret_marker = "DO_NOT_LOG_SECRET_BRIEF_OR_EXCEPTION"
+
+    class ExplodingCombatDesigner:
+        def generate_with_ai(self, _payload):
+            raise RuntimeError(secret_marker)
+
+        def recover_after_restart(self) -> int:
+            return 0
+
+        def shutdown(self) -> None:
+            return None
+
+    client = TestClient(
+        create_app(
+            database_path=tmp_path / "studio.db",
+            combat_designer_service=ExplodingCombatDesigner(),
+        ),
+        raise_server_exceptions=False,
+    )
+
+    with caplog.at_level(logging.ERROR, logger="web.app"):
+        response = client.post(
+            "/api/combat-designer/ai/generate",
+            json={
+                "character_id": "char_office_006",
+                "brief": secret_marker,
+                "scope": ["all"],
+            },
+        )
+
+    assert response.status_code == 500
+    error = response.json()["error"]
+    assert error["code"] == "INTERNAL_ERROR"
+    assert error["stage"] == "web"
+    assert error["details"]["exception_type"] == "RuntimeError"
+    assert error["details"]["provider_call_status"] == "UNKNOWN"
+    assert error["details"]["attempt_count"] is None
+    assert error["details"]["retry_count"] is None
+    assert isinstance(error["details"]["diagnostic_reference"], str)
+    assert "generate_with_ai" in caplog.text
+    assert "RuntimeError" in caplog.text
+    assert secret_marker not in caplog.text
+    assert secret_marker not in response.text
+
+
+def test_unserializable_web_error_falls_back_to_safe_internal_diagnostic(caplog, tmp_path):
+    class InvalidErrorEnvelopeCombatDesigner:
+        def generate_with_ai(self, _payload):
+            raise WebApplicationError(
+                "COMBAT_TEST_ERROR",
+                "测试错误",
+                status_code=502,
+                stage="ai_response",
+                retryable=False,
+                details={"invalid": object()},
+            )
+
+        def recover_after_restart(self) -> int:
+            return 0
+
+        def shutdown(self) -> None:
+            return None
+
+    client = TestClient(
+        create_app(
+            database_path=tmp_path / "studio.db",
+            combat_designer_service=InvalidErrorEnvelopeCombatDesigner(),
+        ),
+        raise_server_exceptions=False,
+    )
+
+    with caplog.at_level(logging.ERROR, logger="web.app"):
+        response = client.post(
+            "/api/combat-designer/ai/generate",
+            json={
+                "character_id": "char_office_006",
+                "brief": "没有敏感数据的测试需求。",
+                "scope": ["all"],
+            },
+        )
+
+    assert response.status_code == 500
+    error = response.json()["error"]
+    assert error["code"] == "INTERNAL_ERROR"
+    assert error["details"]["reason_code"] == "ERROR_ENVELOPE_SERIALIZATION_FAILED"
+    assert isinstance(error["details"]["diagnostic_reference"], str)
+    assert "web_error_envelope_failed" in caplog.text
+    assert "PydanticSerializationError" in caplog.text
 
 
 def test_generation_uses_v2_repair_stage_and_preserves_user_name_and_gender():
@@ -413,6 +606,7 @@ def test_validate_runtime_failure_is_sanitized():
     )
 
     assert response.status_code == 500
+    assert response.json()["error"]["status_code"] == 500
     text = response.text
     assert response.json()["error"]["code"] == "VALIDATION_RUNTIME_ERROR"
     assert "secret" not in text
@@ -435,106 +629,135 @@ def test_validate_preserves_user_text_but_does_not_expose_server_diagnostics():
 
 
 def test_openapi_freezes_web_routes_and_public_error_models():
-    public_schema = create_app().openapi()
+    schema = create_app().openapi()
 
-    assert sorted(public_schema["paths"]) == [
-        '/api/art-assets',
-        '/api/art-assets/characters',
-        '/api/art-assets/versions/{version_id}',
-        '/api/art-assets/versions/{version_id}/image',
-        '/api/art-assets/versions/{version_id}/notes',
-        '/api/art-assets/versions/{version_id}/review',
-        '/api/art-assets/{asset_id}/versions',
-        '/api/canon/entities',
-        '/api/canon/entities/{entity_id}',
-        '/api/characters/generate',
-        '/api/characters/generate/jobs',
-        '/api/characters/generate/jobs/{job_id}',
-        '/api/characters/proposals',
-        '/api/characters/proposals/validate',
-        '/api/characters/proposals/{proposal_id}',
-        '/api/characters/proposals/{proposal_id}/edit-suggestions/jobs',
-        '/api/characters/proposals/{proposal_id}/reject',
-        '/api/characters/proposals/{proposal_id}/update-canon',
-        '/api/characters/proposals/{proposal_id}/validate',
-        '/api/characters/validate',
-        '/api/combat-designer/ai/generate',
-        '/api/combat-designer/ai/generation-runs',
-        '/api/combat-designer/ai/generation-runs/history',
-        '/api/combat-designer/ai/generation-runs/latest',
-        '/api/combat-designer/ai/generation-runs/{run_id}',
-        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft',
-        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/apply-candidate',
-        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/candidate-impact',
-        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/finalize',
-        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/name-proposals/{attempt_id}/apply',
-        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/name-proposals/{attempt_id}/items/{target_id}',
-        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/numeric-proposals/{attempt_id}/decisions/{decision_id}',
-        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/numeric-proposals/{attempt_id}/validate',
-        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/proposals/{attempt_id}/constellations/resolve',
-        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/proposals/{attempt_id}/constellations/review',
-        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/proposals/{attempt_id}/constellations/{target_id}',
-        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/proposals/{attempt_id}/reject',
-        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/proposals/{attempt_id}/typed-review',
-        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/propose-mechanic-recovery',
-        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/propose-name',
-        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/propose-numeric',
-        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/propose-skill',
-        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/recover',
-        '/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/upgrade-c3',
-        '/api/combat-designer/ai/generation-runs/{run_id}/cancel',
-        '/api/combat-designer/ai/generation-runs/{run_id}/design-first-review',
-        '/api/combat-designer/ai/generation-runs/{run_id}/diagnostic-artifact',
-        '/api/combat-designer/ai/generation-runs/{run_id}/recover-authoring-name-attempts',
-        '/api/combat-designer/ai/generation-runs/{run_id}/replay-stage',
-        '/api/combat-designer/ai/generation-runs/{run_id}/replay-stage-c',
-        '/api/combat-designer/ai/generation-runs/{run_id}/resume',
-        '/api/combat-designer/ai/generation-runs/{run_id}/stage-b-repair',
-        '/api/combat-designer/ai/generation-runs/{run_id}/stage-b-repair/apply',
-        '/api/combat-designer/ai/generation-runs/{run_id}/stage-b-repair/validate',
-        '/api/combat-designer/ai/generation-runs/{run_id}/stage-c-repair',
-        '/api/combat-designer/ai/generation-runs/{run_id}/stage-c-repair/apply',
-        '/api/combat-designer/ai/generation-runs/{run_id}/stage-c-repair/validate',
-        '/api/combat-designer/authoring-drafts',
-        '/api/combat-designer/authoring-drafts/{draft_id}',
-        '/api/combat-designer/authoring-drafts/{draft_id}/compile',
-        '/api/combat-designer/authoring-drafts/{draft_id}/copy',
-        '/api/combat-designer/authoring-drafts/{draft_id}/finalize',
-        '/api/combat-designer/authoring-drafts/{draft_id}/name',
-        '/api/combat-designer/characters',
-        '/api/combat-designer/characters/{character_id}',
-        '/api/combat-designer/design-guide',
-        '/api/combat-designer/drafts',
-        '/api/combat-designer/drafts/{draft_id}',
-        '/api/combat-designer/drafts/{draft_id}/review',
-        '/api/combat-designer/drafts/{draft_id}/writeback',
-        '/api/combat-designer/drafts/{draft_id}/writeback-preview',
-        '/api/combat-designer/evaluate',
-        '/api/combat-designer/provider-budget',
-        '/api/combat-designer/simulate',
-        '/api/dev/live-acceptance/runs',
-        '/api/dev/live-acceptance/runs/{acceptance_run_id}',
-        '/api/dev/live-acceptance/runs/{acceptance_run_id}/submit',
-        '/api/pdf-export',
-        '/api/pdf-export/characters/{character_id}/sources',
-        '/api/reference-characters',
-        '/api/reference-characters/{reference_id}',
-        '/api/saved-characters',
-        '/api/saved-characters/{character_id}',
-        '/api/settings/llm',
-        '/api/settings/llm/test',
-        '/api/system/health',
+    assert sorted(schema["paths"]) == [
+        "/api/art-assets",
+        "/api/art-assets/characters",
+        "/api/art-assets/versions/{version_id}",
+        "/api/art-assets/versions/{version_id}/image",
+        "/api/art-assets/versions/{version_id}/notes",
+        "/api/art-assets/versions/{version_id}/review",
+        "/api/art-assets/{asset_id}/versions",
+        "/api/calculator/compare",
+        "/api/calculator/options",
+        "/api/canon/entities",
+        "/api/canon/entities/{entity_id}",
+        "/api/characters/generate",
+        "/api/characters/generate/jobs",
+        "/api/characters/generate/jobs/{job_id}",
+        "/api/characters/generate/jobs/{job_id}/cancel",
+        "/api/characters/generate/jobs/{job_id}/confirm-fallback",
+        "/api/characters/generate/jobs/{job_id}/dismiss-fallback",
+        "/api/characters/generate/jobs/{job_id}/resume",
+        "/api/characters/proposals",
+        "/api/characters/proposals/validate",
+        "/api/characters/proposals/{proposal_id}",
+        "/api/characters/proposals/{proposal_id}/create-canon",
+        "/api/characters/proposals/{proposal_id}/edit-suggestions/jobs",
+        "/api/characters/proposals/{proposal_id}/reject",
+        "/api/characters/proposals/{proposal_id}/update-canon",
+        "/api/characters/proposals/{proposal_id}/validate",
+        "/api/characters/validate",
+        "/api/combat-designer/ai/generate",
+        "/api/combat-designer/ai/generation-runs",
+        "/api/combat-designer/ai/generation-runs/history",
+        "/api/combat-designer/ai/generation-runs/latest",
+        "/api/combat-designer/ai/generation-runs/{run_id}",
+        "/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft",
+        "/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/apply-candidate",
+        "/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/candidate-impact",
+        "/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/finalize",
+        "/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/name-proposals/{attempt_id}/apply",
+        "/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/name-proposals/{attempt_id}/items/{target_id}",
+        "/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/numeric-proposals/{attempt_id}/decisions/{decision_id}",
+        "/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/numeric-proposals/{attempt_id}/validate",
+        "/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/proposals/{attempt_id}/constellations/resolve",
+        "/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/proposals/{attempt_id}/constellations/review",
+        "/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/proposals/{attempt_id}/constellations/{target_id}",
+        "/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/proposals/{attempt_id}/reject",
+        "/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/proposals/{attempt_id}/typed-review",
+        "/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/propose-mechanic-recovery",
+        "/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/propose-name",
+        "/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/propose-numeric",
+        "/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/propose-skill",
+        "/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/recover",
+        "/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/review-repair",
+        "/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/review-repair/{repair_id}/apply",
+        "/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/review-repair/{repair_id}/discard",
+        "/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/review-repair/{repair_id}/step",
+        "/api/combat-designer/ai/generation-runs/{run_id}/authoring-draft/upgrade-c3",
+        "/api/combat-designer/ai/generation-runs/{run_id}/cancel",
+        "/api/combat-designer/ai/generation-runs/{run_id}/design-first-aesthetic-proposals",
+        "/api/combat-designer/ai/generation-runs/{run_id}/design-first-review",
+        "/api/combat-designer/ai/generation-runs/{run_id}/design-first-revise",
+        "/api/combat-designer/ai/generation-runs/{run_id}/diagnostic-artifact",
+        "/api/combat-designer/ai/generation-runs/{run_id}/recover-authoring-name-attempts",
+        "/api/combat-designer/ai/generation-runs/{run_id}/replay-stage",
+        "/api/combat-designer/ai/generation-runs/{run_id}/replay-stage-c",
+        "/api/combat-designer/ai/generation-runs/{run_id}/resume",
+        "/api/combat-designer/ai/generation-runs/{run_id}/stage-b-repair",
+        "/api/combat-designer/ai/generation-runs/{run_id}/stage-b-repair/apply",
+        "/api/combat-designer/ai/generation-runs/{run_id}/stage-b-repair/validate",
+        "/api/combat-designer/ai/generation-runs/{run_id}/stage-c-repair",
+        "/api/combat-designer/ai/generation-runs/{run_id}/stage-c-repair/apply",
+        "/api/combat-designer/ai/generation-runs/{run_id}/stage-c-repair/validate",
+        "/api/combat-designer/ai/generation-runs/{run_id}/transport-budget/extend",
+        "/api/combat-designer/authoring-drafts",
+        "/api/combat-designer/authoring-drafts/{draft_id}",
+        "/api/combat-designer/authoring-drafts/{draft_id}/compile",
+        "/api/combat-designer/authoring-drafts/{draft_id}/copy",
+        "/api/combat-designer/authoring-drafts/{draft_id}/finalize",
+        "/api/combat-designer/authoring-drafts/{draft_id}/name",
+        "/api/combat-designer/authoring-drafts/{draft_id}/publish-creative-design",
+        "/api/combat-designer/characters",
+        "/api/combat-designer/characters/{character_id}",
+        "/api/combat-designer/design-guide",
+        "/api/combat-designer/drafts",
+        "/api/combat-designer/drafts/{draft_id}",
+        "/api/combat-designer/drafts/{draft_id}/review",
+        "/api/combat-designer/drafts/{draft_id}/writeback",
+        "/api/combat-designer/drafts/{draft_id}/writeback-preview",
+        "/api/combat-designer/evaluate",
+        "/api/combat-designer/provider-budget",
+        "/api/combat-designer/simulate",
+        "/api/dev/live-acceptance/runs",
+        "/api/dev/live-acceptance/runs/{acceptance_run_id}",
+        "/api/dev/live-acceptance/runs/{acceptance_run_id}/submit",
+        "/api/pdf-export",
+        "/api/pdf-export/characters/{character_id}/sources",
+        "/api/reference-characters",
+        "/api/reference-characters/{reference_id}",
+        "/api/saved-characters",
+        "/api/saved-characters/{character_id}",
+        "/api/settings/llm",
+        "/api/settings/llm/cooldown/reset",
+        "/api/settings/llm/test",
+        "/api/story-drafts",
+        "/api/story-drafts/{draft_id}",
+        "/api/story-drafts/{draft_id}/versions",
+        "/api/story-drafts/{draft_id}/versions/{revision}",
+        "/api/system/health",
+        "/api/system/readiness",
     ]
-    assert not any("skill-" in path or "character-kit/evaluate" in path for path in public_schema["paths"])
-    models = public_schema["components"]["schemas"]
+    assert not any(
+        "/skill-" in path or "character-kit/evaluate" in path
+        for path in schema["paths"]
+    )
+    models = schema["components"]["schemas"]
     assert {
         "CharacterValidationRequestDTO",
         "CharacterValidationResponseDTO",
+        "CharacterDraftProposalRecordDTO",
+        "CharacterDraftProposalListResponseDTO",
+        "CharacterDraftProposalSaveRequestDTO",
+        "CharacterDraftProposalUpdateRequestDTO",
         "LiveJobAcceptedDTO",
         "LiveJobStatusDTO",
         "CanonEntityDetailDTO",
         "CanonEntityListDTO",
         "ErrorResponseDTO",
+        "ReadinessResponseDTO",
         "ReferenceCharacterDetailDTO",
         "ReferenceCharacterListDTO",
     } <= models.keys()

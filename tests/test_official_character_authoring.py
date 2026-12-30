@@ -288,8 +288,8 @@ def test_live_renderer_distinguishes_provider_success_from_draft_validation_fail
         ModelInvocationAudit(
             "live-session",
             7,
-            "opencode_go",
-            "deepseek-v4.1-flash",
+            "deepseek",
+            "deepseek-flash",
             "success",
             12.0,
             0,
@@ -428,8 +428,8 @@ def test_live_failure_renderer_keeps_success_invocation_audit_for_agent_failure(
         ModelInvocationAudit(
             "live-session",
             2,
-            "opencode_go",
-            "deepseek-v4.1-flash",
+            "deepseek",
+            "deepseek-flash",
             "success",
             12.0,
             0,

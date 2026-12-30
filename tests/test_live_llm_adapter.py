@@ -6,6 +6,7 @@ from dataclasses import replace
 from typing import Any
 
 import pytest
+from synthetic_story_world import STORY_ID, build_synthetic_story_repository
 
 from agents import (
     PROVIDER_PROFILES,
@@ -23,10 +24,11 @@ from agents import (
     ProviderToolCall,
     ToolDefinition,
 )
-from character_intelligence.combat_skillkit_creative_ir import COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2
+from character_intelligence.combat_skillkit_creative_ir import (
+    COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2,
+)
 from knowledge import KnowledgeResolver
 from story import StoryRuntime
-from synthetic_story_world import STORY_ID, build_synthetic_story_repository
 
 PUBLIC_STATEMENT = "临洲公共安全联席体系是警务、消防、急救和大型活动安全之间的协作机制，不是独立的能力管理机关。"
 
@@ -415,6 +417,40 @@ def test_structural_recovery_response_keeps_its_partial_draft_object_contract():
 
 def test_malformed_planner_proposal_json_is_rejected_by_object_parser():
     client = FakeProviderClient([ProviderCompletion(text="{not-json")])
+    adapter = LiveLLMAdapter(
+        client,
+        provider="deepseek",
+        model="deepseek-flash",
+        max_retries=0,
+    )
+
+    with pytest.raises(ModelMalformedResponseError, match="Planner proposal"):
+        adapter.generate(_planner_prompt())
+
+    assert len(client.requests) == 1
+
+
+def test_concatenated_json_objects_recover_complete_non_strict_planner_payload():
+    concatenated = (
+        '{"narrative_role":{"dramatic_function":"stub"}}\n'
+        '{"narrative_role":{"dramatic_function":"core"},"character_naming":{"proposal_version":"naming_proposal_v2","candidates":[],"selected_candidate_index":1}}'
+    )
+    client = FakeProviderClient([ProviderCompletion(text=concatenated)])
+    adapter = LiveLLMAdapter(
+        client,
+        provider="deepseek",
+        model="deepseek-flash",
+        max_retries=0,
+    )
+
+    turn = adapter.generate(_planner_prompt())
+    assert turn.structured_output["narrative_role"]["dramatic_function"] == "core"
+    assert turn.structured_output["character_naming"]["proposal_version"] == "naming_proposal_v2"
+    assert len(client.requests) == 1
+
+
+def test_concatenated_json_with_trailing_garbage_stays_rejected():
+    client = FakeProviderClient([ProviderCompletion(text='{"a":1}\ngarbage\n{"b":2}')])
     adapter = LiveLLMAdapter(
         client,
         provider="deepseek",
@@ -1088,3 +1124,221 @@ def test_live_request_contains_only_safe_views_not_canon_stores(story_setup):
     assert "错误能力标签影响公共安全现场决策" not in payload
     assert "authorizations.yaml" not in payload.lower()
     assert "explicit_grants" not in payload
+
+
+def _skill_name_sampling_prompt():
+    from character_intelligence.combat_skillkit_creative_ir import COMBAT_AUTHORING_NAME_IR_V1
+
+    return replace(
+        _planner_prompt(),
+        response_format=COMBAT_AUTHORING_NAME_IR_V1,
+        invocation_purpose="combat_skillkit_authoring_name",
+    )
+
+
+def _skill_name_completion():
+    from character_intelligence.combat_skillkit_creative_ir import COMBAT_AUTHORING_NAME_IR_V1
+
+    return ProviderCompletion(text=json.dumps({
+        "schema_version": COMBAT_AUTHORING_NAME_IR_V1,
+        "target_type": "skill",
+        "target_id": "e",
+        "items": [{
+            "target_id": "e",
+            "candidates": [{
+                "name": "借过",
+                "rationale": "口语中的轻巧反差。",
+                "style": "口语",
+                "theme_association": "创作联想",
+            }],
+        }],
+    }, ensure_ascii=False))
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "expected"),
+    [
+        ("deepseek", "deepseek-flash", {"temperature": 1.05}),
+        ("deepseek", "deepseek-v4-flash", {"temperature": 1.05}),
+        ("deepseek_official", "deepseek-v4-pro", {"thinking": "enabled"}),
+        ("openai_compatible", "custom-local-model", {}),
+    ],
+)
+def test_sampling_overrides_are_limited_to_declared_skill_naming_models(provider, model, expected):
+    client = FakeProviderClient([_skill_name_completion()])
+    adapter = LiveLLMAdapter(client, provider=provider, model=model, max_retries=0)
+
+    adapter.generate(_skill_name_sampling_prompt())
+
+    request = client.requests[0]
+    for key, value in expected.items():
+        assert request[key] == value
+    if "temperature" not in expected:
+        assert "temperature" not in request
+    if "thinking" not in expected:
+        assert "thinking" not in request
+    if provider == "deepseek_official":
+        assert "temperature" not in request
+
+
+def test_non_naming_deepseek_task_keeps_default_sampling_behavior():
+    client = FakeProviderClient([_skill_name_completion()])
+    prompt = replace(
+        _skill_name_sampling_prompt(),
+        invocation_purpose="combat_skillkit_skill_mechanics",
+    )
+    adapter = LiveLLMAdapter(
+        client,
+        provider="deepseek_official",
+        model="deepseek-v4-pro",
+        max_retries=0,
+    )
+
+    adapter.generate(prompt)
+
+    assert "temperature" not in client.requests[0]
+    assert "thinking" not in client.requests[0]
+
+
+@pytest.mark.parametrize(
+    ("invocation_purpose", "expected_temp"),
+    [
+        ("combat_skillkit_authoring_name", 1.05),
+        ("combat_design_first_aesthetic", 1.05),
+        ("character_concept_search_v2", 1.05),
+        ("character_planner_v1", 1.0),
+        ("combat_skillkit_mechanic_directions", 1.0),
+        ("combat_skillkit_design_first", 0.95),
+        ("combat_skillkit_core_concept", 0.9),
+    ],
+)
+def test_creative_ideation_purposes_enable_temperature_on_chat_models(invocation_purpose, expected_temp):
+    for provider, model in (
+        ("deepseek", "deepseek-chat"),
+        ("deepseek", "deepseek-flash"),
+        ("openai", "gpt-4o"),
+        ("openai", "gpt-4.1-mini"),
+    ):
+        client = FakeProviderClient([_skill_name_completion()])
+        prompt = replace(_skill_name_sampling_prompt(), invocation_purpose=invocation_purpose)
+        adapter = LiveLLMAdapter(client, provider=provider, model=model, max_retries=0)
+        adapter.generate(prompt)
+        assert client.requests[0]["temperature"] == expected_temp
+        assert "thinking" not in client.requests[0]
+
+    for provider, model in (
+        ("deepseek", "deepseek-reasoner"),
+        ("deepseek_official", "deepseek-v4-pro"),
+    ):
+        client = FakeProviderClient([_skill_name_completion()])
+        prompt = replace(_skill_name_sampling_prompt(), invocation_purpose=invocation_purpose)
+        adapter = LiveLLMAdapter(client, provider=provider, model=model, max_retries=0)
+        adapter.generate(prompt)
+        assert client.requests[0]["thinking"] == "enabled"
+        assert "temperature" not in client.requests[0]
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "invocation_purpose"),
+    [
+        ("openai", "o3-mini", "character_planner_v1"),
+        ("openai", "gpt-5", "combat_skillkit_authoring_name"),
+        ("openai", "contract-model", "character_concept_search_v2"),
+        ("deepseek", "deepseek-chat", "combat_skillkit_skill_mechanics"),
+        ("deepseek", "deepseek-chat", "combat_skillkit_numeric_constellations"),
+        ("deepseek", "deepseek-chat", "character_repair"),
+        ("deepseek", "deepseek-chat", "combat_skillkit_core_concept_repair"),
+        ("deepseek", "deepseek-chat", "structural_recovery"),
+        ("deepseek", "deepseek-chat", "generation"),
+    ],
+)
+def test_strict_repair_and_reasoning_models_keep_default_sampling(provider, model, invocation_purpose):
+    client = FakeProviderClient([_skill_name_completion()])
+    prompt = replace(_skill_name_sampling_prompt(), invocation_purpose=invocation_purpose)
+    adapter = LiveLLMAdapter(client, provider=provider, model=model, max_retries=0)
+
+    adapter.generate(prompt)
+
+    assert "temperature" not in client.requests[0]
+    assert "thinking" not in client.requests[0]
+
+
+def test_tool_turn_keeps_thinking_disabled_even_for_creative_purpose():
+    client = FakeProviderClient(
+        [ProviderCompletion(tool_calls=(ProviderToolCall("call-1", "search_lore", {}),))]
+    )
+    prompt = replace(
+        _skill_name_sampling_prompt(),
+        invocation_purpose="character_planner_v1",
+        response_format="character_authoring_action",
+        available_tools=(ToolDefinition("search_lore", "Search", {"type": "object"}),),
+    )
+    adapter = LiveLLMAdapter(client, provider="deepseek", model="deepseek-reasoner", max_retries=0)
+
+    adapter.generate(prompt)
+
+    assert client.requests[0]["thinking"] == "disabled"
+    assert "temperature" not in client.requests[0]
+
+
+def test_openai_transport_merges_naming_controls_over_profile_defaults_without_network():
+    from types import SimpleNamespace
+
+    from agents.openai_provider import OpenAIChatClient
+
+    class CapturingCompletions:
+        def __init__(self):
+            self.request = None
+
+        def create(self, **request):
+            self.request = request
+            message = SimpleNamespace(content="{}", tool_calls=None)
+            choice = SimpleNamespace(message=message, finish_reason="stop")
+            return SimpleNamespace(choices=[choice], usage=None, _request_id=None)
+
+    completions = CapturingCompletions()
+    sdk_client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    profile = PROVIDER_PROFILES["deepseek_official"]
+    client = OpenAIChatClient(
+        api_key="synthetic-test-key",
+        request_options=profile.provider_options,
+        sdk_client=sdk_client,
+    )
+
+    client.complete(model="deepseek-flash", messages=[], tools=[], timeout_seconds=1, temperature=1.05)
+    assert completions.request["temperature"] == 1.05
+    assert completions.request["extra_body"]["thinking"] == {"type": "disabled"}
+
+    client.complete(model="deepseek-v4-pro", messages=[], tools=[], timeout_seconds=1, thinking="enabled")
+    assert "temperature" not in completions.request
+    assert completions.request["extra_body"]["thinking"] == {"type": "enabled"}
+
+
+def test_concept_search_unwraps_fenced_and_lightly_malformed_json():
+    fenced = '```json\n{"concepts": [{"concept_id": "c1",}],}\n```'
+    prose_fenced = '下面是三个候选方向：\n```json\n{"concepts": [{"concept_id": "c1", "note": "第一行\n第二行"}]}\n```\n'
+    prose_plain = '结果如下：{"concepts": [{"concept_id": "c1"}], "resolved_intent": null}'
+    for raw in (fenced, prose_fenced, prose_plain):
+        client = FakeProviderClient([ProviderCompletion(text=raw, finish_reason="stop")])
+        adapter = LiveLLMAdapter(client, provider="deepseek", model="deepseek-flash", max_retries=0)
+        prompt = replace(_planner_prompt(), response_format="character_concept_search")
+        turn = adapter.generate(prompt)
+        assert isinstance(turn.structured_output, dict)
+        assert turn.structured_output["concepts"][0]["concept_id"] == "c1"
+
+
+def test_invalid_json_logs_safe_structural_parse_diagnostic_without_raw_content(caplog):
+    raw = '{"concepts": [secret-marker-never-logged'
+    client = FakeProviderClient([ProviderCompletion(text=raw, finish_reason="stop", http_status=200)])
+    adapter = LiveLLMAdapter(client, provider="deepseek", model="deepseek-flash", max_retries=0)
+    prompt = replace(_planner_prompt(), response_format="character_concept_search")
+
+    with pytest.raises(ModelMalformedResponseError) as captured:
+        adapter.generate(prompt)
+
+    assert captured.value.reason_code == "INVALID_JSON"
+    assert "parse_diag=err=" in caplog.text
+    assert "starts_brace=yes" in caplog.text
+    assert "secret-marker-never-logged" not in caplog.text
+
+

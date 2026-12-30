@@ -169,13 +169,7 @@ def test_concurrent_immediate_transactions_surface_retryable_sqlite_lock(tmp_pat
         first_writer.result(timeout=5)
 
     assert isinstance(lock_error, sqlite3.OperationalError)
-    error_code = getattr(lock_error, "sqlite_errorcode", None)
-    if error_code is None:
-        # Python 3.10 omits sqlite_errorcode; preserve the same lock-contention
-        # contract through SQLite's stable operational error message.
-        assert "database is locked" in str(lock_error).lower()
-    else:
-        assert error_code & 0xFF == sqlite3.SQLITE_BUSY
+    assert lock_error.sqlite_errorcode & 0xFF == sqlite3.SQLITE_BUSY
 
 
 def test_parallel_first_open_serializes_schema_bootstrap(tmp_path) -> None:
@@ -184,18 +178,35 @@ def test_parallel_first_open_serializes_schema_bootstrap(tmp_path) -> None:
     workers = 16
     barrier = Barrier(workers)
 
-    def open_database(_index: int) -> int | str:
+    def open_database(_index: int) -> int:
         barrier.wait(timeout=5)
-        try:
-            with PersistenceUnitOfWork(database_path, busy_timeout_ms=0) as unit:
-                return unit.schema_version
-        except Exception as error:
-                return f"{type(error).__name__}: {error}"
+        with PersistenceUnitOfWork(database_path, busy_timeout_ms=0) as unit:
+            assert unit.busy_timeout_ms == 0
+            return unit.schema_version
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
         results = list(executor.map(open_database, range(workers)))
 
     assert results == [11] * workers
+
+
+def test_unrelated_databases_can_validate_in_parallel(tmp_path, monkeypatch):
+    """A slow validation must never hold a process-wide schema lock."""
+    validating = Barrier(2, timeout=5)
+    validate = PersistenceUnitOfWork._validate_schema
+
+    def validate_together(unit):
+        validating.wait()
+        validate(unit)
+
+    monkeypatch.setattr(PersistenceUnitOfWork, "_validate_schema", validate_together)
+
+    def open_database(name):
+        with PersistenceUnitOfWork(tmp_path / name, busy_timeout_ms=0) as unit:
+            return unit.schema_version
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        assert list(executor.map(open_database, ["a.sqlite3", "b.sqlite3"])) == [11, 11]
 
 
 def test_schema_v6_migration_adds_proposal_storage_without_dropping_existing_data(

@@ -259,11 +259,20 @@ def test_story_role_overreach_fails():
     assert CanonFindingCode.STORY_ROLE_OVERREACH in _codes(report)
 
 
-def test_hard_age_constraint_fails():
+def test_explicit_legal_age_status_constraint_fails():
     draft, request = _case("good")
-    request = replace(request, hard_constraints=("legal_age_status=adult",))
-    report = CanonChecker().check(replace(draft, legal_age_status="minor"), request=request)
+    report = CanonChecker().check(replace(draft, legal_age_status="unknown"), request=request)
     assert CanonFindingCode.HARD_CONSTRAINT_VIOLATION in _codes(report)
+
+
+def test_unknown_legal_age_status_is_not_treated_as_adult_for_frontline_work():
+    draft, _ = _case("good")
+    changed = replace(draft, legal_age_status="unknown", occupation="消防员")
+
+    report = CanonChecker().check(changed)
+
+    assert CanonFindingCode.LEGAL_AGE_STATUS_UNRESOLVED in _codes(report)
+    assert report.status == CanonCheckStatus.WARN
 
 
 def test_soft_preference_does_not_fail():
@@ -384,6 +393,37 @@ def test_invalid_draft_status_and_canonical_id_fail():
     report = CanonChecker().check(changed)
     assert CanonFindingCode.INVALID_DRAFT_STATUS in _codes(report)
     assert CanonFindingCode.EXISTING_CHARACTER_CONFLICT in _codes(report)
+
+
+def test_explicit_existing_character_update_validates_same_id_without_allowing_other_collisions():
+    draft, _ = _case("good")
+    checker = CanonChecker()
+    target_id = "char_launch_004"
+    target = checker.context.resolver.characters[target_id]
+    target_name = target["name"]["display_name"]
+    target_occupation = target["basic_profile"]["occupation"]
+    update = replace(
+        draft,
+        canonical_character_id=target_id,
+        name=target_name,
+        occupation=target_occupation,
+    )
+
+    accepted = checker.check(
+        update,
+        existing_character_update_id=target_id,
+    )
+
+    assert accepted.status == CanonCheckStatus.PASS
+    assert CanonFindingCode.EXISTING_CHARACTER_CONFLICT not in _codes(accepted)
+    assert CanonFindingCode.DUPLICATE_CHARACTER_CONCEPT not in _codes(accepted)
+
+    mismatched = checker.check(
+        update,
+        existing_character_update_id="char_launch_005",
+    )
+    assert mismatched.status == CanonCheckStatus.FAIL
+    assert CanonFindingCode.INVALID_DRAFT_STATUS in _codes(mismatched)
 
 
 def test_negative_polarity_does_not_support_positive_claim():

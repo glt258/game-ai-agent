@@ -24,7 +24,7 @@ from test_combat_skillkit_compact_generation import _base_kit, _concept_v2, _mec
 
 from agents.response_contracts import response_contract_for
 from agents.errors import ModelMalformedResponseError
-from agents.live_llm import LiveLLMAdapter
+from agents.live_llm import LiveLLMAdapter, parse_stage_b_response
 from character_intelligence.combat_skillkit_creative_ir import (
     COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2,
     COMBAT_SKILLKIT_AUTHORING_IR_V1,
@@ -749,6 +749,107 @@ def test_partial_stage_b_diagnostics_reports_only_provable_e_issues():
         CombatSkillKitMechanicIntentIRV1.model_validate(candidate)
 
 
+def _intent_with_shared_state_consumption():
+    """Multiple skills share a timed state, while passive uses a different state."""
+    candidate = _legacy_mechanics_as_intent(_authoring_ir_v1_payload(r_status="DEFINED"))
+    skills = candidate["skills"]
+    apply_mark = copy.deepcopy(skills["e"]["actions"][2])
+    apply_mark["timing_intent"] = "support_entry"
+    skills["support"]["actions"].append(apply_mark)
+    damage, _, consume = skills["r"]["actions"]
+    damage.update(timing_intent="state_consumed", condition_state=copy.deepcopy(consume["state"]))
+    skills["r"]["actions"] = [damage, consume]
+    return candidate
+
+
+def test_partial_stage_b_invalid_state_does_not_make_declared_references_unknown():
+    candidate = _intent_with_shared_state_consumption()
+    concept = _concept_v2()
+    assert _partial_stage_b_semantic_diagnostics(candidate, concept)["field_errors"] == []
+    candidate["states"][0]["owner_scope"] = "target"
+    original = copy.deepcopy(candidate)
+
+    result = _partial_stage_b_semantic_diagnostics(candidate, concept)
+
+    assert result["summary"]["state_definitions_status"] == "INCOMPLETE"
+    assert "passive" in result["summary"]["validated_skill_slots"]
+    assert result["field_errors"] == []
+    assert candidate == original
+    with pytest.raises(ValidationError):
+        CombatSkillKitMechanicIntentIRV1.model_validate(candidate)
+
+
+def test_partial_stage_b_still_checks_a_real_missing_reference_with_complete_states():
+    candidate = _intent_with_shared_state_consumption()
+    candidate["skills"]["support"]["actions"][1]["state"]["id"] = "undeclared_state"
+    result = _partial_stage_b_semantic_diagnostics(candidate, _concept_v2())
+    assert result["summary"]["state_definitions_status"] == "COMPLETE"
+    assert [(issue["field_path"], issue["rule_code"]) for issue in result["field_errors"]] == [
+        ("skills.support.actions[1].state", "STATE_REFERENCE_INVALID"),
+    ]
+
+
+def test_partial_stage_b_an_unrelated_invalid_state_does_not_hide_illegal_damage_condition():
+    candidate = _intent_with_shared_state_consumption()
+    candidate["states"][1]["owner_scope"] = "target"
+    candidate["skills"]["r"]["actions"][0]["timing_intent"] = "direct_hit"
+
+    result = _partial_stage_b_semantic_diagnostics(candidate, _concept_v2())
+
+    assert "r" in result["summary"]["validated_skill_slots"]
+    assert [(issue["field_path"], issue["rule_code"]) for issue in result["field_errors"]] == [
+        ("skills.r.actions[0].condition_state.id", "DAMAGE_STATE_CONDITION_EVENT_INVALID"),
+    ]
+
+
+@pytest.mark.parametrize("timing, expected_rule", [
+    ("direct_hit", "DAMAGE_STATE_CONDITION_EVENT_INVALID"),
+    ("activation", "DAMAGE_STATE_CONDITION_EVENT_INVALID"),
+    ("state_consumed", "STATE_CONSUMPTION_PRECONDITION_REQUIRED"),
+])
+def test_partial_stage_b_keeps_local_condition_errors_when_state_table_is_incomplete(timing, expected_rule):
+    candidate = _intent_with_shared_state_consumption()
+    candidate["states"][0]["owner_scope"] = "target"
+    damage = candidate["skills"]["r"]["actions"][0]
+    damage["timing_intent"] = timing
+    if timing == "state_consumed":
+        damage.pop("condition_state")
+    candidate["skills"]["basic_attack"]["actions"][1]["resource"]["id"] = "unbound_resource"
+    result = _partial_stage_b_semantic_diagnostics(candidate, _concept_v2())
+    assert {(issue["field_path"], issue["rule_code"]) for issue in result["field_errors"]} == {
+        ("skills.basic_attack.actions[1].resource", "RESOURCE_REFERENCE_INVALID"),
+        ("skills.r.actions[0].condition_state.id", expected_rule),
+    }
+
+
+@pytest.mark.parametrize("broken_dependency", ["state", "creator", None])
+def test_partial_stage_b_dynamic_r_condition_requires_complete_creator_evidence(broken_dependency):
+    """An R receipt can share a target mark without consuming the mark."""
+    concept = _concept_v2()
+    concept.resources[0].spent_by_slots.append("r")
+    concept.resources[0].quantity_kind = "discrete_stack"
+    candidate = _intent_with_shared_state_consumption()
+    skills = candidate["skills"]
+    spend = copy.deepcopy(skills["q"]["actions"][1])
+    spend.update(spend_policy="ALL_AVAILABLE", receipt_ref="r_spend")
+    damage = skills["r"]["actions"][0]
+    damage.update(timing_intent="activation", dynamic_scaling={
+        "operator": "PER_RESOURCE_SPENT",
+        "receipt_ref": "r_spend",
+        "coefficient_parameter_id": "per_stack",
+    })
+    skills["r"].update(actions=[spend, damage], activation_cost_mode="RESOURCE")
+    # E is the only creator of the timed target mark in this fixture.
+    skills["support"]["actions"].pop()
+    if broken_dependency == "state":
+        candidate["states"][0]["owner_scope"] = "target"
+    elif broken_dependency == "creator":
+        skills["e"]["actions"][2]["unit"] = "percent_atk"
+
+    result = _partial_stage_b_semantic_diagnostics(candidate, concept)
+    assert result["field_errors"] == []
+
+
 def test_partial_stage_b_diagnostics_marks_unrecognized_response_as_incomplete():
     diagnostics = _partial_stage_b_semantic_diagnostics(
         {"schema_version": "unknown_stage_b_version", "skills": {"e": {}}},
@@ -957,16 +1058,89 @@ def test_stage_b_round2_does_not_erase_nonempty_or_unknown_fields(field, value):
 @pytest.mark.parametrize(("raw", "reason"), [
     ('{"skills":{}}, "mechanic_program":null}', "JSON_TRAILING_CONTENT"),
     ('{"skills":{}} {"skills":{}}', "JSON_TRAILING_CONTENT"),
-    ('{"skills":{},"skills":{}}', "JSON_DUPLICATE_KEY"),
+    ('{"skills":{},"skills":{"q":{}}}', "JSON_DUPLICATE_KEY"),
     ('{"skills":{"q":{"target":"enemy","target":"self"}}}', "JSON_DUPLICATE_KEY"),
     ('{"skills":', "INVALID_JSON"),
     ('{"skills":{},"mechanism_notes":[NaN]}', "INVALID_JSON"),
+    ('{"skills":{},"mechanism_notes":[Infinity]}', "INVALID_JSON"),
+    ('{"skills":{},"mechanism_notes":[1e999]}', "INVALID_JSON"),
     ('["skills"]', "WRONG_TOP_LEVEL_TYPE"),
 ])
 def test_stage_b_round2_requires_a_single_complete_json_object(raw, reason):
     with pytest.raises(ModelMalformedResponseError) as raised:
         LiveLLMAdapter._parse_structured_object(raw, strict_stage_b=True)
     assert raised.value.reason_code == reason
+
+
+def test_stage_b_same_value_duplicates_preserve_the_first_object_and_report_paths():
+    raw = (
+        '{"skills":{"e":{"modes":[{"actions":[{"kind":"state_apply","kind":"state_apply",'
+        '"timing_intent":null,"timing_intent":null}]}]}},'
+        '"mechanism_notes":["a",true,1,1.5],"mechanism_notes":["a",true,1,1.5],'
+        '"mechanic_program":{"states":[],"rules":[]},"mechanic_program":{"rules":[],"states":[]}}'
+    )
+    payload, paths = parse_stage_b_response(raw)
+    assert paths == (
+        "skills.e.modes[0].actions[0].kind", "skills.e.modes[0].actions[0].timing_intent",
+        "mechanism_notes", "mechanic_program",
+    )
+    assert payload == LiveLLMAdapter._parse_structured_object(raw, strict_stage_b=True)
+    assert payload["skills"]["e"]["modes"][0]["actions"] == [{"kind": "state_apply", "timing_intent": None}]
+    assert list(payload["mechanic_program"]) == ["states", "rules"]
+    assert type(payload["mechanism_notes"][-1]) is float
+    assert parse_stage_b_response('{"skills":{},"skills":{},"skills":{}}') == (
+        {"skills": {}}, ("skills", "skills"),
+    )
+
+
+@pytest.mark.parametrize(("first", "second"), [
+    ("true", "1"), ("false", "0"), ("1", "1.0"), ("null", "false"),
+    ('{"states":[true]}', '{"states":[1]}'), ("[1,2]", "[2,1]"),
+    ("1.00000000000000000001", "1.0"),
+])
+def test_stage_b_duplicate_conflicts_are_type_exact_even_after_identical_repeats(first, second):
+    raw = '{"skills":{"q":{"actions":[{"kind":%s,"kind":%s,"kind":%s}]}}}' % (first, first, second)
+    with pytest.raises(ModelMalformedResponseError) as raised:
+        LiveLLMAdapter._parse_structured_object(raw, strict_stage_b=True)
+    assert raised.value.reason_code == "JSON_DUPLICATE_KEY"
+    assert raised.value.stage_b_conflict_path == "skills.q.actions[0].kind"
+
+
+def test_stage_b_diagnostic_paths_never_copy_arbitrary_response_keys_or_values():
+    raw = '{"skills":{"private_note":{"kind":"private_text","kind":"private_text"}}}'
+    assert parse_stage_b_response(raw)[1] == ("skills.unknown_field.kind",)
+    with pytest.raises(ModelMalformedResponseError) as raised:
+        parse_stage_b_response(raw.replace("private_text", "changed", 1))
+    assert raised.value.stage_b_conflict_path == "skills.unknown_field.kind"
+    assert "private" not in str(raised.value)
+    assert "changed" not in str(raised.value)
+
+
+def test_stage_b_duplicate_handling_uses_one_provider_call_and_keeps_the_private_original(tmp_path, caplog):
+    same = '{"skills":{"q":{"target":"enemy","target":"enemy"}}}'
+    conflict = same.replace("enemy", "private_value", 1)
+    provider = FakeProvider([(same, "stop"), (conflict, "stop")])
+    service, _ = _service(tmp_path, provider)
+    run = SimpleNamespace(
+        run_id="synthetic", character_id="test_striker", source_fingerprint="synthetic",
+        base_kit=_base_kit(), character_context={}, brief="合成测试",
+    )
+    prompt = service._build_stage_b_prompt(run, _concept_v2())
+    model = service.model_factory(None)
+    turn = model.generate(prompt)
+    assert turn.structured_output == {"skills": {"q": {"target": "enemy"}}}
+    assert turn.text == same
+    assert len(provider.requests) == 1
+    with pytest.raises(ModelMalformedResponseError) as raised:
+        model.generate(prompt)
+    error = raised.value
+    assert len(provider.requests) == 2
+    assert error.reason_code == "JSON_DUPLICATE_KEY"
+    assert error.stage_b_conflict_path == "skills.q.target"
+    assert error.audit is not None
+    assert error.private_raw_response == conflict
+    assert "private_value" not in caplog.text
+    assert "private_value" not in repr(error.audit)
 
 
 def test_stage_b_round2_normalizes_only_a_complete_outer_json_fence():

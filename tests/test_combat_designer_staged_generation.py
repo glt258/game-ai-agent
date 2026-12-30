@@ -62,11 +62,13 @@ from character_intelligence.combat_skillkit_creative_ir import (
     CombatNumericCalibrationChangeV1,
     CombatNumericDesignBasisV1,
     authoring_to_mechanics,
+    bind_authoring_mechanic_program,
     build_numeric_targets,
     constellation_mechanic_binding_fingerprint,
     extract_authoring_draft,
     normalize_stage_b_response_v2,
 )
+from combat_semantics.mechanic_ir import MechanicCapabilityGapV1, MechanicProgramProposalV1
 from persistence import PersistenceUnitOfWork
 from persistence.errors import PersistenceWriteConflictError
 from web.app import create_app
@@ -268,6 +270,9 @@ class OneRetryableFailureProvider(FakeProvider):
                 self.error_kind,
                 retryable=True,
                 status_code=self.http_status,
+                # Only a pre-send timeout can safely exercise automatic retry.
+                # Read and unknown timeouts have separate no-replay tests.
+                timeout_kind="CONNECT_TIMEOUT" if self.error_kind == "timeout" else None,
             )
         return super().complete(**request)
 
@@ -1149,6 +1154,95 @@ def test_v6_unified_run_reuses_integrated_design_and_never_writes_the_input_draf
     assert reloaded["final_kit"] == result["final_kit"]
 
 
+@pytest.mark.parametrize("has_r", [False, True])
+def test_full_kit_is_ready_for_review_and_reopens_with_its_numbers(tmp_path, has_r) -> None:
+    """A full request must finish without editing the input Draft or asking for a second generation."""
+    concept = _concept_v2()
+    mechanics = _mechanics_v2(has_r=has_r)
+    initial = _integrated_numeric_proposal(concept, mechanics)
+    calibrated = _integrated_numeric_proposal(concept, mechanics, balance_adjustment=Decimal("10"))
+    # Keep one explicit nonstandard curve alongside the implicit standard targets.
+    curve_target = next(target.key for target in build_numeric_targets(concept, mechanics) if target.growth_scaled)
+    for proposal in (initial, calibrated):
+        entry = next(item for item in proposal.values if item.target_id == curve_target)
+        entry.level_values = [entry.value * (1 + Decimal(level) / 20) for level in range(15)]
+    expected_curve = entry.level_values
+    provider = FakeProvider([
+        (json.dumps(stage.model_dump(mode="json")), "stop")
+        for stage in (concept, mechanics, initial, calibrated)
+    ])
+    service, adapter = _service(tmp_path, provider)
+    source = _create_v6_input_draft(service)
+    if not has_r:
+        # A complete redesign can retire a previously defined R skill.
+        old_payload = copy.deepcopy(source.payload)
+        old_payload["r_status"] = "DEFINED"
+        old_payload["skills"]["r"] = copy.deepcopy(old_payload["skills"]["q"])
+        with PersistenceUnitOfWork(service.database_path) as unit:
+            source = unit.combat_skillkit_drafts.update(
+                source.draft_id,
+                expected_revision=source.revision,
+                payload=old_payload,
+                source_fingerprint=source.source_fingerprint,
+            )
+    brief = "按新要求设计一套完整技能组和命座数值。" if has_r else BRIEF
+    with TestClient(create_app(database_path=service.database_path, combat_designer_service=service)) as client:
+        start = client.post("/api/combat-designer/ai/generation-runs", json={
+            "character_id": CHARACTER_ID,
+            "scope": ["all"],
+            "workflow_mode": "product_workbench_vnext",
+            "generation_contract": "combat_designer_v6_unified",
+            "authoring_draft_id": source.draft_id,
+            "authoring_draft_revision": source.revision,
+            "brief": brief,
+        })
+        assert start.status_code == 202, start.text
+        run = _poll(client, start.json()["run_id"])
+        assert run["status"] == "SUCCEEDED", run.get("error")
+        assert run["brief"] == brief
+        assert run["input_authoring_draft"] == {"draft_id": source.draft_id, "revision": source.revision}
+        url = f"/api/combat-designer/ai/generation-runs/{run['run_id']}"
+        review = {
+            "expected_draft_revision": source.revision,
+            "selection": {"mode": "FULL", "numeric_source_default": "CALIBRATED"},
+        }
+        preview = client.post(f"{url}/authoring-draft/candidate-impact", json=review)
+        assert preview.status_code == 200, preview.text
+        assert not preview.json()["blockers"]
+        if brief != BRIEF:
+            assert "创作要求" in preview.json()["replaces"]
+        with PersistenceUnitOfWork(service.database_path) as unit:
+            before = unit.combat_skillkit_drafts.get(source.draft_id)
+            assert before.revision == source.revision
+            assert before.payload == source.payload
+        saved = client.post(f"{url}/authoring-draft/apply-candidate", json=review)
+        assert saved.status_code == 200, saved.text
+        reopened = client.get(f"/api/combat-designer/authoring-drafts/{source.draft_id}").json()
+        assert reopened["revision"] == source.revision + 1
+        assert reopened["completion_plan"]["needs_constellations"] is False
+        assert reopened["completion_plan"]["needs_numeric_values"] is False, reopened["validation"]["issues"]
+        draft = reopened["draft"]
+        assert draft["creative_brief"] == brief
+        assert draft["run_id"] == source.payload["run_id"]
+        assert draft["standard_growth_curve"] == adapter.standard_skill_growth_curve(CHARACTER_ID)
+        assert ("r" in draft["skills"]) is has_r
+        assert set(draft["skills"]) >= {"basic_attack", "passive", "e", "q", "support"}
+        c3 = next(item for item in draft["numeric"]["constellations"] if item["id"] == "C3")
+        assert c3["progression_modifiers"]["skill_level_bonus"] == 3
+        assert ("r" in c3["progression_modifiers"]["skill_slots"]) is has_r
+        assert draft["skills"]["q"]["name"] in c3["effect"]
+        values = {row["target_id"]: row for row in draft["numeric"]["values"]}
+        assert [Decimal(value) for value in values[curve_target]["level_values"]] == expected_curve
+        for entry in calibrated.values:
+            assert Decimal(values[entry.target_id]["value"]) == entry.value
+        growing = [target["key"] for target in reopened["numeric_target_catalog"]["targets"]
+                   if target["growth_policy"] == "REQUIRED" and target["key"] in values]
+        assert growing
+        assert all(len(values[key]["level_values"]) == 15 for key in growing)
+        assert client.get(url).json()["integrated_numeric_design"] == run["integrated_numeric_design"]
+        assert len(provider.requests) == 4
+
+
 def test_v6_transport_budget_blocks_the_seventh_attempt_in_the_old_overrun_pattern(tmp_path) -> None:
     concept = _concept_v2()
     mechanics = _mechanics_v2()
@@ -1256,7 +1350,9 @@ def test_user_authorized_resume_uses_the_remaining_run_transport_budget(tmp_path
     assert stored.resume_count == 1
 
 
-@pytest.mark.parametrize("case", ["initial", "repair", "repair_fails", "transport_failure"])
+@pytest.mark.parametrize("case", [
+    "initial", "repair", "repair_fails", "transport_failure", "same_key", "conflicting_key",
+])
 def test_v6_stage_b_only_stops_after_validation_and_limits_transport(tmp_path, case) -> None:
     concept = _concept_v2()
     source_provider = FakeProvider([
@@ -1286,6 +1382,16 @@ def test_v6_stage_b_only_stops_after_validation_and_limits_transport(tmp_path, c
         provider = RetryableTransportError([])
     elif case == "initial":
         provider = FakeProvider([(json.dumps(valid), "stop")])
+    elif case in {"same_key", "conflicting_key"}:
+        # One provider reply has both duplicate keys and incorrect mechanism
+        # summaries. A second call would indicate accidental regeneration.
+        basic[1].pop("timing_intent")
+        valid["skills"]["support"].update(activation_cost_mode="FREE", numeric_fields=["cooldown_seconds"])
+        first = "resource_gain" if case == "same_key" else "resource_spend"
+        raw = json.dumps(valid).replace(
+            '"kind": "resource_gain"', f'"kind": "{first}", "kind": "resource_gain"', 1,
+        )
+        provider = FakeProvider([(raw, "stop")])
     else:
         repair = json.dumps(valid) if case == "repair" else json.dumps(valid) + ',"mechanic_program":null}'
         provider = FakeProvider([(json.dumps(invalid), "stop"), (repair, "stop")])
@@ -1316,7 +1422,7 @@ def test_v6_stage_b_only_stops_after_validation_and_limits_transport(tmp_path, c
         run_id = response.json()["run_id"]
         result = _poll(client, run_id)
         assert client.post(f"{runs_url}/{run_id}/resume").status_code == 409
-        if case in {"initial", "repair"}:
+        if case in {"initial", "repair", "same_key"}:
             review = client.post(
                 f"{runs_url}/{run_id}/authoring-draft/candidate-impact",
                 json={"expected_draft_revision": draft.revision, "selection": {"mode": "FULL"}},
@@ -1343,13 +1449,17 @@ def test_v6_stage_b_only_stops_after_validation_and_limits_transport(tmp_path, c
     assert result["numeric_proposal"] is None and result["final_kit"] is None
     for later in ("initial_numeric_design", "numeric_constellations", "compile"):
         assert result["stage_status"].get(later, "NOT_STARTED") == "NOT_STARTED"
-    if case in {"initial", "repair"}:
+    if case in {"initial", "repair", "same_key"}:
         assert result["status"] == "SUCCEEDED", result.get("error")
         assert result["current_stage"] == "human_review"
         assert result["stage_status"]["human_review"] == "REVIEW_REQUIRED"
         skills = result["skill_proposal"]["skills"]
         assert skills["basic_attack"]["actions"][-1]["machine_event"] is None
         assert result["skill_proposal"]["mechanic_program"]["capability_gaps"]
+        if case == "same_key":
+            assert skills["basic_attack"]["actions"][1]["machine_event"] == "direct_hit"
+            assert skills["support"]["activation_cost_mode"] == "COOLDOWN"
+            assert skills["support"]["numeric_fields"] == ["cooldown_seconds"]
     else:
         assert result["status"] == "FAILED"
         assert result["skill_proposal"] is None
@@ -1357,6 +1467,12 @@ def test_v6_stage_b_only_stops_after_validation_and_limits_transport(tmp_path, c
             details = result["error"]["details"]
             assert details["repair_failure"]["reason_code"] == "JSON_TRAILING_CONTENT"
             assert details["diagnostic_artifact_status"] == "AVAILABLE"
+        if case == "conflicting_key":
+            assert result["error"]["reason_code"] == "JSON_DUPLICATE_KEY"
+            issue = result["failure_summary"]["affected_fields"][0]
+            assert issue["field_path"] == "skills.basic_attack.actions[1].kind"
+            assert "不同的值" in issue["reason"]
+            assert result["failure_summary"]["next_action"]["kind"] != "OFFLINE_REPLAY"
     with PersistenceUnitOfWork(service.database_path) as unit:
         assert unit.combat_skillkit_generation_runs.get(source_id) == before
         assert unit.combat_skillkit_drafts.get(draft.draft_id) == draft
@@ -2063,6 +2179,112 @@ def test_v6_stage_b_schema_failure_preserves_the_input_draft(tmp_path) -> None:
     assert len(authoring_drafts) == 1
 
 
+def test_v6_numeric_fields_are_recovered_before_spending_a_repair_call(tmp_path) -> None:
+    """Reproduce the three misplaced fields together, including a real calibration change."""
+    concept, mechanics = _concept_v2(), _mechanics_v2()
+    initial = _integrated_numeric_proposal(concept, mechanics).model_dump(mode="json")
+    calibrated = _integrated_numeric_proposal(
+        concept, mechanics, balance_adjustment=Decimal("10"),
+    ).model_dump(mode="json")
+    expected = copy.deepcopy(calibrated["design_basis"]["calibration_changes"])
+    assert expected
+    for proposal in (initial, calibrated):
+        c5 = proposal["constellations"][4]
+        c5["axis_mode_overrides"] = c5.pop("q_mode_overrides")
+        basis = proposal["design_basis"]
+        basis["parameter_rationales"][2]["label"] = "Extra display label"
+        proposal["calibration_changes"] = basis.pop("calibration_changes")
+    provider = FakeProvider([
+        (concept.model_dump_json(), "stop"), (mechanics.model_dump_json(), "stop"),
+        (json.dumps(initial), "stop"), (json.dumps(calibrated), "stop"),
+    ])
+    service, _ = _service(tmp_path, provider)
+    draft = _create_v6_input_draft(service)
+    with TestClient(create_app(database_path=service.database_path, combat_designer_service=service)) as client:
+        started = _start_v6(client, draft.draft_id, draft.revision)
+        result = _poll(client, started["run_id"])
+    assert result["status"] == "SUCCEEDED", result["error"]
+    assert len(provider.requests) == 4
+    assert result["provider_transport_budget"]["remaining"] == 2
+    assert not any(item.get("attempt_kind") == "AI_REPAIR" for item in result["audits"])
+    stored = service._load_generation_run(result["run_id"])
+    audits = {item["stage"]: item for item in stored.audits}
+    assert audits["numeric_constellations"]["calibration_changes"] == expected
+    for stage in ("initial_numeric_design", "numeric_constellations"):
+        paths = {op["source_path"] for op in audits[stage]["normalization_operations"]}
+        assert {"constellations[4].axis_mode_overrides", "design_basis.parameter_rationales[2].label",
+                "calibration_changes"} <= paths
+    with PersistenceUnitOfWork(service.database_path) as unit:
+        assert unit.combat_skillkit_drafts.get(draft.draft_id).payload == draft.payload
+
+
+def test_initial_numeric_repair_fixes_only_the_diagnosed_entry(tmp_path) -> None:
+    concept, mechanics = _concept_v2(), _mechanics_v2()
+    valid = _integrated_numeric_proposal(concept, mechanics).model_dump(mode="json")
+    invalid = copy.deepcopy(valid)
+    invalid["values"][0]["value"] = "not-a-number"
+    invalid["design_basis"]["parameter_rationales"][0]["label"] = "presentation only"
+    repair = copy.deepcopy(valid)
+    # The correction must bind to the diagnosed ID even when the order changes.
+    repair["values"].reverse()
+    repair["values"][0]["value"] = "87654"
+    provider = FakeProvider([
+        (concept.model_dump_json(), "stop"), (mechanics.model_dump_json(), "stop"),
+        (json.dumps(invalid), "stop"), (json.dumps(repair), "stop"), (json.dumps(valid), "stop"),
+    ])
+    service, _ = _service(tmp_path, provider)
+    draft = _create_v6_input_draft(service)
+    with TestClient(create_app(database_path=service.database_path, combat_designer_service=service)) as client:
+        started = _start_v6(client, draft.draft_id, draft.revision)
+        result = _poll(client, started["run_id"])
+    assert result["status"] == "SUCCEEDED", result["error"]
+    assert len(provider.requests) == 5
+    initial = result["integrated_numeric_design"]["initial"]["proposal"]
+    assert [entry["value"] for entry in initial["values"]] == [entry["value"] for entry in valid["values"]]
+    assert result["provider_transport_budget"]["remaining"] == 1
+
+
+def test_numeric_projection_never_discards_conflicting_or_mechanical_content():
+    raw = {
+        "design_basis": {"calibration_changes": []},
+        "calibration_changes": [{"target_id": "unapproved"}],
+        "constellations": [{
+            "q_mode_overrides": [{"mode_name": "mode_a", "action_time_seconds": 1}],
+            "axis_mode_overrides": [{"mode_name": "mode_a", "action_time_seconds": True}],
+        }],
+        "new_damage_rule": {"amount": 50},
+    }
+    before = copy.deepcopy(raw)
+    projected = combat_designer_module._normalize_numeric_proposal_v2_payload(raw)
+    assert projected == before and raw == before
+    raw["calibration_changes"] = []
+    raw["constellations"][0]["axis_mode_overrides"][0]["action_time_seconds"] = 1
+    projected = combat_designer_module._normalize_numeric_proposal_v2_payload(raw)
+    assert "calibration_changes" not in projected
+    assert "axis_mode_overrides" not in projected["constellations"][0]
+    assert projected["constellations"][0]["q_mode_overrides"] == before["constellations"][0]["q_mode_overrides"]
+    assert "axis_mode_overrides" in raw["constellations"][0]
+
+
+def test_numeric_projection_retains_real_q_timing_and_uses_only_catalog_metadata():
+    concept, mechanics = _concept_v2(severine=True), _mechanics_v2(severine=True)
+    initial = _integrated_numeric_proposal(concept, mechanics)
+    raw = initial.model_dump(mode="json")
+    c5 = raw["constellations"][4]
+    assert c5["q_mode_overrides"]
+    c5["axis_mode_overrides"] = c5.pop("q_mode_overrides")
+    raw["values"][0].pop("unit")
+    raw["values"][0].pop("target_id")
+    raw["values"][1].pop("authoring_id")
+    normalized = combat_designer_module._normalize_numeric_proposal_v2_payload(
+        raw, targets=build_numeric_targets(concept, mechanics),
+    )
+    assert normalized == initial.model_dump(mode="json")
+    assert CombatAuthoringNumericProposalIRV2.model_validate(normalized) == initial
+    assert "unit" not in raw["values"][0]
+    assert "axis_mode_overrides" in raw["constellations"][4]
+
+
 def test_v6_initial_numeric_target_mismatch_fails_closed_without_draft_write(tmp_path) -> None:
     concept = _concept_v2()
     mechanics = _mechanics_v2()
@@ -2087,6 +2309,12 @@ def test_v6_initial_numeric_target_mismatch_fails_closed_without_draft_write(tmp
     assert result["status"] == "FAILED"
     assert result["current_stage"] == "initial_numeric_design"
     assert result["error"]["code"] == "COMBAT_SKILLKIT_INITIAL_NUMERIC_DESIGN_INVALID"
+    details = result["error"]["details"]
+    assert details["automatic_repair_reason"] == "NUMERIC_BINDING_CONFLICT"
+    assert details["diagnostic_artifact_status"] == "AVAILABLE"
+    artifact = service.response_artifact_store.load(details["diagnostic_artifact_id"], expected_run_id=accepted["run_id"])
+    assert artifact["stage"] == "initial_numeric_design"
+    assert artifact["structured_output"] == initial
     assert result["skill_proposal"] is not None
     assert result["numeric_proposal"] is None
     assert len(provider.requests) == 3
@@ -2307,6 +2535,7 @@ def test_v6_candidate_review_applies_full_and_partial_choices_with_cas(tmp_path)
         assert preserved_run.status == "SUCCEEDED"
         assert len([item for item in preserved_run.audits if item.get("stage") == "v6_candidate_acceptance"]) == 1
 
+
 @pytest.fixture
 def accepted_v6_for_skill_revision(tmp_path):
     concept = _concept_v2()
@@ -2329,6 +2558,42 @@ def accepted_v6_for_skill_revision(tmp_path):
         assert saved.status_code == 200, saved.text
         yield client, provider, service, run_url, saved.json()["draft"], original_run
         assert world.get_character(CHARACTER_ID).kit == canonical_before
+
+
+def test_full_kit_runtime_gap_requires_review_not_more_numbers(accepted_v6_for_skill_revision):
+    """A known simulation limitation is independent of complete, bound numeric values."""
+    client, provider, service, _, saved, _ = accepted_v6_for_skill_revision
+    draft = CombatAuthoringDraftV1.model_validate(saved["draft"])
+    gap = MechanicCapabilityGapV1(
+        gap_id="future_delayed_settlement",
+        intent="保留跨行动的后续效果。",
+        missing_primitive="delayed_settlement",
+        represented_part="触发动作可记录。",
+        unrepresented_part="模拟器无法跨行动结算。",
+        affects_numeric_simulation=True,
+        requires_human_input=True,
+        recommended_extension="补充延迟结算事件。",
+    )
+    program = MechanicProgramProposalV1(capability_gaps=[gap])
+    draft = bind_authoring_mechanic_program(draft, program)
+    with PersistenceUnitOfWork(service.database_path) as unit:
+        record = unit.combat_skillkit_drafts.update(
+            saved["draft_id"], expected_revision=saved["revision"],
+            payload=draft.model_dump(mode="json"), source_fingerprint=saved["source_fingerprint"],
+        )
+    draft_url = f"/api/combat-designer/authoring-drafts/{record.draft_id}"
+    reopened = client.get(draft_url).json()
+    assert reopened["completion_plan"]["needs_numeric_values"] is False
+    assert any(item.get("gap_id") == gap.gap_id for item in reopened["runtime_gaps"])
+    assert reopened["runtime_status"] == "NOT_FINALIZED"
+    blocked = client.post(f"{draft_url}/finalize", json={"expected_revision": record.revision})
+    assert blocked.status_code == 422
+    assert blocked.json()["error"]["code"] == "COMBAT_AUTHORING_RUNTIME_GAP_ACK_REQUIRED"
+    # Removing an actual value from the same design must still trigger numeric completion.
+    draft.numeric.values.clear()
+    record = SimpleNamespace(**{**vars(record), "payload": draft.model_dump(mode="json")})
+    assert service._authoring_draft_payload(record)["completion_plan"]["needs_numeric_values"] is True
+    assert len(provider.requests) == 4
 
 
 def _v6_skill_revision_request(draft, slot="e"):
@@ -2502,6 +2767,114 @@ def test_fake_baseline_and_revalidation_runs_have_independent_transport_budgets(
     assert revalidation_after["provider_transport_budget"]["responses_received"] == 5
     assert current_draft["revision"] == revalidation_draft["revision"]
     assert _draft_content_fingerprint(current_draft["draft"]) == draft_hash_before_revision
+
+
+@pytest.mark.parametrize("scope", ["numbers", "constellations"])
+def test_confirmed_design_first_run_supports_constellations_and_single_slot_revision(accepted_v6_for_skill_revision, scope):
+    from uuid import uuid4
+
+    client, provider, service, _run_url, saved, original = accepted_v6_for_skill_revision
+    source_id = uuid4().hex
+    with PersistenceUnitOfWork(service.database_path) as unit:
+        previous = unit.combat_skillkit_generation_runs.get(original["run_id"])
+        record = unit.combat_skillkit_drafts.get(saved["draft_id"])
+        payload = copy.deepcopy(record.payload)
+        # The numeric continuation contract requires six complete saved constellations.
+        if scope == "numbers":
+            numeric = CombatAuthoringNumericIRV1.model_validate(payload["numeric"])
+            by_id = {item.id: item for item in numeric.constellations}
+            filled = []
+            for index in range(1, 7):
+                item = by_id.get(f"C{index}", AuthoringConstellation(id=f"C{index}"))
+                item = item.model_copy(update={
+                    "name": item.name or f"合成命座{index}", "effect": item.effect or f"合成机制说明{index}",
+                })
+                filled.append(item.model_copy(update={
+                    "mechanic_binding_fingerprint": combat_designer_module.constellation_mechanic_binding_fingerprint(item),
+                }))
+            numeric.constellations = filled
+            numeric = combat_designer_module._authoring_numeric_with_fixed_constellation_structure(
+                numeric, include_r=payload["r_status"] == "DEFINED",
+            )
+            payload["numeric"] = numeric.model_dump(mode="json")
+        payload["design_first_plan"] = {
+            "schema_version": "combat_design_first_saved_plan_v1", "source_run_id": source_id,
+            "source_fingerprint": previous.source_fingerprint, "original_markdown": "# Plan",
+            "reviewed_markdown": "# Plan", "saved_at": previous.created_at, "engineering_status": "NOT_ENGINEERED",
+        }
+        record = unit.combat_skillkit_drafts.update(
+            record.draft_id, record.revision, payload=payload, source_fingerprint=record.source_fingerprint,
+        )
+        run = unit.combat_skillkit_generation_runs.create(
+            source_id, character_id=previous.character_id, source_fingerprint=previous.source_fingerprint,
+            brief=previous.brief, character_context=previous.character_context,
+            provider=previous.provider, model=previous.model,
+            scope=["all", combat_designer_module._PRODUCT_WORKBENCH_SCOPE, combat_designer_module._V6_DESIGN_FIRST_SCOPE],
+            base_kit=previous.base_kit, pipeline_version=6,
+        )
+        unit.combat_skillkit_generation_runs.update(
+            source_id, expected_revision=run.revision, status="SUCCEEDED", current_stage="human_review",
+            audits=[{"stage": "design_first_review", "outcome": "CONFIRMED", "draft_id": record.draft_id}],
+        )
+
+    url = f"/api/combat-designer/ai/generation-runs/{source_id}/authoring-draft"
+    current = client.get(url).json()
+    assert current["draft_id"] == record.draft_id
+    assert current["draft"]["run_id"] == saved["draft"]["run_id"]
+    provider.responses.append((json.dumps(_v6_skill_revision_response(current)), "stop"))
+    response = client.post(url + "/propose-skill", json=_v6_skill_revision_request(current))
+    assert response.status_code == 200, response.text
+    proposal = response.json()
+    assert proposal["draft_id"] == record.draft_id
+    assert proposal["typed_text_review"]["status"] == "PENDING"
+    assert len(provider.requests) == 5
+    assert client.put(url, json={
+        "draft_id": record.draft_id, "expected_revision": record.revision,
+        "accepted_skill_proposal_id": proposal["attempt_id"],
+    }).status_code == 409
+    review = client.post(
+        f"{url}/proposals/{proposal['attempt_id']}/typed-review",
+        json=_v6_skill_typed_review_request(current, proposal, "MAPPED", typed_mappings=[{
+            "claim": "保留结构化效果并调整说明。", "typed_paths": [_v6_first_structured_action_path(proposal["skill"])],
+            "evidence": "核对动作与说明。",
+        }]),
+    )
+    assert review.status_code == 200, review.text
+    applied = client.put(url, json={
+        "draft_id": record.draft_id, "expected_revision": record.revision,
+        "accepted_skill_proposal_id": proposal["attempt_id"],
+    })
+    assert applied.status_code == 200, applied.text
+    updated = applied.json()
+    assert updated["revision"] == record.revision + 1
+    assert updated["draft"]["skills"]["e"] == proposal["skill"]
+    assert updated["draft"]["skills"]["q"] == current["draft"]["skills"]["q"]
+
+    # A separately authorized numeric redesign remains on the same saved draft.
+    from test_combat_numeric_generation_browser import _numeric_proposal_with_basis
+    numeric = copy.deepcopy(updated["draft"]["numeric"])
+    numeric["rotations"] = []
+    if scope == "numbers":
+        numeric["constellations"] = []
+        for value in numeric["values"]:
+            if value["target_id"].startswith("damage_"):
+                curve = [str(Decimal(value["value"]) + index) for index in range(15)]
+                value.update(level_values=curve, level_12=curve[11], level_15=curve[14])
+        numeric = _numeric_proposal_with_basis(numeric)
+    else:
+        numeric["values"] = []
+        numeric["constellations"] = [
+            {"id": item["id"], "name": item["name"], "effect": "" if item["id"] == "C3" else item["effect"]}
+            for item in numeric["constellations"]
+        ]
+        numeric["constellations"][1]["name"] = "合成改名"
+    provider.responses.append((json.dumps(numeric), "stop"))
+    response = client.post(url + "/propose-numeric", json={
+        "expected_revision": updated["revision"], "proposal_scope": scope, "redesign_existing": True,
+    })
+    assert response.status_code == 200, response.text
+    assert len(provider.requests) == 6
+    assert client.get(url).json()["revision"] == updated["revision"]
 
 
 def test_v6_skill_revision_saves_one_slot_and_preserves_original_run(accepted_v6_for_skill_revision):
@@ -3471,6 +3844,18 @@ def test_stage_b_auto_repair_receives_precise_missing_slot_and_succeeds(tmp_path
     assert repair_payload["validation_errors"][0]["field_path"] == "skills.support"
     assert "deterministically_normalized_candidate" not in repair_payload
     assert any(audit.get("automatic_repair_status") == "SUCCEEDED" for audit in completed["audits"])
+    # A parsed baseline permits exactly one scoped correction. A truncated
+    # baseline must stop before this provider sequence (covered separately).
+    attempts = _provider_call_audits(completed)
+    assert completed["resume_count"] == 0
+    assert completed["skill_proposal"]["schema_version"] == "combat_skillkit_skill_ir_v2"
+    assert [item["stage"] for item in attempts] == [
+        "core_concept", "skill_mechanics", "skill_mechanics",
+        "initial_numeric_design", "numeric_constellations",
+    ]
+    assert attempts[2]["attempt_kind"] == "AI_REPAIR"
+    assert attempts[2]["automatic_repair_status"] == "SUCCEEDED"
+    assert [request["max_output_tokens"] for request in provider.requests] == [3072, 8192, 8192, 8192, 8192]
     assert completed["provider_transport_budget"]["used"] == len(provider.requests) == 5
     assert completed["provider_transport_budget"]["remaining"] == 1
     assert completed["provider_transport_budget"]["responses_received"] == 5
@@ -3516,8 +3901,12 @@ def test_resumed_stage_b_after_completed_auto_repair_reaches_failed_terminal_sta
 
     invalid_support = _legacy_mechanics_as_intent(_authoring_ir_v1_payload())
     invalid_support["skills"]["support"]["activation_cost_mode"] = "FREE"
-    invalid_support["skills"]["support"]["numeric_fields"] = ["cooldown_seconds"]
-    invalid_resumed_output = _legacy_mechanics_as_intent(_authoring_ir_v1_payload())
+    # A single cost can now be recovered locally. Competing cost modes must
+    # still exercise the bounded model repair and explicit resume path.
+    invalid_support["skills"]["support"]["numeric_fields"] = ["cooldown_seconds", "charges"]
+    # Keep the actual Support defect. A new error on an unrelated passive
+    # must not replace the diagnosed field or invalidate the saved passive.
+    invalid_resumed_output = copy.deepcopy(invalid_support)
     invalid_resumed_output["skills"]["passive"]["actions"][0]["kind_note"] = "未知字段"
     concept = _concept_v2()
     provider = FakeProvider([
@@ -3557,7 +3946,7 @@ def test_resumed_stage_b_after_completed_auto_repair_reaches_failed_terminal_sta
             item for item in repair_payload["field_repairs"]
             if item.get("rule_code") == "FREE_ACTIVATION_CONFLICT"
         )
-        assert support_repair["activation_cost_evidence"]["numeric_fields"] == ["cooldown_seconds"]
+        assert support_repair["activation_cost_evidence"]["numeric_fields"] == ["cooldown_seconds", "charges"]
         assert "不得删除有效数值目标" in support_repair["activation_cost_evidence"]["repair_guidance"]
         assert any(
             "首轮校验可能在结构错误处提前停止" in instruction
@@ -3576,7 +3965,13 @@ def test_resumed_stage_b_after_completed_auto_repair_reaches_failed_terminal_sta
     assert resumed["status"] == "FAILED"
     assert resumed["stage_status"]["skill_mechanics"] == "FAILED"
     assert resumed["error"]["details"]["automatic_repair_status"] == "NOT_ATTEMPTED"
-    assert resumed["error"]["details"]["automatic_repair_reason"] == "CALL_BUDGET_EXHAUSTED"
+    assert resumed["error"]["details"]["automatic_repair_reason"] == "STAGE_REPAIR_LIMIT_REACHED"
+    assert resumed["error"]["reason_code"] == "STAGE_RESPONSE_SCHEMA_INVALID"
+    assert resumed["provider_transport_budget"]["remaining"] == 2
+    assert resumed["resume_available"] is True
+    assert resumed["failure_summary"]["category"] == "MECHANISM_CONTRACT_INVALID"
+    assert "还剩 2 次" in resumed["failure_summary"]["reason"]
+    assert "bounded_stage_repair" in json.loads(provider.requests[-1]["messages"][-1]["content"])
     resumed_attempts = [
         item for item in resumed["audits"]
         if item.get("stage") == "skill_mechanics" and item.get("attempt_kind") == "USER_RESUME"
@@ -3585,7 +3980,12 @@ def test_resumed_stage_b_after_completed_auto_repair_reaches_failed_terminal_sta
     assert resumed_attempts[0]["attempt_state"] == "COMPLETED"
     assert resumed_attempts[0]["attempt_index"] == 3
     assert resumed_attempts[0]["provider_call_status"] == "RESPONSE_RECEIVED"
-    assert resumed_attempts[0]["field_paths"] == ["skills.passive.actions[0].kind_note"]
+    assert invalid_resumed_output["skills"]["passive"]["actions"][0]["kind"] == "state_consume"
+    assert resumed_attempts[0]["field_paths"] == ["skills.support"]
+    saved_response = service.response_artifact_store.load(
+        resumed["error"]["details"]["diagnostic_artifact_id"], expected_run_id=started["run_id"],
+    )
+    assert "kind_note" not in saved_response["structured_output"]["skills"]["passive"]["actions"][0]
     previous_failure_snapshots = [
         item for item in resumed["audits"]
         if item.get("attempt_kind") == "RESUME_SOURCE_FAILURE"
@@ -3607,7 +4007,7 @@ def test_auto_repair_scope_is_checked_when_repair_still_fails_validation(tmp_pat
 
     initial = _legacy_mechanics_as_intent(_authoring_ir_v1_payload())
     initial["skills"]["support"]["activation_cost_mode"] = "FREE"
-    initial["skills"]["support"]["numeric_fields"] = ["cooldown_seconds"]
+    initial["skills"]["support"]["numeric_fields"] = ["cooldown_seconds", "charges"]
     initial["skills"]["basic_attack"]["actions"][1]["kind_note_ignored"] = "legacy extra"
     initial["skills"]["passive"]["actions"][0]["kind_placeholder"] = "legacy extra"
     initial["mechanism_notes"] = ["保留的资源消耗设计"]
@@ -4408,11 +4808,14 @@ def test_failed_scoped_skillkit_repair_is_bounded_and_keeps_current_draft(tmp_pa
     assert adapter.get_character(CHARACTER_ID).kit == original_kit
 
 
-def test_truncated_skill_stage_is_rejected_without_overwriting_concept(tmp_path) -> None:
+def test_skill_stage_truncation_preserves_concept_without_unverifiable_repair(tmp_path) -> None:
     concept = _concept_v2()
+    skill_payload = _skill_payload(concept)
     provider = FakeProvider([
         (json.dumps(concept.model_dump(mode="json"), ensure_ascii=False), "stop"),
         ('{"schema_version":"combat_skillkit_skill_ir_v1",', "length"),
+        (json.dumps(skill_payload, ensure_ascii=False), "stop"),
+        (json.dumps(_numeric_payload(concept, _mechanics_v2()), ensure_ascii=False, default=float), "stop"),
     ])
     service, _ = _service(tmp_path, provider)
     app = create_app(database_path=tmp_path / "studio.sqlite3", combat_designer_service=service)
@@ -4421,18 +4824,22 @@ def test_truncated_skill_stage_is_rejected_without_overwriting_concept(tmp_path)
         completed = _poll(client, accepted["run_id"])
 
     assert completed["status"] == "FAILED"
-    assert completed["current_stage"] == "skill_mechanics"
-    assert completed["core_proposal"]["core_mechanic"]["name"] == concept.core_mechanic.name
+    assert completed["resume_count"] == 0
+    assert completed["core_proposal"] == concept.model_dump(mode="json")
     assert completed["skill_proposal"] is None
+    assert completed["numeric_proposal"] is None
     assert completed["error"]["code"] == "COMBAT_SKILLKIT_AI_OUTPUT_TRUNCATED"
-    assert completed["error"]["details"]["automatic_repair_status"] == "NOT_ATTEMPTED"
-    assert completed["error"]["details"]["automatic_repair_reason"] == "REPAIR_SCOPE_UNVERIFIABLE"
-    assert completed["error"]["details"]["provider_call_status"] == "RESPONSE_RECEIVED"
-    assert len(provider.requests) == 2
+    details = completed["error"]["details"]
+    assert details["reason_code"] == "OUTPUT_TRUNCATED"
+    assert details["automatic_repair_status"] == "NOT_ATTEMPTED"
+    assert details["automatic_repair_reason"] == "REPAIR_SCOPE_UNVERIFIABLE"
+    assert details["diagnostic_artifact_status"] == "AVAILABLE"
+    assert len(provider.requests) == completed["provider_transport_budget"]["used"] == 2
     call_audits = _provider_call_audits(completed)
     assert [audit["stage"] for audit in call_audits] == ["core_concept", "skill_mechanics"]
     assert call_audits[1]["finish_reason"] == "length"
-    assert call_audits[1]["attempt_kind"] == "INITIAL_GENERATION"
+    assert call_audits[1]["repair_reason"] == "OUTPUT_TRUNCATED"
+    assert all(item["attempt_kind"] != "AI_REPAIR" for item in call_audits)
     assert [request["max_output_tokens"] for request in provider.requests] == [3072, 8192]
 
 
@@ -4545,6 +4952,12 @@ def test_auto_repair_cannot_rewrite_unrelated_valid_skills_to_pass(tmp_path) -> 
     assert "skills.basic_attack.name" in failed["error"]["details"]["repair_failure"]["field_paths"]
     assert failed["error"]["details"]["repair_field_errors"][0]["rule_code"] == "VALID_CONTENT_CHANGED"
     assert _provider_call_audits(failed)[2]["validation_result"] == "FAIL"
+    # The repaired response is structurally valid. Offline replay must not
+    # let that fact undo the prior refusal to rewrite the basic attack.
+    replayed = service.replay_stage_response(accepted["run_id"], "skill_mechanics")
+    assert replayed["skill_proposal"] is None
+    assert replayed["error"]["details"]["offline_replay_status"] == "FAILED"
+    assert replayed["current_stage"] == "skill_mechanics"
     assert len(provider.requests) == 3
 
 
@@ -5676,7 +6089,7 @@ def test_complex_skill_stage_stays_under_contract_cap_and_completes(tmp_path) ->
     assert len(provider.requests) == 4
 
 
-def test_oversized_invalid_envelope_is_rejected_without_repair_or_concept_overwrite(tmp_path) -> None:
+def test_oversized_invalid_envelope_is_rejected_without_overwriting_completed_concept(tmp_path) -> None:
     concept = _concept_v2()
     oversized_mechanics = _mechanics_v2().model_dump(mode="json")
     oversized_mechanics["diagnostic_padding"] = "x" * 15000
@@ -5702,9 +6115,14 @@ def test_oversized_invalid_envelope_is_rejected_without_repair_or_concept_overwr
     assert failed["skill_proposal"] is None
     assert failed["error"]["code"] == "COMBAT_SKILLKIT_STAGE_RESPONSE_TOO_LARGE"
     assert failed["error"]["details"]["provider_call_status"] == "RESPONSE_RECEIVED"
-    assert failed["error"]["details"]["automatic_repair_status"] == "NOT_ATTEMPTED"
-    assert failed["error"]["details"]["automatic_repair_reason"] == "REPAIR_SCOPE_UNVERIFIABLE"
-    assert len(provider.requests) == 2
+    details = failed["error"]["details"]
+    assert details["response_character_count"] == response_characters
+    assert details["maximum_response_characters"] == COMPACT_OUTPUT_CHARACTER_BUDGETS["skill_mechanics"]
+    assert details["automatic_repair_status"] == "NOT_ATTEMPTED"
+    assert details["automatic_repair_reason"] == "REPAIR_SCOPE_UNVERIFIABLE"
+    assert details["diagnostic_artifact_status"] == "AVAILABLE"
+    assert all(item["attempt_kind"] != "AI_REPAIR" for item in _provider_call_audits(failed))
+    assert len(provider.requests) == failed["provider_transport_budget"]["used"] == 2
 
 
 def test_unapplied_guided_skill_proposal_requires_new_consent_and_is_persisted_on_accept(tmp_path) -> None:

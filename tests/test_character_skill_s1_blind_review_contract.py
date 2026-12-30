@@ -7,6 +7,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 PUBLIC_FIXTURE_PATH = ROOT / "evals" / "fixtures" / "character_skill_interface_prototype_cases_v0.1.1.public.json"
 PROMPT_PATH = ROOT / "evals" / "fixtures" / "character_skill_s1_blind_review_prompt_v0.1.1.md"
@@ -208,57 +210,46 @@ def test_reviewer_result_paths_are_reserved_without_fabricating_outputs() -> Non
     assert all(path.parent == RESULTS_DIR for path in RESULT_PATHS)
 
 
-def test_contract_worktree_diff_contains_no_src_changes() -> None:
+def _mixed_review_sources(root: Path) -> list[str]:
+    """S1 inputs and results must remain data-only, even for previously exempt modules."""
+    review_paths = (
+        *INPUT_PATHS,
+        MANIFEST_PATH.relative_to(ROOT).as_posix(),
+        *(path.relative_to(ROOT).as_posix() for path in RESULT_PATHS),
+        "evals/results/character_skill_s1_blind_review_report_v0.1.1.md",
+    )
     result = subprocess.run(
-        ["git", "status", "--porcelain=v1", "--", "src"],
-        cwd=ROOT,
-        check=True,
-        capture_output=True,
-        text=True,
+        [
+            "git", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all",
+            "--", "src", *review_paths,
+        ],
+        cwd=root, check=True, capture_output=True, text=True,
     )
-    allowed_diagnostics = {
-        "src/agents/character_generation.py",
-        "src/agents/__init__.py",
-        "src/agents/live_llm.py",
-        "src/agents/model_factory.py",
-        "src/agents/official_character_authoring.py",
-        "src/agents/provider_profiles.py",
-        "src/agents/models.py",
-        "src/agents/response_contracts.py",
-        "src/web/services/character_generation.py",
-        "src/web/services/skill_playground.py",
-        "src/character_skill/__init__.py",
-        "src/character_skill/contract.py",
-        # The generalization pilot adds generic mode and continuation
-        # family predicates to the evaluator context and evaluator.
-        "src/character_skill/context.py",
-        "src/character_skill/evaluation.py",
-        "src/character_skill/errors.py",
-        # W5-S1C closes the live provider reliability boundary in these seams.
-        "src/agents/errors.py",
-        "src/agents/provider_protocol.py",
-        "src/agents/reliability.py",
-        "src/agents/openai_provider.py",
-        "src/web/errors.py",
-            "src/web/services/live_jobs.py",
-            "src/web/routes/characters.py",
-            "src/web/schemas/live_jobs.py",
-            # W5-S1D adds the shared invocation-attempt audit and safe usage
-            # projection across the Character and Skill Web contracts.
-            "src/web/mappers/character_generation.py",
-            "src/web/schemas/common.py",
-            "src/web/schemas/characters.py",
-            "src/web/schemas/skills.py",
-            "src/web/schemas/character_skill.py",
-            "src/web/services/character_skill_design.py",
-        }
-    allowed_h1_prefixes = ("src/character_intelligence/", "src/game_ai_agent/")
-    changed = {
-        line[3:].replace("\\", "/")
-        for line in result.stdout.splitlines()
-        if len(line) >= 4
-    }
-    assert all(
-        path in allowed_diagnostics or path.startswith(allowed_h1_prefixes)
-        for path in changed
+    changed = {record[3:] for record in result.stdout.split("\0") if record}
+    if changed.isdisjoint(review_paths):
+        return []
+    return sorted(path for path in changed if path.startswith("src/"))
+
+
+def test_contract_worktree_diff_contains_no_src_changes() -> None:
+    # The S2 shadow-evidence plan pins the S1 manifest itself. Verifying just
+    # the hashes *inside* a mutable manifest would allow changing both together.
+    assert hashlib.sha256(MANIFEST_PATH.read_bytes()).hexdigest() == (
+        "4c405367318a085ce2c65e6ae10367bde5927cfef9382986c4506a30761d0e1b"
     )
+    assert _mixed_review_sources(ROOT) == []
+
+
+@pytest.mark.parametrize("review_file", [PROMPT_PATH, RESULT_PATHS[0]])
+def test_blind_review_guard_detects_mixed_index_and_worktree_changes(tmp_path: Path, review_file: Path) -> None:
+    subprocess.run(["git", "init", "--quiet"], cwd=tmp_path, check=True)
+    source = tmp_path / "src/agents/character_generation.py"
+    source.parent.mkdir(parents=True)
+    source.write_text("# unrelated implementation", encoding="utf-8")
+    assert _mixed_review_sources(tmp_path) == []
+
+    review = tmp_path / review_file.relative_to(ROOT)
+    review.parent.mkdir(parents=True)
+    review.write_text("review fixture", encoding="utf-8")
+    subprocess.run(["git", "add", "--", str(review)], cwd=tmp_path, check=True)
+    assert _mixed_review_sources(tmp_path) == ["src/agents/character_generation.py"]
