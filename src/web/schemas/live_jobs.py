@@ -4,7 +4,7 @@ from typing import Any, Literal
 
 from .common import ErrorBodyDTO, WebModel
 
-LiveJobStatus = Literal["PENDING", "RUNNING", "SUCCEEDED", "FAILED"]
+LiveJobStatus = Literal["PENDING", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED"]
 LiveJobKind = Literal["character_generation", "character_edit_suggestion"]
 
 
@@ -18,6 +18,21 @@ class LiveJobAcceptedDTO(WebModel):
     poll_after_ms: int
 
 
+class LiveJobFailoverDTO(WebModel):
+    state: str | None = None
+    stage: str | None = None
+    trigger: str | None = None
+    trigger_label: str | None = None
+    primary_provider: str | None = None
+    primary_model: str | None = None
+    fallback_provider: str | None = None
+    fallback_model: str | None = None
+    reason: str | None = None
+    primary_failure_code: str | None = None
+    fallback_failure_code: str | None = None
+    confirmation_required: bool = False
+
+
 class LiveJobStatusDTO(WebModel):
     schema_version: Literal["web-live-job/0.2"]
     job_id: str
@@ -26,8 +41,14 @@ class LiveJobStatusDTO(WebModel):
     provider: str
     model: str
     elapsed_ms: float
+    current_phase: str | None = None
     result: dict[str, Any] | None = None
     error: ErrorBodyDTO | None = None
+    failed_stage: str | None = None
+    resume_available: bool = False
+    resume_stage: str | None = None
+    failover: LiveJobFailoverDTO | None = None
+    fallback_confirmation_required: bool = False
 
 
 class SkillLiveJobAcceptedDTO(WebModel):
@@ -54,6 +75,7 @@ class SkillLiveJobStatusDTO(WebModel):
 
 __all__ = [
     "LiveJobAcceptedDTO",
+    "LiveJobFailoverDTO",
     "LiveJobKind",
     "LiveJobStatus",
     "LiveJobStatusDTO",

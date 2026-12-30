@@ -26,10 +26,7 @@ from ..field_authorization import (
     FieldAuthorizationPolicy,
     FieldAuthorizationState,
 )
-from ..intent import (
-    ExplicitGenderRequirement,
-    parse_explicit_gender_requirement,
-)
+from ..intent import ExplicitGenderRequirement
 from ..naming_design import (
     CharacterNamingDesignV1,
     CharacterNamingOwner,
@@ -300,6 +297,10 @@ class ResolvedCharacterGenerationSpecV1:
     naming_design: CharacterNamingDesignV1 | None = None
     gender_requirement: ExplicitGenderRequirement | None = None
     requested_affiliation_id: str | None = None
+    requested_sub_unit: str | None = None
+    playable: bool | None = None
+    rarity: str | None = None
+    legal_age_status: str | None = None
 
     def __post_init__(self) -> None:
         if self.spec_version != RESOLVED_CHARACTER_GENERATION_SPEC_V1_SCHEMA:
@@ -355,6 +356,18 @@ class ResolvedCharacterGenerationSpecV1:
             if affiliation_id not in self.allowed_faction_ids:
                 raise ValueError("requested_affiliation_id is outside the allowed faction set")
             object.__setattr__(self, "requested_affiliation_id", affiliation_id)
+        if self.requested_sub_unit is not None:
+            object.__setattr__(self, "requested_sub_unit", _text(self.requested_sub_unit, "requested_sub_unit"))
+        if self.playable is not None and not isinstance(self.playable, bool):
+            raise TypeError("playable must be a bool or None")
+        if self.rarity is not None and self.rarity not in {"A", "S"}:
+            raise ValueError("rarity must be 'A', 'S', or None")
+        if self.legal_age_status is not None and self.legal_age_status not in {
+            "adult",
+            "minor",
+            "unknown",
+        }:
+            raise ValueError("legal_age_status must be 'adult', 'minor', 'unknown', or None")
         if self.combat_semantics is not None and not isinstance(self.combat_semantics, CombatRoleProfile):
             raise TypeError("combat_semantics must be a CombatRoleProfile or None")
         if not isinstance(self.audit_metadata, GenerationSpecAuditMetadataV1):
@@ -391,6 +404,26 @@ class ResolvedCharacterGenerationSpecV1:
                 self.gender_requirement.to_dict() if self.gender_requirement else None
             ),
             "requested_affiliation_id": self.requested_affiliation_id,
+            **(
+                {"requested_sub_unit": self.requested_sub_unit}
+                if self.requested_sub_unit is not None
+                else {}
+            ),
+            **(
+                {"playable": self.playable}
+                if self.playable is not None
+                else {}
+            ),
+            **(
+                {"rarity": self.rarity}
+                if self.rarity is not None
+                else {}
+            ),
+            **(
+                {"legal_age_status": self.legal_age_status}
+                if self.legal_age_status is not None
+                else {}
+            ),
         }
 
     @property
@@ -727,22 +760,21 @@ def freeze_resolved_character_generation_spec(
     _check_resolution_lineage(request, planning_context, resolution, planner_result, seed)
 
     hard = _strings(request.hard_constraints, "hard_requirements", sort=True)
-    gender_text = "\n".join((request.brief, *request.hard_constraints))
-    gender_requirement = parse_explicit_gender_requirement(gender_text)
+    gender_requirement = planning_context.intent.gender_requirement
     planning_intents = (
         planning_context.intent,
         planning_context.plan_v1.parsed_intent,
         planning_context.plan_v2.intent,
         planner_result.plan.intent,
     )
+    if any(item.gender_requirement != gender_requirement for item in planning_intents):
+        raise _fail(
+            GenerationSpecValidationReason.INVALID_SPEC,
+            "explicit gender requirement was not preserved through Planner context",
+        )
     if gender_requirement is not None:
         # INVARIANT: a direct user gender constraint remains typed through every
         # planning boundary and reaches the Generator as a hard requirement.
-        if any(item.gender_requirement != gender_requirement for item in planning_intents):
-            raise _fail(
-                GenerationSpecValidationReason.INVALID_SPEC,
-                "explicit gender requirement was not preserved through Planner context",
-            )
         hard = _strings(
             (*hard, gender_requirement.to_hard_requirement()),
             "hard_requirements",
@@ -757,6 +789,21 @@ def freeze_resolved_character_generation_spec(
             GenerationSpecValidationReason.INVALID_SPEC,
             "requested Canon affiliation was not preserved through Planner context",
         )
+    requested_sub_unit = planning_context.intent.requested_sub_unit
+    resolved_playable = planning_context.intent.playable
+    resolved_rarity = planning_context.intent.rarity_tier
+    resolved_age_status = planning_context.intent.legal_age_status
+    if expected_affiliation_id is not None:
+        anchor_clause = (
+            f"Organization anchoring: ground occupation, social_role, and background strictly in Canon organization {expected_affiliation_id!r}"
+            + (
+                f" and requested sub-unit {requested_sub_unit!r}"
+                if requested_sub_unit is not None
+                else ""
+            )
+            + "; never drift into unrelated civilian jobs."
+        )
+        hard = _strings((*hard, anchor_clause), "hard_requirements", sort=True)
     forbidden = _strings(request.forbidden_elements, "forbidden_constraints", sort=True)
     if _constraint_conflict(hard, forbidden):
         raise _fail(GenerationSpecValidationReason.HARD_FORBIDDEN_CONFLICT, "hard and forbidden constraints overlap")
@@ -930,11 +977,15 @@ def freeze_resolved_character_generation_spec(
         soft_preferences=_strings(request.soft_preferences, "soft_preferences", sort=True),
         bounded_open_questions=plan.unresolved_questions,
         non_blocking_relationship_hints=tuple(
-            item.to_dict() for item in plan.relationship_strategy.proposed_relationship_opportunities
+            _jsonable(item) for item in plan.relationship_strategy.proposed_relationship_opportunities
         ),
         naming_design=plan.naming_design,
         gender_requirement=gender_requirement,
         requested_affiliation_id=expected_affiliation_id,
+        requested_sub_unit=requested_sub_unit,
+        playable=resolved_playable,
+        rarity=resolved_rarity,
+        legal_age_status=resolved_age_status,
     )
     digest = _digest(draft.semantic_dict())
     spec = replace(

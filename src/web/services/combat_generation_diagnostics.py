@@ -24,6 +24,15 @@ _GENERATION_FAILURE_STAGE_LABELS = {
 _GENERATION_FAILURE_RULE_MESSAGES = {
     "FIELD_NOT_ALLOWED": "模型输出了当前阶段契约未定义的字段；需要保留有效语义并移除不支持的字段。",
     "FREE_ACTIVATION_CONFLICT": "技能被设置为免费释放，但同时声明了冷却、充能或激活资源消耗。",
+    "SKILL_MECHANIC_ACTION_REQUIRED": "已有技能描述，但没有给出对应的可校验动作。",
+    "DYNAMIC_SCALING_PROGRAM_REQUIRED": "伤害按实际消耗的资源计算，但缺少匹配的结算程序或版本。",
+    "DYNAMIC_SCALING_PARAMETER_INVALID": "每单位资源的伤害倍率参数缺失或单位不匹配。",
+    "NUMERIC_RATIONALE_MISMATCH": "数值参数与设计理由未能逐一对应，存在遗漏或重复。",
+    "LINKED_STATE_ADDITION": "纠错稿为补全的动作追加了关联状态，原校验将它判为越界修改。",
+    "STATE_REFERENCE_INVALID": "动作引用的状态无法与已有状态声明对应。",
+    "DAMAGE_STATE_CONDITION_EVENT_INVALID": "这个伤害触发时机不支持所填写的状态条件，请核对释放资格与状态消耗。",
+    "ACTION_TIMING_OR_RUNTIME_GAP_REQUIRED": "动作缺少触发时机，也没有说明战斗系统无法执行的部分。",
+    "JSON_DUPLICATE_KEY": "同一字段写了不同的值，无法安全选择，已停止自动合并。",
     "ACTION_EVENT_UNSUPPORTED": "该动作、技能槽、模式与触发时机的组合没有当前契约支持的执行路径。",
     "STATE_CONSUMPTION_PRECONDITION_REQUIRED": "状态消耗伤害缺少已声明且可触发的状态前置引用。",
     "RESOURCE_DIRECTION_CONFLICT": "技能的资源获取或消耗方向与 Stage A 已确认的资源绑定冲突。",
@@ -61,12 +70,54 @@ _GENERATION_SKILL_LABELS = {
 }
 
 
+def _stage_b_recovery_reason(details: Mapping[str, Any]) -> str:
+    """Summarize a verified preview using only counts and known rule codes."""
+    rules = [
+        op.get("rule") for op in details.get("normalization_operations", [])
+        if isinstance(op, Mapping) and isinstance(op.get("rule"), str)
+    ]
+    reasons = [f"原响应有 {details['identical_duplicate_count']} 处同值重复字段"]
+    timings = sum(rule in ("SAME_TRIGGER_TIMING", "SUPPORT_SWITCH_TIMING") for rule in rules)
+    gaps = sum(rule in ("COMBAT_START_RUNTIME_GAP", "FINAL_HIT_RUNTIME_GAP") for rule in rules)
+    costs = sum(rule.startswith("FREE_TO_") for rule in rules)
+    if timings or gaps:
+        reasons.append(f"{timings + gaps} 个动作缺少触发时机")
+    if costs:
+        reasons.append(f"{costs} 个技能标为免费却声明了释放成本")
+    if "INHERIT_SCALING_VERSION" in rules:
+        reasons.append("机制程序漏填版本")
+    message = "，".join(reasons) + "。修复后的技能机制已通过离线校验。"
+    if gaps:
+        conditions = []
+        if "FINAL_HIT_RUNTIME_GAP" in rules:
+            conditions.append("普攻终结段命中")
+        if "COMBAT_START_RUNTIME_GAP" in rules:
+            conditions.append("进入战斗")
+        message += f"其中 {gaps} 个触发条件（{'、'.join(conditions)}）暂不能精确模拟，已保留原意并标注限制。"
+    return message
+
+
 def _generation_failure_stage_label(stage: Any) -> str:
     """Return a fixed display label without exposing unknown stage text."""
 
     if isinstance(stage, str):
         return _GENERATION_FAILURE_STAGE_LABELS.get(stage, "生成阶段")
     return "生成阶段"
+
+
+def _generation_timeout_reason(details: Mapping[str, Any]) -> str:
+    """Describe the whole invocation, including any retries already made by older clients."""
+
+    elapsed = details.get("request_elapsed_ms")
+    attempts = details.get("attempt_count")
+    evidence = []
+    if type(elapsed) in (int, float) and 1000 <= elapsed < float("inf"):
+        evidence.append(f"约 {round(elapsed / 1000)} 秒")
+    if type(attempts) is int and attempts > 0:
+        evidence.append(f"已尝试 {attempts} 次")
+    suffix = f"（{'，'.join(evidence)}）" if evidence else ""
+    reason = "模型网关响应超时（HTTP 504）" if details.get("provider_http_status") == 504 else "模型响应超时"
+    return f"{reason}{suffix}。请先核对模型用量，避免重复提交。"
 
 
 def _generation_failure_field_label(field_path: str) -> str:
@@ -86,6 +137,8 @@ def _generation_failure_field_label(field_path: str) -> str:
             label += " · 释放契约"
         elif "timing_intent" in suffix:
             label += " · 触发时机"
+        elif suffix.endswith(".kind"):
+            label += " · 动作类型"
         elif "condition_state" in suffix:
             label += " · 状态前置"
         elif "resource_gain" in suffix:
@@ -101,6 +154,21 @@ def _generation_failure_field_label(field_path: str) -> str:
         else:
             label += " · 动作字段"
         return label
+    if field_path in ("$", "$root"):
+        return "整份技能机制"
+    state = re.fullmatch(r"states\[(\d+)\](?:\.timed)?\.owner_scope", field_path)
+    if state:
+        return f"第 {int(state[1]) + 1} 个状态 · 归属"
+    if field_path == "states":
+        return "关联状态"
+    constellation = re.fullmatch(r"constellations\[(\d+)\]\.axis_mode_overrides", field_path)
+    if constellation:
+        return f"第 {int(constellation[1]) + 1} 个命座 · Q 模式计时"
+    rationale = re.fullmatch(r"design_basis\.parameter_rationales\[(\d+)\]\.label", field_path)
+    if rationale:
+        return f"第 {int(rationale[1]) + 1} 个数值依据 · 显示名称"
+    if field_path in ("calibration_changes", "design_basis.calibration_changes"):
+        return "数值校准记录"
     if field_path.startswith("constellations."):
         return "对应命座机制"
     if field_path.startswith("mechanic_program."):
@@ -123,7 +191,9 @@ def _generation_failure_issues(values: Any, *, source: str) -> list[dict[str, An
         if not isinstance(item, Mapping):
             continue
         field_path = item.get("field_path")
-        if not isinstance(field_path, str) or not _GENERATION_SAFE_FIELD_PATH.fullmatch(field_path):
+        if not isinstance(field_path, str) or (
+            field_path not in ("$", "$root") and not _GENERATION_SAFE_FIELD_PATH.fullmatch(field_path)
+        ):
             continue
         rule_code = item.get("rule_code")
         rule_code = rule_code if isinstance(rule_code, str) and re.fullmatch(
@@ -133,6 +203,23 @@ def _generation_failure_issues(values: Any, *, source: str) -> list[dict[str, An
         if identity in seen:
             continue
         seen.add(identity)
+        reason = _GENERATION_FAILURE_RULE_MESSAGES.get(
+            rule_code, "该字段未通过当前阶段的严格结构或机制校验。",
+        )
+        if rule_code == "FIELD_NOT_ALLOWED" and field_path.endswith(".axis_mode_overrides"):
+            reason = "Q 模式计时应使用 q_mode_overrides。若两种写法内容冲突，系统会保留原稿并停止自动合并。"
+        elif rule_code == "FIELD_NOT_ALLOWED" and field_path.startswith("design_basis.parameter_rationales[") and field_path.endswith(".label"):
+            reason = "显示名称属于数值条目。参数依据通过 authoring_id 关联，无需重复填写名称。"
+        elif rule_code == "FIELD_NOT_ALLOWED" and field_path == "calibration_changes":
+            reason = "校准记录应放在 design_basis 内。初始数值阶段不应包含实际校准改动。"
+        elif rule_code == "INTEGRATED_NUMERIC_TARGET_BINDING_INVALID":
+            reason = "数值条目的目标编号、单位或来源与已保存的技能机制不一致，不能自动改绑。"
+        elif rule_code == "INITIAL_NUMERIC_DESIGN_CONTAINS_CALIBRATION":
+            reason = "初始数值稿包含实际校准改动，不能把校准后的值当作初始值。"
+        elif rule_code == "FIELD_NOT_ALLOWED" and field_path.endswith(".owner_scope"):
+            reason = "状态归属应由施加动作的目标确定，状态声明不能重复填写归属。"
+        elif rule_code == "FIELD_NOT_ALLOWED" and field_path.endswith(".unit"):
+            reason = "该动作不接受数值单位。空白单位可以自动清理，非空值需核对。"
         issues.append({
             "source": source,
             "field_path": field_path,
@@ -143,10 +230,7 @@ def _generation_failure_issues(values: Any, *, source: str) -> list[dict[str, An
                 if isinstance(item.get("error_type"), str)
                 else "UNKNOWN"
             ),
-            "reason": _GENERATION_FAILURE_RULE_MESSAGES.get(
-                rule_code,
-                "该字段未通过当前阶段的严格结构或机制校验。",
-            ),
+            "reason": reason,
             "expected_type": (
                 item.get("expected_type")[:160]
                 if isinstance(item.get("expected_type"), str)
@@ -186,12 +270,13 @@ def _generation_failure_category(
     if reason_code == "OUTPUT_TRUNCATED" or failure_category == "response_truncated":
         return "OUTPUT_TRUNCATED"
     if failure_category == "provider":
-        return "PROVIDER_HTTP_ERROR" if isinstance(provider_status, int) else "PROVIDER_ERROR"
+        return "PROVIDER_HTTP_ERROR" if isinstance(provider_status, int) else "PROVIDER_REQUEST_FAILED"
     if stage == "numeric_constellations":
         return "NUMERIC_CALIBRATION_FAILED"
     rule_codes = {item["rule_code"] for item in field_errors}
     if rule_codes.intersection({
         "FREE_ACTIVATION_CONFLICT",
+        "ACTION_TIMING_OR_RUNTIME_GAP_REQUIRED",
         "ACTION_EVENT_UNSUPPORTED",
         "STATE_CONSUMPTION_PRECONDITION_REQUIRED",
         "RESOURCE_DIRECTION_CONFLICT",

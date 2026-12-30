@@ -179,6 +179,9 @@ def plan_resolved_character_direction(
     shadow_plan: CharacterDesignPlanV2,
     context: CharacterPlanningContextV2,
     model: AgentModel,
+    *,
+    reasoning_mode: str = "balanced",
+    output_token_budget: int | None = None,
 ) -> CharacterPlannerV1Result:
     """Run the unchanged Planner with the resolver-selected seed only.
 
@@ -194,6 +197,9 @@ def plan_resolved_character_direction(
         context,
         model,
         selected_concept_seed=bridge.selected_seed,
+        direction_tradeoffs=resolution_result.rationale.tradeoffs,
+        reasoning_mode=reasoning_mode,
+        output_token_budget=output_token_budget,
     )
 
 

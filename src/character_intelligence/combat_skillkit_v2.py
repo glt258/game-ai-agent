@@ -26,6 +26,64 @@ CONSTELLATION_3_FIXED_EFFECT_WITHOUT_R = (
 CONSTELLATION_3_FIXED_EFFECT_WITH_R = (
     "普通攻击、E 技能、Q 技能和 R 技能的等级分别提高 3 级；技能等级最高不超过 15 级。被动与 Support 不受影响。"
 )
+_C3_SKILL_FALLBACK_LABELS = {
+    "basic_attack": "普通攻击",
+    "e": "E 技能",
+    "q": "Q 技能",
+    "r": "R 技能",
+    "passive": "被动",
+    "support": "Support",
+}
+
+
+def _c3_skill_display_label(slot: str, skills: dict[str, Any] | Any | None) -> str:
+    if isinstance(skills, dict) or hasattr(skills, "get"):
+        entry = skills.get(slot)
+        raw_name = (
+            entry.get("name")
+            if isinstance(entry, dict) or hasattr(entry, "get")
+            else getattr(entry, "name", None)
+        )
+        if isinstance(raw_name, str) and raw_name.strip():
+            return f"「{raw_name.strip()}」"
+    return _C3_SKILL_FALLBACK_LABELS[slot]
+
+
+def _join_c3_skill_labels(labels: list[str]) -> str:
+    if len(labels) <= 1:
+        return "".join(labels)
+    return f"{'、'.join(labels[:-1])}和{labels[-1]}"
+
+
+def format_constellation_3_fixed_effect(
+    *,
+    include_r: bool = False,
+    skills: dict[str, Any] | Any | None = None,
+) -> str:
+    """Format canonical C3 +3 skill-level effect using saved skill names when available."""
+
+    if not skills:
+        return (
+            CONSTELLATION_3_FIXED_EFFECT_WITH_R
+            if include_r
+            else CONSTELLATION_3_FIXED_EFFECT_WITHOUT_R
+        )
+    boosted_slots = (
+        CONSTELLATION_3_SKILL_SLOTS_WITH_R
+        if include_r
+        else CONSTELLATION_3_SKILL_SLOTS_WITHOUT_R
+    )
+    boosted = _join_c3_skill_labels(
+        [_c3_skill_display_label(slot, skills) for slot in boosted_slots]
+    )
+    excluded = (
+        f"{_c3_skill_display_label('passive', skills)}与"
+        f"{_c3_skill_display_label('support', skills)}"
+    )
+    return (
+        f"{boosted}的等级分别提高 {CONSTELLATION_3_SKILL_LEVEL_BONUS} 级；"
+        f"技能等级最高不超过 {MAX_SKILL_LEVEL} 级。{excluded}不受影响。"
+    )
 AXIS_MODE_MODIFIER_FIELDS = frozenset(
     {
         "action_time_seconds",

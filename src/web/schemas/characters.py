@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import Field, field_validator, model_validator
 
@@ -15,6 +15,7 @@ from .common import (
 )
 
 CombatRoleLiteral = Literal["main_dps", "sub_dps", "support", "healer", "control", "defense"]
+ConceptBatchId = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]+$", max_length=128)]
 
 
 class CombatRoleProfileDTO(WebModel):
@@ -35,6 +36,32 @@ class CombatRoleProfileDTO(WebModel):
         return self
 
 
+class ConceptCandidateDTO(WebModel):
+    concept_id: str = Field(min_length=1, max_length=128)
+    one_line_identity: str = Field(min_length=1, max_length=2000)
+    dramatic_axis: str = Field(min_length=1, max_length=2000)
+    character_contradiction: str = Field(min_length=1, max_length=2000)
+    player_hook: str = Field(min_length=1, max_length=2000)
+    relationship_axis: str = Field(min_length=1, max_length=2000)
+    gameplay_fantasy: str = Field(min_length=1, max_length=2000)
+    # Optional for backward compatibility with requests and saved proposals
+    # created before the concept-level bias slot existed.
+    bias_rule: str = Field(default="", max_length=2000)
+    visual_anchor: str = Field(min_length=1, max_length=2000)
+    differentiation_basis: list[str] = Field(min_length=1, max_length=16)
+    major_risk: str = Field(min_length=1, max_length=2000)
+    status: Literal["PROPOSED", "SELECTED"] = "PROPOSED"
+    source: Literal["PLANNER_PROPOSAL"] = "PLANNER_PROPOSAL"
+
+
+class ConceptSelectionDTO(WebModel):
+    selected_concept_id: str
+    selection_reasons: list[str] = Field(default_factory=list)
+    tradeoffs: list[str] = Field(default_factory=list)
+    preserve_elements: list[str] = Field(default_factory=list)
+    rejected_reasons: list[str] = Field(default_factory=list)
+
+
 class CharacterGenerationRequestDTO(WebModel):
     brief: str = Field(min_length=1, max_length=12000)
     hard_constraints: list[str] = Field(default_factory=list, max_length=32)
@@ -47,6 +74,10 @@ class CharacterGenerationRequestDTO(WebModel):
         max_length=128,
     )
     combat_role_profile: CombatRoleProfileDTO | None = None
+    concept_batch_id: ConceptBatchId | None = None
+    selected_concept_seed: ConceptCandidateDTO | None = None
+    concept_candidates: list[ConceptCandidateDTO] = Field(default_factory=list, max_length=3)
+    resolved_intent: dict[str, Any] | None = None
 
     @field_validator("brief")
     @classmethod
@@ -73,6 +104,26 @@ class CharacterGenerationRequestDTO(WebModel):
                 raise ValueError("list items are too long")
             cleaned.append(item)
         return cleaned
+
+    @model_validator(mode="after")
+    def validate_concept_selection_context(self) -> "CharacterGenerationRequestDTO":
+        if self.concept_candidates:
+            if len(self.concept_candidates) != 3:
+                raise ValueError("concept_candidates must contain exactly three candidates")
+            ids = [item.concept_id for item in self.concept_candidates]
+            if len(ids) != len(set(ids)):
+                raise ValueError("concept_candidates must have unique concept_id values")
+        if self.selected_concept_seed is not None and self.concept_candidates:
+            selected = self.selected_concept_seed.model_dump(
+                exclude={"status", "source"}, mode="json"
+            )
+            candidates = {
+                item.concept_id: item.model_dump(exclude={"status", "source"}, mode="json")
+                for item in self.concept_candidates
+            }
+            if candidates.get(self.selected_concept_seed.concept_id) != selected:
+                raise ValueError("selected_concept_seed must exactly match a supplied candidate")
+        return self
 
 
 class CanonBasisDTO(WebModel):
@@ -332,6 +383,9 @@ class CharacterGenerationProposalResponseDTO(WebModel):
     request: CharacterGenerationRequestDTO
     proposal: CharacterDraftProposalDTO
     plan: CharacterPlanDTO | None
+    concept_batch_id: ConceptBatchId | None = None
+    concept_candidates: list[ConceptCandidateDTO] = Field(default_factory=list)
+    concept_selection: ConceptSelectionDTO | None = None
     validators: list[ValidatorResultDTO]
     model_invocations: list[ModelInvocationDTO]
     usage_summary: ModelUsageSummaryDTO
@@ -352,4 +406,6 @@ __all__ = [
     "CharacterGenerationResponseDTO",
     "CharacterPlanDTO",
     "CombatDTO",
+    "ConceptCandidateDTO",
+    "ConceptSelectionDTO",
 ]

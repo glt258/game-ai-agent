@@ -7,7 +7,7 @@ import hashlib
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 import yaml
 from yaml.nodes import MappingNode, ScalarNode, SequenceNode
@@ -22,13 +22,13 @@ from character_intelligence.combat_skillkit_v2 import (
     CombatSkillV2,
 )
 
-from .character_profile_documents import (
-    LocalCharacterProfileGuide,
-    default_character_profile_guide_path,
-)
 from .canon_storage import (
     CanonResourceWriteConflictError,
     atomic_write_canon_resource,
+)
+from .character_profile_documents import (
+    LocalCharacterProfileGuide,
+    default_character_profile_guide_path,
 )
 
 _CHARACTER_REGISTRY = Path("characters") / "characters.yaml"
@@ -44,6 +44,17 @@ class CombatWorldError(ValueError):
 
 
 @dataclass(frozen=True)
+class SkillDesignProgress:
+    """Active Canon design and its provenance, independent of local draft progress."""
+
+    status: str
+    kind: str | None = None
+    design_id: str | None = None
+    draft_id: str | None = None
+    revision: int | None = None
+
+
+@dataclass(frozen=True)
 class CombatWorldCharacter:
     character_id: str
     display_name: str
@@ -51,6 +62,35 @@ class CombatWorldCharacter:
     source_status: str
     kit: dict[str, Any]
     context: dict[str, Any]
+    creative_design: dict[str, Any] | None = None
+    retired_skill_design_id: str | None = None
+
+    @property
+    def skill_design(self) -> SkillDesignProgress:
+        return resolve_skill_design(self.kit, self.creative_design, self.retired_skill_design_id)
+
+    @property
+    def active_runtime_kit(self) -> dict[str, Any] | None:
+        """A retained runtime kit may have been retired or superseded by a creative design."""
+        source = self.kit.get("authoring_source")
+        if not isinstance(source, dict):
+            return None
+        active = self.skill_design
+        if active.kind == "CREATIVE":
+            # Re-finalizing the same draft can reuse its design ID across versions.
+            creative = self.creative_design or {}
+            if (
+                creative.get("content_version") != source["content_version"]
+                or creative.get("content_digest") != source["content_digest"]
+            ):
+                return None
+        if (
+            active.design_id == source.get("design_id")
+            and active.draft_id == source.get("authoring_draft_id")
+            and self.kit.get("validation_metadata", {}).get("review_state") == "VALIDATED"
+        ):
+            return self.kit
+        return None
 
 
 class LocalCombatWorldAdapter:
@@ -61,11 +101,14 @@ class LocalCombatWorldAdapter:
         *,
         root: Path | None = None,
         character_profile_guide_path: Path | None = None,
+        use_default_design_catalog: bool = False,
     ) -> None:
         resource_root = data_root() if root is None else root
         if not isinstance(resource_root, Path):
             resource_root = Path(str(resource_root))
         self._root = resource_root.resolve()
+        # An explicit world uses its own catalog. The default can use public resources.
+        self.design_catalog_root = self._root if root is not None and not use_default_design_catalog else None
         # A configured data root selects read data; write access still requires
         # an explicit adapter construction by the production app or a test.
         self._write_enabled = root is not None
@@ -137,6 +180,9 @@ class LocalCombatWorldAdapter:
     ) -> dict[str, Any]:
         fingerprint = _sha256(raw)
         kit = self._kit_from_record(character_id, record, fingerprint, profile_key, profile)
+        design = resolve_skill_design(
+            kit.model_dump(mode="json"), profile.get("creative_design"), profile.get("retired_skill_design_id")
+        )
         return {
             "character_id": character_id,
             "display_name": kit.display_name,
@@ -144,12 +190,19 @@ class LocalCombatWorldAdapter:
             "source_fingerprint": fingerprint,
             "combat_identity": kit.combat_identity.model_dump(),
             "design_version": kit.design_version,
+            "skill_design_status": design.status,
+            "published_design_draft_id": design.draft_id,
         }
 
     def get_character(self, character_id: str) -> CombatWorldCharacter:
         record, raw, profile_key, profile = self._record(character_id)
         fingerprint = _sha256(raw)
         kit = self._kit_from_record(character_id, record, fingerprint, profile_key, profile)
+        creative_design = (
+            copy.deepcopy(profile["creative_design"])
+            if isinstance(profile.get("creative_design"), dict)
+            else None
+        )
         return CombatWorldCharacter(
             character_id=character_id,
             display_name=kit.display_name,
@@ -157,6 +210,8 @@ class LocalCombatWorldAdapter:
             source_status="CANON",
             kit=kit.model_dump(mode="json"),
             context=_character_context(record),
+            creative_design=creative_design,
+            retired_skill_design_id=profile.get("retired_skill_design_id"),
         )
 
     def get_character_profile_document(
@@ -302,6 +357,52 @@ class LocalCombatWorldAdapter:
         _atomic_write(path, serialized.encode("utf-8"), expected_original=raw)
         return self.get_character(character_id)
 
+    def write_creative_design(
+        self,
+        character_id: str,
+        creative_design_payload: dict[str, Any],
+        *,
+        expected_fingerprint: str,
+        confirmation: str,
+    ) -> tuple[CombatWorldCharacter, dict[str, Any]]:
+        """Atomically persist a human-finalized creative combat design under combat.creative_design.
+
+        Explicitly separate from Runtime-verified ``combat.skillkit_v2``: never modifies
+        ``skillkit_v2`` or any non-combat Canon field, and always marks Runtime status
+        honestly as unverified.
+        """
+        if confirmation != "CONFIRM_COMBAT_CREATIVE_DESIGN_CANON_WRITEBACK":
+            raise CombatWorldError("必须通过明确确认操作才能将策划定稿写入正式世界观。")
+        if not self._write_enabled:
+            raise CombatWorldError("正式世界观写入仅对显式配置的本地数据根开放。")
+        record, raw, profile_key, _profile = self._record(character_id)
+        if _sha256(raw) != expected_fingerprint:
+            raise CombatWorldError("世界观角色资料在写入前发生变化，未执行保存。")
+        original = copy.deepcopy(record)
+        serialized = _replace_combat_yaml_field(
+            raw.decode("utf-8"),
+            character_id,
+            profile_key,
+            "creative_design",
+            creative_design_payload,
+        )
+        updated_document = yaml.safe_load(serialized)
+        updated_record = self._find_record(updated_document, character_id)
+        if not isinstance(updated_record, dict):
+            raise CombatWorldError("世界观文件序列化校验失败，未执行保存。")
+        persisted = updated_record[profile_key].get("creative_design")
+        if persisted != creative_design_payload:
+            raise CombatWorldError("策划定稿保存预检失败，未执行保存。")
+        before_without_design = copy.deepcopy(original)
+        before_without_design[profile_key].pop("creative_design", None)
+        after_without_design = copy.deepcopy(updated_record)
+        after_without_design[profile_key].pop("creative_design", None)
+        if after_without_design != before_without_design:
+            raise CombatWorldError("非策划定稿角色资料无法完整保留，已取消写入。")
+        path = self._path_for_id(character_id)
+        _atomic_write(path, serialized.encode("utf-8"), expected_original=raw)
+        return self.get_character(character_id), copy.deepcopy(updated_record)
+
     def write_authoring_design(
         self,
         character_id: str,
@@ -404,6 +505,47 @@ class LocalCombatWorldAdapter:
             payload["display_name"] = _display_name(record, character_id)
             return CombatSkillKitV2.model_validate(payload)
         return _normalize_native_profile(record, profile, profile_key, character_id, fingerprint)
+
+
+def _active_creative_design(creative: Any, retired_id: str | None) -> bool:
+    if not isinstance(creative, Mapping) or creative.get("status") != "CREATIVE_FINALIZED":
+        return False
+    design_id = creative.get("design_id")
+    return isinstance(design_id, str) and bool(design_id) and design_id != retired_id
+
+
+def resolve_skill_design(
+    kit: Mapping[str, Any], creative: Mapping[str, Any] | None, retired_id: str | None,
+) -> SkillDesignProgress:
+    """Resolve the effective design for the roster, draft details and Canon consumers."""
+    # The roster and all detail views must use the same precedence. Retirement
+    # targets one design, so its history can coexist with a published replacement.
+    if creative is not None and _active_creative_design(creative, retired_id):
+        draft_id = creative.get("source_authoring_draft_id")
+        return SkillDesignProgress(
+            "CANON_FINALIZED", "CREATIVE", creative["design_id"],
+            draft_id if isinstance(draft_id, str) else None, creative.get("source_authoring_revision"),
+        )
+
+    source = kit.get("authoring_source")
+    legacy = kit.get("authoring_design")
+    design = source or legacy
+    if retired_id and isinstance(design, Mapping) and design.get("design_id") == retired_id:
+        return SkillDesignProgress("REDESIGN_REQUIRED")
+    if isinstance(legacy, Mapping) and not source and legacy.get("status") == "CANON_FINALIZED":
+        return SkillDesignProgress(
+            "CANON_FINALIZED", "LEGACY", legacy["design_id"],
+            legacy.get("source_authoring_draft_id"), legacy.get("source_authoring_revision"),
+        )
+    metadata = kit.get("validation_metadata")
+    if isinstance(metadata, Mapping) and metadata.get("review_state") == "VALIDATED":
+        if isinstance(source, Mapping):
+            return SkillDesignProgress(
+                "CANON_FINALIZED", "RUNTIME", source.get("design_id"),
+                source.get("authoring_draft_id"), source.get("authoring_draft_revision"),
+            )
+        return SkillDesignProgress("CANON_FINALIZED")
+    return SkillDesignProgress("REDESIGN_REQUIRED" if retired_id else "NOT_FINALIZED")
 
 
 def _normalize_native_profile(
@@ -560,6 +702,19 @@ def _identity(profile: dict[str, Any], profile_key: str):
     profession = _profession_id(raw_profession)
     raw_role = profile.get("combat_role", profile.get("role"))
     team_role = str(raw_role) if isinstance(raw_role, str) and raw_role else "unresolved"
+    creative_design = profile.get("creative_design")
+    creative_identity = (
+        creative_design.get("combat_identity")
+        if _active_creative_design(creative_design, profile.get("retired_skill_design_id"))
+        else None
+    )
+    if isinstance(creative_identity, dict):
+        if element == "unresolved" and isinstance(creative_identity.get("element"), str) and creative_identity["element"]:
+            element = creative_identity["element"]
+        if profession == "unresolved" and isinstance(creative_identity.get("combat_profession"), str) and creative_identity["combat_profession"]:
+            profession = _profession_id(creative_identity["combat_profession"])
+        if team_role == "unresolved" and isinstance(creative_identity.get("team_role"), str) and creative_identity["team_role"]:
+            team_role = creative_identity["team_role"]
     return CombatIdentityV2(
         element=element,
         combat_profession=profession,
@@ -1117,7 +1272,20 @@ def _replace_skillkit_yaml_block(
     profile_key: str,
     kit_payload: dict[str, Any],
 ) -> str:
-    """Change only the allowlisted nested combat field, preserving surrounding YAML."""
+    """Change only the allowlisted nested skillkit_v2 field, preserving surrounding YAML."""
+    return _replace_combat_yaml_field(
+        source, character_id, profile_key, "skillkit_v2", kit_payload,
+    )
+
+
+def _replace_combat_yaml_field(
+    source: str,
+    character_id: str,
+    profile_key: str,
+    field_name: str,
+    field_payload: dict[str, Any],
+) -> str:
+    """Change only one allowlisted nested combat field, preserving surrounding YAML."""
 
     try:
         root_node = yaml.compose(source)
@@ -1131,22 +1299,22 @@ def _replace_skillkit_yaml_block(
         raise CombatWorldError("战斗设定字段结构错误，未执行写入。")
 
     lines = source.splitlines(keepends=True)
-    kit_pair = next(
+    field_pair = next(
         (
             (key_node, value_node)
             for key_node, value_node in profile_node.value
-            if isinstance(key_node, ScalarNode) and key_node.value == "skillkit_v2"
+            if isinstance(key_node, ScalarNode) and key_node.value == field_name
         ),
         None,
     )
     block = yaml.safe_dump(
-        {"skillkit_v2": kit_payload},
+        {field_name: field_payload},
         allow_unicode=True,
         sort_keys=False,
         width=120,
     )
-    if kit_pair is not None:
-        key_node, value_node = kit_pair
+    if field_pair is not None:
+        key_node, value_node = field_pair
         start_line = key_node.start_mark.line
         next_lines = [
             key.start_mark.line

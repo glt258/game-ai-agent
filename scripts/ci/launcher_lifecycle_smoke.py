@@ -10,13 +10,13 @@ import tempfile
 import time
 from pathlib import Path
 
-from game_ai_agent.studio import _popen, _terminate, find_npm_executable
+from game_ai_agent.studio import _popen, _terminate, find_node_executable
 
 
 def main() -> int:
-    npm = find_npm_executable()
-    if npm is None:
-        raise RuntimeError("npm executable was not resolved on the platform runner")
+    node = find_node_executable()
+    if node is None:
+        raise RuntimeError("Node.js executable was not resolved on the platform runner")
     environment = os.environ.copy()
     with tempfile.TemporaryDirectory(prefix="along-street-launcher-测试-") as directory:
         process = _popen(
@@ -37,7 +37,7 @@ def main() -> int:
             {
                 "launcher_lifecycle": True,
                 "machine": platform.machine(),
-                "npm": npm,
+                "node": node,
                 "platform": platform.system(),
                 "python": platform.python_version(),
             },

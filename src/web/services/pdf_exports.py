@@ -41,47 +41,22 @@ from ..errors import WebApplicationError
 from ..schemas.pdf_exports import PDFExportRequestDTO
 from .canon import CanonEntityNotFoundError
 from .character_canon_updates import validate_character_canon_patch
+from character_intelligence.combat_skillkit_creative_ir import (
+    COMBAT_SKILLKIT_ELEMENT_LABELS,
+    COMBAT_SKILLKIT_PROFESSION_LABELS,
+    COMBAT_SKILLKIT_ROLE_LABELS,
+    COMBAT_SKILLKIT_SLOT_LABELS,
+)
 
 _FONT_NAME = "GameAIStudioNotoSansSC"
 _FONT_BOLD_NAME = "GameAIStudioNotoSansSCBold"
 _FONT_REGISTRATION_LOCK = threading.Lock()
 _SLOT_ORDER = ("basic_attack", "passive", "e", "q", "support", "r")
-_SLOT_LABELS = {
-    "basic_attack": "普通攻击",
-    "passive": "被动技能",
-    "e": "E 技能",
-    "q": "Q 技能",
-    "support": "Support 技能",
-    "r": "R 技能",
-}
+_SLOT_LABELS = dict(COMBAT_SKILLKIT_SLOT_LABELS)
 _IDENTITY_LABELS = {
-    "element": {
-        "kinetic": "动能",
-        "heat": "热能",
-        "frost": "寒霜",
-        "electromagnetic": "电磁",
-        "sonic": "声波",
-        "interference": "干涉",
-        "unresolved": "待确定",
-    },
-    "combat_profession": {
-        "assault": "强袭",
-        "breaker": "破势",
-        "catalyst": "触媒",
-        "coordinator": "协击",
-        "amplifier": "增幅",
-        "guard": "防护",
-        "unresolved": "待确定",
-    },
-    "team_role": {
-        "main_dps": "主输出",
-        "sub_dps": "副输出",
-        "support": "支援",
-        "healer": "治疗",
-        "control": "控制",
-        "defense": "防护",
-        "unresolved": "待确定",
-    },
+    "element": {**COMBAT_SKILLKIT_ELEMENT_LABELS, "unresolved": "待确定"},
+    "combat_profession": {**COMBAT_SKILLKIT_PROFESSION_LABELS, "unresolved": "待确定"},
+    "team_role": {**COMBAT_SKILLKIT_ROLE_LABELS, "unresolved": "待确定"},
 }
 _FIELD_LABELS = {
     "display_name": "姓名",

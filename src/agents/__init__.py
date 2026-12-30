@@ -54,12 +54,13 @@ from .character_repair import (
     classify_hard_constraints,
     validate_hard_constraints_preserved,
 )
-from .combat_design_tools import CombatDesignToolExecution, CombatDesignToolbox
+from .combat_design_tools import CombatDesignToolbox, CombatDesignToolExecution
 from .demo_model import DeterministicDemoModel
 from .errors import (
     AgentError,
     AgentExecutionError,
     AgentToolError,
+    CharacterGenerationCheckpointError,
     FinalizationContextError,
     FinalizationContextFailureReason,
     GroundingError,
@@ -144,6 +145,16 @@ from .provider_protocol import (
     ProviderToolCall,
     ResponseMode,
     negotiate_response_contract,
+)
+from .rate_limits import (
+    MAX_RETRY_AFTER_SECONDS,
+    NON_RETRYABLE_RATE_LIMIT_CATEGORIES,
+    RATE_LIMIT_CATEGORIES,
+    RateLimitCategory,
+    classify_rate_limit_category,
+    is_non_retryable_rate_limit_category,
+    normalize_rate_limit_category,
+    parse_retry_after,
 )
 from .reliability import (
     CancellationToken,
@@ -322,6 +333,14 @@ __all__ = [
     "model_from_environment",
     "character_model_from_environment",
     "resolve_provider_route",
+    "MAX_RETRY_AFTER_SECONDS",
+    "NON_RETRYABLE_RATE_LIMIT_CATEGORIES",
+    "RATE_LIMIT_CATEGORIES",
+    "RateLimitCategory",
+    "classify_rate_limit_category",
+    "is_non_retryable_rate_limit_category",
+    "normalize_rate_limit_category",
+    "parse_retry_after",
     "ALLOWED_NON_FACTUAL_TEXTS",
     "ALLOWED_UNCERTAINTY_TEXTS",
     "SAFE_FALLBACK_TEXT",

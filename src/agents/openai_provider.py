@@ -6,7 +6,6 @@ from typing import Any, Mapping, Sequence
 import httpx
 import openai
 
-from .errors import ModelConfigurationError
 from .models import ModelUsage, safe_provider_metadata
 from .provider_protocol import (
     TEXT_NEGOTIATED_RESPONSE,
@@ -17,23 +16,134 @@ from .provider_protocol import (
     ProviderToolCall,
     ResponseMode,
 )
+from .rate_limits import (
+    classify_rate_limit_category,
+    is_non_retryable_rate_limit_category,
+    retry_after_from_error,
+)
 
 
-def _safe_sdk_error_metadata(error: Any) -> dict[str, str | None]:
+def _usage_value(usage: Any, field_name: str) -> Any:
+    if isinstance(usage, Mapping):
+        return usage.get(field_name)
+    return getattr(usage, field_name, None)
+
+
+def _non_negative_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _extract_reasoning_usage(
+    sdk_usage: Any,
+    output_tokens: int | None,
+) -> tuple[int | None, int | None]:
+    """Extract reasoning tokens and derive visible output only when confirmed.
+
+    ``completion_tokens_details.reasoning_tokens`` is part of the OpenAI
+    completion usage where ``completion_tokens`` includes reasoning tokens.
+    A bare legacy ``reasoning_tokens`` field is accepted as a reported count,
+    but visible output stays unknown unless the provider-details contract
+    confirms inclusion.
+    """
+
+    completion_details = _usage_value(sdk_usage, "completion_tokens_details")
+    reasoning_from_details = None
+    if completion_details is not None:
+        reasoning_from_details = _non_negative_int(
+            _usage_value(completion_details, "reasoning_tokens")
+        )
+    reasoning_tokens = reasoning_from_details
+    confirmed_in_output = reasoning_from_details is not None
+    if reasoning_tokens is None:
+        reasoning_tokens = _non_negative_int(
+            _usage_value(sdk_usage, "reasoning_tokens")
+        )
+    visible_output_tokens = None
+    if (
+        confirmed_in_output
+        and reasoning_tokens is not None
+        and output_tokens is not None
+        and reasoning_tokens <= output_tokens
+    ):
+        visible_output_tokens = output_tokens - reasoning_tokens
+    return reasoning_tokens, visible_output_tokens
+
+
+def _timeout_kind_from_exception(error: BaseException | None) -> str:
+    """Classify a timeout from the SDK/httpx exception chain without guessing."""
+
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        # Most specific httpx timeout subclasses first.
+        if isinstance(current, httpx.ConnectTimeout):
+            return "CONNECT_TIMEOUT"
+        if isinstance(current, httpx.ReadTimeout):
+            return "READ_TIMEOUT"
+        if isinstance(current, httpx.WriteTimeout):
+            return "WRITE_TIMEOUT"
+        if isinstance(current, httpx.PoolTimeout):
+            return "POOL_TIMEOUT"
+        if isinstance(current, httpx.TimeoutException):
+            return "PROVIDER_TIMEOUT"
+        if isinstance(current, openai.APITimeoutError):
+            # The SDK wrapper itself is a provider request timeout. More
+            # specific httpx causes are examined above and later in the chain.
+            next_error = current.__cause__ or current.__context__
+            if next_error is None:
+                return "PROVIDER_TIMEOUT"
+            current = next_error
+            continue
+        next_error = current.__cause__ or current.__context__
+        current = next_error
+    return "UNKNOWN_TIMEOUT"
+
+
+def _safe_sdk_error_metadata(error: Any) -> dict[str, Any]:
     """Copy only SDK-normalized scalars; never retain or serialize the body."""
 
     body = getattr(error, "body", None)
     nested = body.get("error") if isinstance(body, Mapping) else None
     if not isinstance(nested, Mapping):
         nested = {}
-    values: dict[str, str | None] = {}
+    values: dict[str, Any] = {}
     for name in ("type", "code", "param"):
         value = getattr(error, name, None)
         if value is None:
             value = nested.get(name)
-        values[name] = value if isinstance(value, str) else None
+        if value is None and isinstance(body, Mapping):
+            value = body.get(name)
+        values[name] = (
+            safe_provider_metadata(value) if isinstance(value, str) else None
+        )
     request_id = getattr(error, "request_id", None)
-    values["request_id"] = request_id if isinstance(request_id, str) else None
+    values["request_id"] = (
+        safe_provider_metadata(request_id) if isinstance(request_id, str) else None
+    )
+    status_code = getattr(error, "status_code", None)
+    if (
+        isinstance(status_code, bool)
+        or not isinstance(status_code, int)
+        or not 100 <= status_code <= 599
+    ):
+        response = getattr(error, "response", None)
+        status_code = getattr(response, "status_code", None)
+    values["status_code"] = (
+        status_code
+        if isinstance(status_code, int)
+        and not isinstance(status_code, bool)
+        and 100 <= status_code <= 599
+        else None
+    )
+    values["retry_after_seconds"] = retry_after_from_error(error)
+    values["rate_limit_category"] = classify_rate_limit_category(
+        error_code=values["code"],
+        error_type=values["type"],
+        error_param=values["param"],
+    )
     return values
 
 
@@ -48,6 +158,7 @@ class OpenAIChatClient(ProviderChatClient):
         base_url: str | None = None,
         timeout_seconds: float = 30.0,
         request_options: Mapping[str, Any] | None = None,
+        default_headers: Mapping[str, str] | None = None,
         sdk_client: Any | None = None,
     ) -> None:
         self.base_url = base_url
@@ -89,6 +200,12 @@ class OpenAIChatClient(ProviderChatClient):
         }
         if base_url is not None:
             options["base_url"] = base_url
+        # WHY: some OpenAI-compatible gateways need a routing header before they
+        # will serve a completion. These come from the trusted provider profile,
+        # never from request_options, so the "options cannot inject headers"
+        # invariant above still holds. The API key header stays SDK-owned.
+        if default_headers:
+            options["default_headers"] = dict(default_headers)
         try:
             self._client = openai.OpenAI(**options)
         except Exception:
@@ -107,6 +224,8 @@ class OpenAIChatClient(ProviderChatClient):
         response_mode: str | None = None,
         tool_choice: str | None = None,
         thinking: str | None = None,
+        temperature: float | None = None,
+        reasoning_effort: str | None = None,
     ) -> ProviderCompletion:
         # Preserve the v0.2 client API for direct callers while the runtime now
         # uses the richer negotiated contract.
@@ -135,6 +254,14 @@ class OpenAIChatClient(ProviderChatClient):
             if isinstance(max_output_tokens, bool) or not isinstance(max_output_tokens, int) or max_output_tokens < 1:
                 raise ValueError("max_output_tokens must be a positive integer")
             request["max_tokens"] = max_output_tokens
+        if temperature is not None:
+            if (
+                isinstance(temperature, bool)
+                or not isinstance(temperature, (int, float))
+                or not 0 <= temperature <= 2
+            ):
+                raise ValueError("temperature must be between 0 and 2")
+            request["temperature"] = temperature
         if tools:
             request["tools"] = list(tools)
         if tool_choice is not None:
@@ -148,6 +275,10 @@ class OpenAIChatClient(ProviderChatClient):
         if thinking is not None:
             if thinking not in {"enabled", "disabled"}:
                 raise ValueError("thinking must be enabled, disabled, or omitted")
+            if temperature is not None:
+                raise ValueError("thinking and temperature cannot be combined")
+            if reasoning_effort is not None:
+                raise ValueError("thinking and reasoning_effort cannot be combined")
             extra_body = request.get("extra_body")
             if extra_body is None:
                 extra_body = {}
@@ -157,6 +288,12 @@ class OpenAIChatClient(ProviderChatClient):
                 extra_body = deepcopy(dict(extra_body))
             extra_body["thinking"] = {"type": thinking}
             request["extra_body"] = extra_body
+        if reasoning_effort is not None:
+            if reasoning_effort not in {"low", "medium", "high"}:
+                raise ValueError("reasoning_effort must be low, medium, high, or omitted")
+            if temperature is not None:
+                raise ValueError("reasoning_effort and temperature cannot be combined")
+            request["reasoning_effort"] = reasoning_effort
         if response_contract.mode is ResponseMode.JSON_OBJECT:
             request["response_format"] = {"type": "json_object"}
         elif response_contract.mode is ResponseMode.JSON_SCHEMA:
@@ -196,24 +333,50 @@ class OpenAIChatClient(ProviderChatClient):
             metadata = _safe_sdk_error_metadata(error)
             status = response_http_status
             if status is None:
-                candidate_status = getattr(getattr(error, "response", None), "status_code", None)
-                if isinstance(candidate_status, int) and not isinstance(candidate_status, bool):
-                    status = candidate_status
+                status = metadata["status_code"]
             raise ProviderClientError(
                 "malformed_response",
                 retryable=False,
                 status_code=status,
                 provider_request_id=metadata["request_id"],
             ) from None
-        except openai.AuthenticationError:
+        except openai.AuthenticationError as error:
+            metadata = _safe_sdk_error_metadata(error)
             raise ProviderClientError(
-                "authentication", retryable=False, status_code=401
+                "authentication",
+                retryable=False,
+                status_code=401,
+                upstream_error_type=metadata["type"],
+                upstream_error_code=metadata["code"],
+                upstream_error_param=metadata["param"],
+                provider_request_id=metadata["request_id"],
             ) from None
-        except openai.APITimeoutError:
-            raise ProviderClientError("timeout", retryable=True) from None
-        except openai.RateLimitError:
+        except openai.APITimeoutError as error:
             raise ProviderClientError(
-                "rate_limit", retryable=True, status_code=429
+                "timeout",
+                retryable=True,
+                timeout_kind=_timeout_kind_from_exception(error),
+            ) from None
+        except httpx.TimeoutException as error:
+            raise ProviderClientError(
+                "timeout",
+                retryable=True,
+                timeout_kind=_timeout_kind_from_exception(error),
+            ) from None
+        except openai.RateLimitError as error:
+            metadata = _safe_sdk_error_metadata(error)
+            category = metadata["rate_limit_category"]
+            raise ProviderClientError(
+                "rate_limit",
+                retryable=not is_non_retryable_rate_limit_category(category),
+                status_code=metadata["status_code"] or 429,
+                upstream_status=metadata["status_code"] or 429,
+                upstream_error_type=metadata["type"],
+                upstream_error_code=metadata["code"],
+                upstream_error_param=metadata["param"],
+                provider_request_id=metadata["request_id"],
+                retry_after_seconds=metadata["retry_after_seconds"],
+                rate_limit_category=category,
             ) from None
         except openai.APIConnectionError:
             raise ProviderClientError("network", retryable=True) from None
@@ -236,14 +399,22 @@ class OpenAIChatClient(ProviderChatClient):
                 kind = "unavailable"
             else:
                 kind = "provider"
+            retryable = status_code == 429 or status_code >= 500
+            if kind == "rate_limit":
+                metadata_category = metadata["rate_limit_category"]
+                retryable = not is_non_retryable_rate_limit_category(metadata_category)
+            else:
+                metadata_category = None
             raise ProviderClientError(
                 kind,
-                retryable=status_code == 429 or status_code >= 500,
+                retryable=retryable,
                 status_code=status_code,
                 upstream_error_type=metadata["type"],
                 upstream_error_code=metadata["code"],
                 upstream_error_param=metadata["param"],
                 provider_request_id=metadata["request_id"],
+                retry_after_seconds=metadata["retry_after_seconds"],
+                rate_limit_category=metadata_category,
             ) from None
         except openai.APIError as error:
             metadata = _safe_sdk_error_metadata(error)
@@ -281,10 +452,26 @@ class OpenAIChatClient(ProviderChatClient):
         sdk_usage = completion.usage
         usage = None
         if sdk_usage is not None:
+            cached_input_tokens = _usage_value(sdk_usage, "prompt_cache_hit_tokens")
+            if cached_input_tokens is None:
+                prompt_details = _usage_value(sdk_usage, "prompt_tokens_details")
+                cached_input_tokens = _usage_value(prompt_details, "cached_tokens")
+            output_tokens = _usage_value(sdk_usage, "completion_tokens")
+            reasoning_tokens, visible_output_tokens = _extract_reasoning_usage(
+                sdk_usage,
+                _non_negative_int(output_tokens),
+            )
             usage = ModelUsage(
-                input_tokens=getattr(sdk_usage, "prompt_tokens", None),
-                output_tokens=getattr(sdk_usage, "completion_tokens", None),
-                total_tokens=getattr(sdk_usage, "total_tokens", None),
+                input_tokens=_usage_value(sdk_usage, "prompt_tokens"),
+                output_tokens=output_tokens,
+                total_tokens=_usage_value(sdk_usage, "total_tokens"),
+                cached_input_tokens=cached_input_tokens,
+                cache_miss_input_tokens=_usage_value(
+                    sdk_usage,
+                    "prompt_cache_miss_tokens",
+                ),
+                reasoning_tokens=reasoning_tokens,
+                visible_output_tokens=visible_output_tokens,
             )
         return ProviderCompletion(
             text=message.content,

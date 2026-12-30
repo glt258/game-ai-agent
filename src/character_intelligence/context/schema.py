@@ -163,7 +163,17 @@ class RosterCharacterContext:
     product: tuple[str, ...] = ()
     release: tuple[str, ...] = ()
     story_status: tuple[str, ...] = ()
+    lived_scenes: tuple[str, ...] = ()
+    signature_medium: tuple[str, ...] = ()
     signature: "RosterDesignSignatureV2 | None" = None
+    # Authoring examples are separate from matching signatures and Canon claims.
+    personal_conflict: str | None = None
+    private_interest: str | None = None
+    relationship_moment: str | None = None
+    name_methods: tuple[str, ...] = ()
+    name_transformation: str | None = None
+    name_usage: str | None = None
+    common_address: str | None = None
 
 
 @dataclass(frozen=True)
@@ -256,7 +266,7 @@ class ContextGap:
 
 @dataclass(frozen=True)
 class ContextAssemblyLimits:
-    max_canon_items: int = 16
+    max_canon_items: int = 96
     max_roster_items: int = 32
     max_relationships: int = 64
     max_references: int = 16
@@ -311,6 +321,12 @@ class CharacterPlanningContextV2:
     roster_coverage: RosterMetadataCoverage = field(default_factory=RosterMetadataCoverage)
     roster_signatures: tuple[RosterDesignSignatureV2, ...] = ()
     overlap_evidence: tuple[RosterOverlapEvidence, ...] = ()
+    naming_craft_principles: tuple[str, ...] = ()
+    # Canon paragraphs that define individual bias (个体偏置). Projected from the
+    # World Bible at assembly time so prompts describe the real ability system
+    # instead of inventing one; the tuple stays empty only when no projection was
+    # supplied.
+    world_ability_canon: tuple[str, ...] = ()
     limits: ContextAssemblyLimits = field(default_factory=ContextAssemblyLimits)
 
     def __post_init__(self) -> None:
@@ -331,6 +347,8 @@ class CharacterPlanningContextV2:
             object.__setattr__(self, name, tuple(getattr(self, name)))
         object.__setattr__(self, "requested_relationships", _strings(self.requested_relationships, "requested_relationships"))
         object.__setattr__(self, "unresolved_relationships", _strings(self.unresolved_relationships, "unresolved_relationships"))
+        object.__setattr__(self, "naming_craft_principles", _strings(self.naming_craft_principles, "naming_craft_principles"))
+        object.__setattr__(self, "world_ability_canon", _strings(self.world_ability_canon, "world_ability_canon"))
         object.__setattr__(self, "relationship_vocabulary", tuple(self.relationship_vocabulary))
         if not isinstance(self.combat, CombatPlanningContext):
             raise TypeError("combat must be a CombatPlanningContext")

@@ -86,7 +86,7 @@ class LiveLLMSettings:
         api_key = (
             api_key_override.strip()
             if api_key_override is not None
-            else _provider_api_key(values, provider)
+            else _provider_api_key(values, provider, route_source=route.source)
         )
         if not api_key:
             raise ModelConfigurationError(
@@ -161,7 +161,12 @@ def _validate_base_url(base_url: str | None) -> None:
         raise ModelConfigurationError("NPC_LLM_BASE_URL must not contain credentials")
 
 
-def _provider_api_key(values: Mapping[str, str], provider: str) -> str:
+def _provider_api_key(
+    values: Mapping[str, str],
+    provider: str,
+    *,
+    route_source: str = "environment",
+) -> str:
     """Resolve provider-specific environment credentials before the legacy key."""
 
     if provider == DEEPSEEK_OFFICIAL_PROVIDER_ID:
@@ -173,10 +178,26 @@ def _provider_api_key(values: Mapping[str, str], provider: str) -> str:
         "openai": ("OPENAI_API_KEY",),
         "deepseek": ("DEEPSEEK_API_KEY",),
     }
-    for name in (*aliases.get(provider, ()), "NPC_LLM_API_KEY"):
+    for name in aliases.get(provider, ()):
         value = values.get(name, "").strip()
         if value:
             return value
+
+    # The generic key has no provider identity. It may only fund a route whose
+    # provider is the environment-managed route (or an explicit matching stage
+    # route whose provider matches the environment provider); never borrow it
+    # across providers.
+    generic = values.get("NPC_LLM_API_KEY", "").strip()
+    if not generic:
+        return ""
+    if route_source in {"environment", "operation_override"}:
+        return generic
+    candidate_providers = {
+        values.get("NPC_LLM_PROVIDER", "openai").strip().lower(),
+        values.get("NPC_LLM_CHARACTER_GENERATION_PROVIDER", "").strip().lower(),
+    }
+    if provider in candidate_providers:
+        return generic
     return ""
 
 
@@ -220,8 +241,9 @@ def _validate_route_scope(operation: str, provider: str, model: str) -> None:
     }:
         return
     raise ModelConfigurationError(
-        "deepseek_official permits Flash for normal skill generation and V4 Pro "
-        "only for the explicit Stage B experiment operation"
+        "deepseek_official route is restricted to the approved operations: "
+        "Flash for normal skill generation and V4 Pro only for the explicit "
+        "Stage B experiment operation"
     )
 
 
@@ -345,6 +367,7 @@ def model_from_environment(
             base_url=settings.base_url,
             timeout_seconds=settings.timeout_seconds,
             request_options=settings.profile.provider_options,
+            default_headers=settings.profile.default_headers,
         )
     return LiveLLMAdapter(
         provider_client,
@@ -397,6 +420,7 @@ def character_model_from_environment(
             base_url=settings.base_url,
             timeout_seconds=settings.timeout_seconds,
             request_options=settings.profile.provider_options,
+            default_headers=settings.profile.default_headers,
         )
     return LiveLLMAdapter(
         provider_client,
@@ -414,3 +438,11 @@ def _ensure_transport_implemented(profile: ProviderProfile) -> None:
         raise ModelCapabilityError(
             f"Transport '{profile.transport_family.value}' is recognized but not implemented"
         )
+
+
+__all__ = [
+    "LiveLLMSettings",
+    "character_model_from_environment",
+    "model_from_environment",
+    "resolve_provider_route",
+]

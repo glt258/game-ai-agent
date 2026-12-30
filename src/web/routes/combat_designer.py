@@ -91,6 +91,11 @@ def get_authoring_draft_by_id(draft_id: str, request: Request) -> dict[str, Any]
     return _service(request).get_authoring_draft_by_id(draft_id)
 
 
+@router.post("/authoring-drafts/{draft_id}/fill-from-ai")
+def fill_authoring_draft_from_ai(draft_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    return _service(request).fill_authoring_draft_from_ai(draft_id, payload)
+
+
 @router.post("/authoring-drafts/{draft_id}/finalize")
 def finalize_authoring_draft_by_id(
     draft_id: str,
@@ -107,6 +112,25 @@ def compile_authoring_draft_by_id(
     request: Request,
 ) -> dict[str, Any]:
     return _service(request).compile_authoring_draft_by_id(draft_id, payload)
+
+
+@router.post("/authoring-drafts/{draft_id}/publish-creative-design")
+def publish_authoring_creative_design_by_id(
+    draft_id: str,
+    payload: dict[str, Any],
+    request: Request,
+) -> dict[str, Any]:
+    response, updated_canon_record = _service(request).publish_authoring_creative_design_to_canon(
+        draft_id, payload,
+    )
+    canon_service = getattr(request.app.state, "canon", None) or getattr(request.app.state, "canon_service", None)
+    character_id = response.get("character_id")
+    if canon_service is not None and isinstance(character_id, str) and hasattr(canon_service, "replace_character_record"):
+        try:
+            canon_service.replace_character_record(character_id, updated_canon_record)
+        except Exception:
+            pass
+    return response
 
 
 @router.put("/authoring-drafts/{draft_id}")
@@ -180,6 +204,11 @@ def get_ai_generation_run(run_id: str, request: Request) -> dict[str, Any]:
     return _service(request).get_ai_generation_run(run_id)
 
 
+@router.post("/ai/generation-runs/{run_id}/transport-budget/extend")
+def extend_provider_transport_budget(run_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    return _service(request).extend_provider_transport_budget(run_id, payload)
+
+
 @router.post("/ai/generation-runs/{run_id}/design-first-review")
 def review_design_first_generation_run(
     run_id: str,
@@ -187,6 +216,25 @@ def review_design_first_generation_run(
     request: Request,
 ) -> dict[str, Any]:
     return _service(request).review_design_first_generation_run(run_id, payload)
+
+
+@router.post("/ai/generation-runs/{run_id}/authoring-direct-review")
+def review_authoring_direct_generation_run(
+    run_id: str,
+    payload: dict[str, Any],
+    request: Request,
+) -> dict[str, Any]:
+    return _service(request).review_authoring_direct_generation_run(run_id, payload)
+
+
+@router.post("/ai/generation-runs/{run_id}/design-first-aesthetic-proposals")
+def propose_design_first_aesthetics(run_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    return _service(request).propose_design_first_aesthetics(run_id, payload)
+
+
+@router.post("/ai/generation-runs/{run_id}/design-first-revise")
+def revise_design_first_proposal(run_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    return _service(request).revise_design_first_proposal(run_id, payload)
 
 
 @router.post("/ai/generation-runs/{run_id}/recover-authoring-name-attempts")
@@ -262,6 +310,31 @@ def propose_authoring_mechanic_recovery(
     request: Request,
 ) -> dict[str, Any]:
     return _service(request).propose_authoring_mechanic_recovery(run_id, payload)
+
+
+@router.get("/ai/generation-runs/{run_id}/authoring-draft/review-repair")
+def get_authoring_review_repair(run_id: str, request: Request) -> dict[str, Any] | None:
+    return _service(request).get_authoring_review_repair(run_id)
+
+
+@router.post("/ai/generation-runs/{run_id}/authoring-draft/review-repair")
+def start_authoring_review_repair(run_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    return _service(request).start_authoring_review_repair(run_id, payload)
+
+
+@router.post("/ai/generation-runs/{run_id}/authoring-draft/review-repair/{repair_id}/step")
+def step_authoring_review_repair(run_id: str, repair_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    return _service(request).step_authoring_review_repair(run_id, repair_id, payload)
+
+
+@router.post("/ai/generation-runs/{run_id}/authoring-draft/review-repair/{repair_id}/apply")
+def apply_authoring_review_repair(run_id: str, repair_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    return _service(request).apply_authoring_review_repair(run_id, repair_id, payload)
+
+
+@router.post("/ai/generation-runs/{run_id}/authoring-draft/review-repair/{repair_id}/discard")
+def discard_authoring_review_repair(run_id: str, repair_id: str, request: Request) -> dict[str, Any]:
+    return _service(request).discard_authoring_review_repair(run_id, repair_id)
 
 
 @router.post("/ai/generation-runs/{run_id}/authoring-draft/propose-numeric")
@@ -350,8 +423,8 @@ def cancel_ai_generation_run(run_id: str, request: Request) -> dict[str, Any]:
 
 
 @router.post("/ai/generation-runs/{run_id}/resume", status_code=202)
-def resume_ai_generation_run(run_id: str, request: Request) -> dict[str, Any]:
-    return _service(request).resume_ai_generation_run(run_id)
+def resume_ai_generation_run(run_id: str, request: Request, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    return _service(request).resume_ai_generation_run(run_id, payload)
 
 
 @router.post("/ai/generation-runs/{run_id}/replay-stage-c")
@@ -374,7 +447,13 @@ def replay_stage_response(run_id: str, payload: dict[str, Any], request: Request
             stage="generation_diagnostics",
             retryable=False,
         )
-    result = _service(request).replay_stage_response(run_id, stage)
+    rebuild = payload.get("rebuild_growth_from_anchors", False)
+    if not isinstance(rebuild, bool) or (rebuild and stage != "numeric_constellations"):
+        raise WebApplicationError(
+            "COMBAT_SKILLKIT_DIAGNOSTIC_GROWTH_CONSENT_INVALID", "重算成长曲线仅适用于数值校准阶段。",
+            status_code=400, stage="generation_diagnostics", retryable=False,
+        )
+    result = _service(request).replay_stage_response(run_id, stage, rebuild_growth_from_anchors=rebuild)
     status_code = 202 if result["status"] in {"QUEUED", "RUNNING"} else 200
     return JSONResponse(status_code=status_code, content=result)
 

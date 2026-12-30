@@ -195,9 +195,25 @@ class LiveAcceptanceApplication:
             return record, None, "TRACKED"
         try:
             snapshot = registry.get(job_id)
+            # State publication persists under the registry lock. A worker can
+            # still advance between that snapshot and the following SQLite read.
+            # Reconcile only while the job advances (PENDING -> RUNNING -> terminal).
+            while True:
+                record = self.get(acceptance_run_id)
+                actual = "FAILED" if snapshot.status == "CANCELLED" else snapshot.status
+                if record.get("status") == actual:
+                    return record, snapshot, "TRACKED"
+                if snapshot.status not in {"PENDING", "RUNNING"}:
+                    return record, snapshot, "RECORDING_ERROR"
+                latest = registry.get(job_id)
+                if latest.status == snapshot.status:
+                    return record, latest, "RECORDING_ERROR"
+                snapshot = latest
         except WebApplicationError as error:
             if error.code != "LIVE_JOB_NOT_FOUND":
                 raise
+            # TTL cleanup may have followed a successful terminal write.
+            record = self.get(acceptance_run_id)
             if record.get("status") == "SUBMITTING":
                 with self._lock:
                     submission_in_process = acceptance_run_id in self._submitting_runs
@@ -212,16 +228,6 @@ class LiveAcceptanceApplication:
                 return record, None, "STATE_LOST"
             return record, None, "TRACKED"
 
-        # The worker may finish between the durable read and registry lookup.
-        # Re-read after taking the live snapshot so a normal transition is not
-        # misreported as a persistence divergence.
-        record = self.get(acceptance_run_id)
-        expected = str(record.get("status"))
-        actual = snapshot.status
-        if expected != actual:
-            return record, snapshot, "RECORDING_ERROR"
-        return record, snapshot, "TRACKED"
-
     def on_job_state_change(self, acceptance_run_id: str, job_id: str):
         def persist(snapshot: LiveJobSnapshot) -> None:
             error = snapshot.error
@@ -231,15 +237,21 @@ class LiveAcceptanceApplication:
             )
             if phase is None and snapshot.progress is not None:
                 phase = snapshot.progress.execution_phase.lower()
+            persisted_status = "FAILED" if snapshot.status == "CANCELLED" else snapshot.status
+            persisted_error_code = (
+                error.code
+                if error is not None
+                else "LIVE_EXECUTION_CANCELLED" if snapshot.status == "CANCELLED" else None
+            )
             try:
                 with PersistenceUnitOfWork(self.database_path) as unit:
                     unit.live_acceptance.update_job_state(
                         acceptance_run_id,
                         job_id,
-                        status=snapshot.status,
+                        status=persisted_status,
                         updated_at=_utc_now(),
                         phase=phase,
-                        error_code=error.code if error is not None else None,
+                        error_code=persisted_error_code,
                         reason_code=(
                             diagnostic.reason_code
                             if diagnostic is not None

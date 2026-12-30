@@ -32,6 +32,8 @@ def _parser() -> argparse.ArgumentParser:
     studio.add_argument("--frontend-port", type=int, default=3000)
     studio.add_argument("--db-path", default=None, help="optional GAME_AI_AGENT_DB_PATH override")
     studio.add_argument("--no-browser", action="store_true", help="do not open a browser after readiness")
+    studio.add_argument("--open-api-docs", action="store_true", help="open API docs alongside Studio after readiness")
+    studio.add_argument("--dev", action="store_true", help="enable Next.js Fast Refresh and backend source reload")
     return parser
 
 
@@ -48,6 +50,8 @@ def main(argv: list[str] | None = None) -> int:
             frontend_port=args.frontend_port,
             db_path=args.db_path,
             no_browser=args.no_browser,
+            open_api_docs=args.open_api_docs,
+            development=args.dev,
         )
     parser.print_help()
     return 0

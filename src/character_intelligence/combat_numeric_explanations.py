@@ -17,8 +17,12 @@ from .combat_skillkit_creative_ir import (
     AuthoringNumericEntry,
     CombatAuthoringDraftV1,
     CombatAuthoringNumericIRV1,
+    authoring_mechanic_program_status,
+    authoring_skill_mechanic_status,
+    authoring_states_binding_fingerprint,
+    numeric_action_target_id,
+    stable_mechanic_group_id,
 )
-
 
 _SLOT_LABELS = {
     "basic_attack": "普攻",
@@ -29,6 +33,8 @@ _SLOT_LABELS = {
     "r": "R",
 }
 _EVENT_LABELS = {
+    "combat_start": "进入战斗",
+    "second_hit": "二段实际命中",
     "direct_hit": "直接命中",
     "damage_settled": "伤害结算",
     "on_use": "技能施放",
@@ -91,6 +97,16 @@ def build_authoring_numeric_explanations(
     }
     rationale_by_id = _rationales_by_authoring_id(design_basis)
     parameters: dict[str, dict[str, Any]] = {}
+    # The saved Draft is authoritative even if its originating audit is missing
+    # or a later review moved an action within its group.
+    actions = _current_skill_actions(draft)
+    program = draft.typed_mechanic_program
+    rules = []
+    if program is not None and authoring_mechanic_program_status(draft) == "CURRENT":
+        rules = [rule.model_dump(mode="json") for rule in program.rules]
+    state_names = {}
+    if draft.typed_states and authoring_states_binding_fingerprint(draft) == draft.typed_states_binding_fingerprint:
+        state_names = {state.state_id: state.name for state in draft.typed_states}
 
     for entry in bound_proposal.values:
         fixed_rule = not_applicable.get(entry.authoring_id)
@@ -111,17 +127,24 @@ def build_authoring_numeric_explanations(
             continue
         target = target_catalog.targets.get(entry.target_id or "")
         if target is None:
-            parameters[entry.authoring_id] = _unresolved_explanation(entry, mapping_errors)
+            issue = error_by_id.get(entry.authoring_id)
+            explanation = _unresolved_explanation(entry, mapping_errors)
+            if issue and _has_only_skill_text(draft, issue.get("source_path")):
+                # A historical text projection can be shown. It never supplies a
+                # numeric target, a formula or evidence for a Runtime trigger.
+                explanation.update(_text_only_explanation({}))
+            parameters[entry.authoring_id] = explanation
             continue
-        source_audit = _matching_skill_audit(target, draft, audit_records)
-        runtime_match = _matching_runtime_consumer(target, source_audit)
-        typed_action = _matching_typed_action(target, source_audit)
-        state_names = _state_names(draft, source_audit)
+        runtime_match = _matching_runtime_consumer(target, rules)
+        typed_action = actions.get(entry.target_id)
 
         if runtime_match is not None:
-            evidence = _runtime_rule_explanation(target, runtime_match, state_names, source_audit)
+            evidence = _runtime_rule_explanation(target, runtime_match, state_names, draft)
+            # Runtime parameters have a generic catalog kind. Only a matching
+            # emit_effect provides the concrete operation for the formula.
+            target = {**target, "kind": runtime_match[1]["effect"]["effect_type"]}
         elif typed_action is not None:
-            evidence = _typed_action_explanation(target, typed_action, state_names)
+            evidence = _typed_action_explanation(target, typed_action, state_names, draft)
         else:
             evidence = _text_only_explanation(target)
 
@@ -154,109 +177,40 @@ def _rationales_by_authoring_id(design_basis: Mapping[str, Any] | None) -> dict[
     }
 
 
-def _matching_skill_audit(
-    target: Mapping[str, Any],
-    draft: CombatAuthoringDraftV1,
-    audits: list[Any],
-) -> Mapping[str, Any] | None:
-    slot = target.get("skill_slot")
-    skill = draft.skills.get(slot) if isinstance(slot, str) else None
-    if skill is None:
-        return None
-    source_attempt_id = target.get("source_attempt_id")
-    for audit in reversed(audits):
-        if not isinstance(audit, Mapping) or audit.get("stage") != "authoring_skill":
+def _has_only_skill_text(draft: CombatAuthoringDraftV1, source_path: str | None) -> bool:
+    return any(
+        source_path == f"skills.{slot}.actions" and skill.typed_mechanic is None and skill.actions
+        for slot, skill in draft.skills.items()
+    )
+
+
+def _current_skill_actions(draft: CombatAuthoringDraftV1) -> dict[str, dict[str, Any]]:
+    actions = {}
+    for slot, skill in draft.skills.items():
+        mechanic = skill.typed_mechanic
+        if mechanic is None or authoring_skill_mechanic_status(skill) != "CURRENT":
             continue
-        if audit.get("target_slot") != slot or audit.get("proposal_applied") is not True:
-            continue
-        if source_attempt_id and audit.get("attempt_id") != source_attempt_id:
-            continue
-        saved = audit.get("proposal_payload")
-        if not isinstance(saved, Mapping):
-            continue
-        if all(saved.get(key) == getattr(skill, key) for key in ("description", "trigger", "actions")):
-            return audit
-    return None
+        groups = [(None, mechanic.actions), *((mode, mode.actions) for mode in mechanic.modes)]
+        for mode, group_actions in groups:
+            group_id = stable_mechanic_group_id(mode)
+            for action in group_actions:
+                target_id = numeric_action_target_id(slot, group_id, action)
+                actions[target_id] = action.model_dump(mode="json")
+    return actions
 
 
 def _matching_runtime_consumer(
-    target: Mapping[str, Any], audit: Mapping[str, Any] | None,
-) -> tuple[Mapping[str, Any], Mapping[str, Any], Mapping[str, Any]] | None:
+    target: Mapping[str, Any], rules: list[dict[str, Any]],
+) -> tuple[Mapping[str, Any], Mapping[str, Any]] | None:
     parameter_id = target.get("runtime_parameter_id")
-    if not isinstance(parameter_id, str) or audit is None:
-        return None
-    program = audit.get("proposal_mechanic_program")
-    if not isinstance(program, Mapping):
-        return None
-    rules = program.get("rules")
-    if not isinstance(rules, list):
+    if not isinstance(parameter_id, str):
         return None
     for rule in rules:
-        if not isinstance(rule, Mapping):
-            continue
-        operations = rule.get("operations")
-        if not isinstance(operations, list):
-            continue
-        for operation in operations:
-            if not isinstance(operation, Mapping):
-                continue
+        for operation in rule["operations"]:
             effect = operation.get("effect")
             if isinstance(effect, Mapping) and effect.get("amount_parameter_id") == parameter_id:
-                return program, rule, operation
+                return rule, operation
     return None
-
-
-def _matching_typed_action(
-    target: Mapping[str, Any], audit: Mapping[str, Any] | None,
-) -> Mapping[str, Any] | None:
-    field_path = target.get("field_path")
-    if not isinstance(field_path, str) or audit is None:
-        return None
-    parts = field_path.split(".")
-    if len(parts) != 4 or parts[0] != "skills" or parts[2] != "actions" or not parts[3].isdigit():
-        return None
-    proposal_ir = audit.get("proposal_ir")
-    skill_ir = proposal_ir.get("skill") if isinstance(proposal_ir, Mapping) else None
-    actions = skill_ir.get("actions") if isinstance(skill_ir, Mapping) else None
-    index = int(parts[3])
-    if not isinstance(actions, list) or index >= len(actions) or not isinstance(actions[index], Mapping):
-        return None
-    return actions[index]
-
-
-def _state_names(draft: CombatAuthoringDraftV1, audit: Mapping[str, Any] | None) -> dict[str, str]:
-    result: dict[str, str] = {}
-    for declaration in draft.states:
-        parts = declaration.split(" · ")
-        if len(parts) < 2:
-            continue
-        if parts[0] and "_" in parts[0]:
-            result[parts[0]] = parts[1]
-    program = audit.get("proposal_mechanic_program") if isinstance(audit, Mapping) else None
-    states = program.get("states") if isinstance(program, Mapping) else None
-    if isinstance(states, list):
-        for state in states:
-            if not isinstance(state, Mapping):
-                continue
-            identifier = state.get("state_id") or state.get("id")
-            state_data = state.get("state")
-            if isinstance(state_data, Mapping):
-                identifier = identifier or state_data.get("id")
-            label = state.get("name") or state.get("display_name")
-            if isinstance(state_data, Mapping):
-                label = label or state_data.get("name") or state_data.get("display_name")
-            if isinstance(identifier, str) and isinstance(label, str) and label.strip():
-                result[identifier] = label.strip()
-    definitions = audit.get("proposal_state_definitions") if isinstance(audit, Mapping) else None
-    if isinstance(definitions, list):
-        for state in definitions:
-            if not isinstance(state, Mapping):
-                continue
-            identifier = state.get("state_id")
-            label = state.get("name")
-            if isinstance(identifier, str) and isinstance(label, str) and label.strip():
-                result[identifier] = label.strip()
-    return result
 
 
 def _condition_expressions(rule: Mapping[str, Any]) -> list[Mapping[str, Any]]:
@@ -284,11 +238,11 @@ def _condition_expressions(rule: Mapping[str, Any]) -> list[Mapping[str, Any]]:
 
 def _runtime_rule_explanation(
     target: Mapping[str, Any],
-    match: tuple[Mapping[str, Any], Mapping[str, Any], Mapping[str, Any]],
+    match: tuple[Mapping[str, Any], Mapping[str, Any]],
     state_names: Mapping[str, str],
-    audit: Mapping[str, Any] | None,
+    draft: CombatAuthoringDraftV1,
 ) -> dict[str, Any]:
-    _, rule, operation = match
+    rule, operation = match
     effect = operation.get("effect")
     effect = effect if isinstance(effect, Mapping) else {}
     expressions = _condition_expressions(rule)
@@ -312,7 +266,7 @@ def _runtime_rule_explanation(
     for state in states:
         state_id = state["state_id"]
         state_label = state_names.get(state_id, "指定状态")
-        producer = _typed_state_creation_fact(audit, state_id, target.get("skill_slot"))
+        producer = _typed_state_creation_fact(draft, state_id) if state_id in state_names else None
         condition_facts.append(
             f"作用目标持有“{state_label}”状态" + (f"（{producer}）" if producer else "")
         )
@@ -341,40 +295,47 @@ def _runtime_rule_explanation(
     }
 
 
-def _typed_state_creation_fact(
-    audit: Mapping[str, Any] | None,
-    state_id: str,
-    owner_slot: Any,
-) -> str | None:
-    if audit is None:
+def _typed_state_creation_fact(draft: CombatAuthoringDraftV1, state_id: str) -> str | None:
+    """A condition can depend on another slot. Only name an unambiguous current producer."""
+    sources = []
+    for slot, skill in draft.skills.items():
+        if skill.typed_mechanic is None or authoring_skill_mechanic_status(skill) != "CURRENT":
+            continue
+        for group in (skill.typed_mechanic, *skill.typed_mechanic.modes):
+            for action in group.actions:
+                if action.kind == "state_apply" and action.reference_id == state_id:
+                    sources.append((slot, action))
+    if len(sources) != 1:
         return None
-    proposal_ir = audit.get("proposal_ir")
-    skill_ir = proposal_ir.get("skill") if isinstance(proposal_ir, Mapping) else None
-    actions = skill_ir.get("actions") if isinstance(skill_ir, Mapping) else None
-    if not isinstance(actions, list):
+    slot, action = sources[0]
+    owner = _SLOT_LABELS.get(slot, "技能")
+    if slot == "passive" and action.machine_event == "combat_start" and action.state_operation == "create":
+        return "入战时由被动建立"
+    if action.state_operation != "create_after_direct_hit":
         return None
-    owner = _SLOT_LABELS.get(str(owner_slot), "技能")
-    for action in actions:
-        if not isinstance(action, Mapping):
-            continue
-        if action.get("kind") != "state_apply" or action.get("reference_id") != state_id:
-            continue
-        if action.get("state_operation") != "create_after_direct_hit":
-            continue
-        detail = action.get("detail")
-        wording = f"（{detail.strip()}）" if isinstance(detail, str) and detail.strip() else ""
-        return f"由{owner}命中后建立{wording}"
-    return None
+    if slot == "e" and action.machine_event == "second_hit":
+        return "由E二段实际命中该目标后建立"
+    if action.machine_event != "direct_hit":
+        return None
+    detail = action.detail.strip()
+    return f"由{owner}命中后建立" + (f"（{detail}）" if detail else "")
 
 
 def _typed_action_explanation(
     target: Mapping[str, Any], action: Mapping[str, Any], state_names: Mapping[str, str],
+    draft: CombatAuthoringDraftV1,
 ) -> dict[str, Any]:
     event = action.get("machine_event")
     trigger_text = action.get("trigger_text")
     event_label = _EVENT_LABELS.get(event, "事件条件")
     if event == "on_use":
         trigger = "R施放时" if target.get("skill_slot") == "r" else "该技能施放时"
+    elif event == "direct_hit" and target.get("skill_slot") == "e":
+        skill = draft.skills["e"].typed_mechanic
+        trigger = "直接命中时"
+        if skill and skill.recast_window_ms is not None:
+            shares_gain = action.get("kind") == "resource_gain" and skill.recast_repeats_gain
+            trigger = "E 一段或二段实际命中时" if shares_gain else "E 一段直接命中时"
     elif event_label != "事件条件":
         trigger = f"{event_label}时"
     else:
@@ -384,6 +345,10 @@ def _typed_action_explanation(
         f"需满足“{state_names.get(condition_state_id, '指定状态')}”状态条件"
         if isinstance(condition_state_id, str) else "无额外状态前置条件"
     )
+    if isinstance(condition_state_id, str) and condition_state_id in state_names:
+        producer = _typed_state_creation_fact(draft, condition_state_id)
+        if producer:
+            condition += f"（{producer}）"
     kind = action.get("kind")
     effect = _EFFECT_LABELS.get(kind, "机制效果")
     detail = action.get("detail")

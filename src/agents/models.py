@@ -10,10 +10,67 @@ from typing import Any, Mapping
 
 from character_skill.errors import SkillKitShapeDiagnostic
 
+from .rate_limits import normalize_rate_limit_category, parse_retry_after
+
 _PROVIDER_METADATA_SECRET = re.compile(
-    r"(?:authorization|bearer|api[_-]?key|secret|password|token)",
+    r"(?:authorization|bearer|api[_-]?key|secret|password|credential|cookie)"
+    r"|(?:^|[_\s])token(?:$|[\s:=])",
     re.IGNORECASE,
 )
+
+
+_CONTRACT_DIAGNOSTIC_KEY = re.compile(r"(?:<redacted>|[a-z][a-z0-9_]{0,63})\Z")
+
+
+def sanitize_contract_diagnostics(value: object) -> dict[str, Any] | None:
+    """Keep only allowlisted structural contract metadata at the audit seam."""
+
+    if not isinstance(value, Mapping):
+        return None
+    cleaned: dict[str, Any] = {}
+    for scalar_key in ("stage", "response_mode", "contract_reason", "top_level_type"):
+        if scalar_key in value:
+            cleaned[scalar_key] = safe_provider_metadata(value.get(scalar_key), max_length=64)
+    if isinstance(value.get("known_fields_present"), Mapping):
+        known_present: dict[str, bool] = {}
+        for key in ("concepts", "resolved_intent"):
+            flag = value["known_fields_present"].get(key)
+            if isinstance(flag, bool):
+                known_present[key] = flag
+        if known_present:
+            cleaned["known_fields_present"] = MappingProxyType(known_present)
+    for known_list_key in ("known_keys", "missing_required_keys"):
+        raw_seq = value.get(known_list_key)
+        if isinstance(raw_seq, Sequence) and not isinstance(raw_seq, (str, bytes)):
+            cleaned[known_list_key] = tuple(
+                item for item in raw_seq if item in {"concepts", "resolved_intent"}
+            )
+    for count_key in ("concept_count", "unknown_key_count", "candidate_unknown_key_count"):
+        if count_key in value:
+            raw_count = value.get(count_key)
+            cleaned[count_key] = (
+                raw_count
+                if isinstance(raw_count, int)
+                and not isinstance(raw_count, bool)
+                and raw_count >= 0
+                else None
+            )
+    for safe_list_key, limit in (
+        ("extra_fields", 12),
+        ("candidate_missing_fields", 16),
+        ("candidate_extra_fields", 12),
+    ):
+        raw_seq = value.get(safe_list_key)
+        if isinstance(raw_seq, Sequence) and not isinstance(raw_seq, (str, bytes)):
+            cleaned[safe_list_key] = tuple(
+                item
+                if isinstance(item, str)
+                and _CONTRACT_DIAGNOSTIC_KEY.fullmatch(item)
+                and not _PROVIDER_METADATA_SECRET.search(item)
+                else "<redacted>"
+                for item in list(raw_seq)[:limit]
+            )
+    return cleaned or None
 
 
 def safe_provider_metadata(value: Any, *, max_length: int = 128) -> str | None:
@@ -59,12 +116,41 @@ class ModelUsage:
     input_tokens: int | None = None
     output_tokens: int | None = None
     total_tokens: int | None = None
+    cached_input_tokens: int | None = None
+    cache_miss_input_tokens: int | None = None
+    # Provider-reported reasoning tokens. Never fabricated as zero when the
+    # provider omits the field. visible_output_tokens is only populated when
+    # the provider contract confirms output_tokens includes reasoning_tokens.
+    reasoning_tokens: int | None = None
+    visible_output_tokens: int | None = None
 
     def __post_init__(self) -> None:
-        for name in ("input_tokens", "output_tokens", "total_tokens"):
+        for name in (
+            "input_tokens",
+            "output_tokens",
+            "total_tokens",
+            "cached_input_tokens",
+            "cache_miss_input_tokens",
+            "reasoning_tokens",
+            "visible_output_tokens",
+        ):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 object.__setattr__(self, name, None)
+        if (
+            self.visible_output_tokens is not None
+            and self.output_tokens is not None
+            and self.visible_output_tokens > self.output_tokens
+        ):
+            object.__setattr__(self, "visible_output_tokens", None)
+        if (
+            self.reasoning_tokens is not None
+            and self.output_tokens is not None
+            and self.reasoning_tokens > self.output_tokens
+        ):
+            # Contradictory provider data: keep the reported reasoning count
+            # untouched and refuse to derive visible output.
+            object.__setattr__(self, "visible_output_tokens", None)
 
 
 @dataclass(frozen=True)
@@ -86,6 +172,15 @@ class ModelAttemptAudit:
     effective_attempt_timeout_ms: float | None = None
     retry_reason: str | None = None
     http_status: int | None = None
+    attempt_latency_ms: float | None = None
+    retry_wait_ms: float | None = None
+    time_to_first_token_ms: float | None = None
+    provider_queue_ms: float | None = None
+    effective_thinking_mode: str | None = None
+    effective_reasoning_effort: str | None = None
+    effective_max_output_tokens: int | None = None
+    timeout_classification: str | None = None
+    retry_stop_reason: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -105,6 +200,35 @@ class ModelAttemptAudit:
             object.__setattr__(
                 self, "finish_reason", "other" if finish_reason is not None else None
             )
+        if (
+            isinstance(self.effective_max_output_tokens, bool)
+            or not isinstance(self.effective_max_output_tokens, int)
+            or self.effective_max_output_tokens < 1
+        ):
+            object.__setattr__(self, "effective_max_output_tokens", None)
+        for name in (
+            "attempt_latency_ms",
+            "retry_wait_ms",
+            "time_to_first_token_ms",
+            "provider_queue_ms",
+        ):
+            value = getattr(self, name)
+            if (
+                value is not None
+                and (
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or value < 0
+                )
+            ):
+                object.__setattr__(self, name, None)
+        for name in (
+            "effective_thinking_mode",
+            "effective_reasoning_effort",
+            "timeout_classification",
+            "retry_stop_reason",
+        ):
+            object.__setattr__(self, name, safe_provider_metadata(getattr(self, name)))
 
 
 class ActionPhase(str, Enum):
@@ -270,12 +394,44 @@ class ModelInvocationAudit:
     upstream_error_type: str | None = None
     upstream_error_code: str | None = None
     upstream_error_param: str | None = None
+    retry_after_seconds: float | None = None
+    suggested_wait_seconds: float | None = None
+    rate_limit_category: str | None = None
     logical_invocation_index: int | None = None
     started_offset_ms: float | None = None
     completed_offset_ms: float | None = None
     remaining_budget_at_start_ms: float | None = None
     attempts_started: int = 0
     attempts_completed: int = 0
+    # Optional latency/reasoning observability. Unknown values stay None.
+    effective_thinking_mode: str | None = None
+    effective_reasoning_effort: str | None = None
+    effective_max_output_tokens: int | None = None
+    attempt_latency_ms: float | None = None
+    retry_wait_ms: float | None = None
+    time_to_first_token_ms: float | None = None
+    provider_queue_ms: float | None = None
+    timeout_classification: str | None = None
+    retry_stop_reason: str | None = None
+    # Failover and recovery observability. Unknown values stay None; role and
+    # trigger values are bounded, secret-free codes only.
+    logical_stage: str | None = None
+    route_role: str | None = None
+    failover_trigger: str | None = None
+    failover_count: int | None = None
+    original_provider: str | None = None
+    original_model: str | None = None
+    attempt_index: int | None = None
+    resumed_from_checkpoint: bool | None = None
+    contract_diagnostics: Mapping[str, Any] | None = None
+
+    @property
+    def provider_error_code(self) -> str | None:
+        return self.upstream_error_code
+
+    @property
+    def provider_error_type(self) -> str | None:
+        return self.upstream_error_type
 
     def __post_init__(self) -> None:
         status_code = self.upstream_status
@@ -310,8 +466,73 @@ class ModelInvocationAudit:
             "upstream_error_code",
             "upstream_error_param",
             "provider_request_id",
+            "effective_thinking_mode",
+            "effective_reasoning_effort",
+            "timeout_classification",
+            "retry_stop_reason",
+            "logical_stage",
+            "route_role",
+            "failover_trigger",
+            "original_provider",
+            "original_model",
         ):
             object.__setattr__(self, name, safe_provider_metadata(getattr(self, name)))
+        if self.route_role not in {None, "PRIMARY", "FALLBACK"}:
+            object.__setattr__(self, "route_role", None)
+        if (
+            isinstance(self.failover_count, bool)
+            or not isinstance(self.failover_count, int)
+            or self.failover_count < 0
+        ):
+            object.__setattr__(self, "failover_count", None)
+        if (
+            isinstance(self.attempt_index, bool)
+            or not isinstance(self.attempt_index, int)
+            or self.attempt_index < 1
+        ):
+            object.__setattr__(self, "attempt_index", None)
+        if not isinstance(self.resumed_from_checkpoint, bool):
+            object.__setattr__(self, "resumed_from_checkpoint", None)
+        if (
+            isinstance(self.effective_max_output_tokens, bool)
+            or not isinstance(self.effective_max_output_tokens, int)
+            or self.effective_max_output_tokens < 1
+        ):
+            object.__setattr__(self, "effective_max_output_tokens", None)
+        for name in (
+            "attempt_latency_ms",
+            "retry_wait_ms",
+            "time_to_first_token_ms",
+            "provider_queue_ms",
+        ):
+            value = getattr(self, name)
+            if (
+                value is not None
+                and (
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or value < 0
+                )
+            ):
+                object.__setattr__(self, name, None)
+        for name in ("retry_after_seconds", "suggested_wait_seconds"):
+            value = getattr(self, name)
+            object.__setattr__(
+                self,
+                name,
+                parse_retry_after(value) if value is not None else None,
+            )
+        if self.rate_limit_category is not None:
+            category = normalize_rate_limit_category(self.rate_limit_category)
+            if category is None:
+                category = "UNKNOWN_RATE_LIMIT"
+            object.__setattr__(self, "rate_limit_category", category)
+        sanitized_contract = sanitize_contract_diagnostics(self.contract_diagnostics)
+        object.__setattr__(
+            self,
+            "contract_diagnostics",
+            MappingProxyType(sanitized_contract) if sanitized_contract is not None else None,
+        )
         object.__setattr__(self, "attempts", tuple(self.attempts))
 
 
@@ -323,6 +544,10 @@ class ModelUsageSummary:
     known_output_tokens: int | None
     known_total_tokens: int | None
     complete: bool
+    cached_input_tokens: int | None = None
+    cache_miss_input_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    visible_output_tokens: int | None = None
 
 
 def summarize_model_usage(
@@ -336,7 +561,23 @@ def summarize_model_usage(
     totals = tuple(
         (sum(value for value in values if value is not None) if any(value is not None for value in values) else None)
         for values in zip(
-            *(tuple(getattr(item, field_name) for field_name in ("input_tokens", "output_tokens", "total_tokens")) if item else (None, None, None) for item in usage),
+            *(
+                tuple(
+                    getattr(item, field_name)
+                    for field_name in (
+                        "input_tokens",
+                        "output_tokens",
+                        "total_tokens",
+                        "cached_input_tokens",
+                        "cache_miss_input_tokens",
+                        "reasoning_tokens",
+                        "visible_output_tokens",
+                    )
+                )
+                if item
+                else (None, None, None, None, None, None, None)
+                for item in usage
+            ),
             strict=False,
         )
     )
@@ -354,6 +595,10 @@ def summarize_model_usage(
         totals[1],
         totals[2],
         complete,
+        totals[3],
+        totals[4],
+        totals[5],
+        totals[6],
     )
 
 
@@ -604,11 +849,30 @@ class AgentPrompt:
     max_output_tokens: int | None = None
     # Optional provider request timeout for unusually long authoring turns.
     request_timeout_seconds: float | None = None
+    # When present, this is the complete stable system message for prompts
+    # whose changing task contract and request data must stay in the user tail.
+    # ``system_contract`` remains available to provider-neutral audit callers.
+    shared_system_prefix: str | None = None
+    # Character Generation V2 stage reasoning mode (fast/balanced/deep). None
+    # keeps legacy prompt callers on their existing sampling behavior.
+    reasoning_mode: str | None = None
+    # Explicit opt-in avoids changing retry semantics for other modules.
+    timeout_retry_policy: str = "default"
 
     def __post_init__(self) -> None:
         if self.tool_invocation not in {"required", "optional", "disabled"}:
             raise ValueError(
                 "tool_invocation must be required, optional, or disabled"
+            )
+        if self.reasoning_mode is not None and self.reasoning_mode not in {
+            "fast",
+            "balanced",
+            "deep",
+        }:
+            raise ValueError("reasoning_mode must be fast, balanced, deep, or None")
+        if self.timeout_retry_policy not in {"default", "character_generation_v2", "combat_skillkit_v6"}:
+            raise ValueError(
+                "timeout_retry_policy must be default, character_generation_v2 or combat_skillkit_v6"
             )
         if self.max_output_tokens is not None and (
             isinstance(self.max_output_tokens, bool)
@@ -622,6 +886,14 @@ class AgentPrompt:
             or not 1 <= self.request_timeout_seconds <= 300
         ):
             raise ValueError("request_timeout_seconds must be from 1 to 300 seconds")
+        if self.shared_system_prefix is not None and (
+            not isinstance(self.shared_system_prefix, str)
+            or not self.shared_system_prefix.strip()
+            or self.authoring_payload is None
+        ):
+            raise ValueError(
+                "shared_system_prefix requires non-empty text and an authoring payload"
+            )
 
 
 @dataclass(frozen=True)

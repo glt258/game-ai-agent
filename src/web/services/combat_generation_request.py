@@ -201,13 +201,26 @@ class CombatGenerationRequestPreparer:
                 current_kit["_numeric_growth_curve_snapshot"] = growth_curve
 
         compact_context = _compact_character_context(character_context)
+        # A fresh full candidate is isolated until acceptance. Reuse, experiments and
+        # scoped bridges must still match the saved Brief of their source.
+        fresh_full_candidate = (
+            generation_contract == _V6_UNIFIED_GENERATION_CONTRACT
+            and payload.get("generation_mode") is None
+            and bridge_request is None
+            and payload.get("reuse_core_from_run_id") is None
+            and payload.get("stop_after_stage") is None
+            and payload.get("stage_b_model_experiment") is None
+            and payload.get("comparison_run_id") is None
+        )
         authoring_draft_snapshot = self._load_authoring_draft_snapshot(
             payload,
             character_id=character_id,
             brief=brief.strip(),
-            allow_unsaved_brief=payload.get("generation_mode") == "design_first",
+            allow_unsaved_brief=payload.get("generation_mode") == "design_first" or fresh_full_candidate,
         )
         if authoring_draft_snapshot is not None:
+            if fresh_full_candidate and authoring_draft_snapshot["source_fingerprint"] != source_fingerprint:
+                raise self._conflict_error("当前角色来源已变化，请重新载入草稿后生成完整技能组。")
             compact_context[_CURRENT_AUTHORING_DRAFT_SNAPSHOT_KEY] = authoring_draft_snapshot
 
         if bridge_slots is not None:

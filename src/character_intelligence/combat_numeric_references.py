@@ -345,6 +345,41 @@ def build_authoring_numeric_catalog(draft: CombatAuthoringDraftV1, audits: list[
                             })
                     continue
 
+                if (
+                    action.kind == "resource_spend"
+                    and getattr(action, "spend_policy", None) == "ALL_AVAILABLE"
+                ):
+                    resource = resources.get(action.reference_id)
+                    resource_relations[action.reference_id].append({
+                        "skill_slot": slot,
+                        "action_id": stable_mechanic_action_id(slot, group_id, action),
+                        "operation": action.kind,
+                        "machine_event": action.machine_event,
+                    })
+                    if resource is None:
+                        catalog.gaps.append({
+                            "field_path": f"skills.{slot}.mechanic_ir.{group_id}.actions",
+                            "rule_code": "RESOURCE_REFERENCE_UNDECLARED",
+                            "blocking_numeric": True,
+                            "message": f"{slot} 的结构化动作引用了未在核心玩法中声明的资源 {action.reference_id}。",
+                        })
+                    elif slot not in resource.spent_by_slots:
+                        catalog.gaps.append({
+                            "field_path": f"skills.{slot}.mechanic_ir.{group_id}.actions",
+                            "rule_code": "RESOURCE_DIRECTION_CONFLICT",
+                            "blocking_numeric": True,
+                            "resource_id": resource.resource_id,
+                            "message": f"{slot} 的 {action.kind} 不在 Stage A 对资源 {resource.name} 的授权槽位中。",
+                        })
+                    continue
+
+                if (
+                    action.kind == "damage"
+                    and getattr(action, "dynamic_scaling", None) is not None
+                    and not action.dynamic_scaling.include_base
+                ):
+                    continue
+
                 target_id = numeric_action_target_id(slot, group_id, action)
                 target_spec = target_definitions.get(target_id)
                 if target_spec is None:
@@ -503,6 +538,15 @@ def build_authoring_numeric_catalog(draft: CombatAuthoringDraftV1, audits: list[
         for parameter in program.parameters:
             parameter_id = parameter.parameter_id
             consumers = _parameter_consumers(program_payload["rules"], parameter_id)
+            # Receipt-scaled damage is lowered from the typed skill, before
+            # runtime rules exist. Only a current, explicitly opted-in source
+            # can substantiate the coefficient or spend threshold.
+            if program.dynamic_resource_scaling_version == "dynamic_resource_scaling_v1":
+                for slot, skill in draft.skills.items():
+                    if skill.typed_mechanic and authoring_skill_mechanic_status(skill) == "CURRENT":
+                        consumers.extend(_parameter_consumers(
+                            skill.typed_mechanic.model_dump(mode="json"), parameter_id, f"skills.{slot}",
+                        ))
             consumers.extend(
                 f"states.{state.state_id}.{field_name}"
                 for state in program.states
@@ -520,6 +564,7 @@ def build_authoring_numeric_catalog(draft: CombatAuthoringDraftV1, audits: list[
                 continue
             unit_map = {
                 "percent_atk": _UNITS["damage"],
+                "percent_atk_per_resource": _UNITS["per_resource_damage"],
                 "flat": _UNITS["flat"],
                 "seconds": _UNITS["seconds"],
                 "milliseconds": _UNITS["milliseconds"],

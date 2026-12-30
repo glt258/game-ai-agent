@@ -181,6 +181,8 @@ class CharacterGenerationApplication:
         self,
         payload: CharacterGenerationRequestDTO,
         registry: LiveJobRegistry,
+        *,
+        job_id: str | None = None,
     ) -> LiveJobSnapshot:
         """Submit the existing Character workflow to the shared live registry."""
 
@@ -213,6 +215,7 @@ class CharacterGenerationApplication:
             provider=route.provider_id,
             model=route.model_id,
             work=lambda: to_character_generation_response(payload, service.generate(payload)),
+            job_id=job_id,
         )
 
 

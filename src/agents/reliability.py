@@ -72,6 +72,15 @@ class LiveExecutionProgressSnapshot:
     current_provider_attempt_index: int | None = None
     provider_attempts_started: int = 0
     logical_invocations_started: int = 0
+    current_generation_phase: str | None = None
+    failover_state: str | None = None
+    failover_stage: str | None = None
+    failover_trigger: str | None = None
+    failover_primary_provider: str | None = None
+    failover_primary_model: str | None = None
+    failover_fallback_provider: str | None = None
+    failover_fallback_model: str | None = None
+    failover_reason: str | None = None
 
     def to_dict(self) -> dict[str, object | None]:
         return {
@@ -97,6 +106,7 @@ class LiveExecutionProgressSnapshot:
             "current_provider_attempt_index": self.current_provider_attempt_index,
             "provider_attempts_started": self.provider_attempts_started,
             "logical_invocations_started": self.logical_invocations_started,
+            "current_generation_phase": self.current_generation_phase,
         }
 
 
@@ -133,6 +143,7 @@ class LiveExecutionProgress:
         self._clock = deadline._monotonic if deadline is not None else time.monotonic
         self._timeout_source: str | None = None
         self._execution_phase = "UNKNOWN"
+        self._current_generation_phase: str | None = None
         self._action_phase: str | None = None
         self._action_round_index: int | None = None
         self._semantic_tool_choice: str | None = None
@@ -153,6 +164,14 @@ class LiveExecutionProgress:
         self._final_provider_remaining_budget_ms: float | None = None
         self._last_completed_stage = "NONE"
         self._frozen: LiveExecutionProgressSnapshot | None = None
+        self._failover_state: str | None = None
+        self._failover_stage: str | None = None
+        self._failover_trigger: str | None = None
+        self._failover_primary_provider: str | None = None
+        self._failover_primary_model: str | None = None
+        self._failover_fallback_provider: str | None = None
+        self._failover_fallback_model: str | None = None
+        self._failover_reason: str | None = None
 
     def mark_action_round(self, *, round_index: int, tool_invocation: str, tool_count: int) -> None:
         if isinstance(round_index, bool) or round_index < 1:
@@ -188,6 +207,13 @@ class LiveExecutionProgress:
                 self._phase_started_at[phase] = self._clock()
                 if stage is not None:
                     self._last_completed_stage = stage
+
+    def set_generation_phase(self, phase: str | None) -> None:
+        if phase is not None and phase not in _GENERATION_PHASES:
+            raise ValueError("generation phase must be finite")
+        with self._lock:
+            if self._frozen is None:
+                self._current_generation_phase = phase
 
     def provider_call_started(self) -> None:
         self.provider_attempt_started()
@@ -227,6 +253,40 @@ class LiveExecutionProgress:
         with self._lock:
             if self._frozen is None and math.isfinite(value) and value >= 0:
                 self._queue_wait_ms = value
+
+    def mark_failover(
+        self,
+        *,
+        state: str,
+        stage: str | None,
+        trigger: str | None,
+        primary_provider: str | None,
+        primary_model: str | None,
+        fallback_provider: str | None,
+        fallback_model: str | None,
+        reason: str | None = None,
+    ) -> None:
+        allowed = {
+            "SWITCHING",
+            "RETRYING",
+            "COMPLETED",
+            "FAILED",
+            "CONFIRMATION_REQUIRED",
+            "COOLDOWN_SWITCH",
+        }
+        if state not in allowed:
+            raise ValueError("failover state must be finite")
+        with self._lock:
+            if self._frozen is not None:
+                return
+            self._failover_state = state
+            self._failover_stage = stage
+            self._failover_trigger = trigger
+            self._failover_primary_provider = primary_provider
+            self._failover_primary_model = primary_model
+            self._failover_fallback_provider = fallback_provider
+            self._failover_fallback_model = fallback_model
+            self._failover_reason = reason
 
     def _offset_ms(self, now: float) -> float:
         return max(0.0, (now - self._origin) * 1000.0)
@@ -278,6 +338,15 @@ class LiveExecutionProgress:
             current_provider_attempt_index=self._current_provider_attempt_index,
             provider_attempts_started=self._provider_attempts_started,
             logical_invocations_started=self._logical_invocations_started,
+            current_generation_phase=self._current_generation_phase,
+            failover_state=self._failover_state,
+            failover_stage=self._failover_stage,
+            failover_trigger=self._failover_trigger,
+            failover_primary_provider=self._failover_primary_provider,
+            failover_primary_model=self._failover_primary_model,
+            failover_fallback_provider=self._failover_fallback_provider,
+            failover_fallback_model=self._failover_fallback_model,
+            failover_reason=self._failover_reason,
         )
 
 
@@ -494,6 +563,12 @@ def generation_phase(phase: str) -> Iterator[None]:
 
     if phase not in _GENERATION_PHASES:
         raise ValueError("character generation phase must be finite")
+    progress = current_live_execution_progress()
+    previous_progress_phase = (
+        progress.snapshot().current_generation_phase if progress is not None else None
+    )
+    if progress is not None:
+        progress.set_generation_phase(phase)
     phase_token = _CURRENT_GENERATION_PHASE.set(phase)
     _FAILED_GENERATION_PHASE.set(None)
     try:
@@ -507,6 +582,8 @@ def generation_phase(phase: str) -> Iterator[None]:
         # later failure after the workflow has continued successfully.
         _FAILED_GENERATION_PHASE.set(None)
     finally:
+        if progress is not None:
+            progress.set_generation_phase(previous_progress_phase)
         _CURRENT_GENERATION_PHASE.reset(phase_token)
 
 

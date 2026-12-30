@@ -22,6 +22,7 @@ from combat_semantics import CombatRoleProfile
 from .character_draft import CharacterDraft
 from .field_authorization import CharacterGenerationField, FieldAuthorizationState
 from .finalization_input import CharacterFinalizationInputV1
+from .taste_guard import evaluate_in_world_meta_game_text
 from .weapon_design import (
     WEAPON_DESIGN_CONTENT_FIELDS,
     WEAPON_DESIGN_PROPOSAL_JSON_SCHEMA,
@@ -96,13 +97,33 @@ CHARACTER_DRAFT_PROPOSAL_V1_SCHEMA: Mapping[str, Any] = MappingProxyType(
 CHARACTER_DRAFT_PROPOSAL_V1_PROMPT_CONTRACT = (
     "Return one root JSON object using proposal_version "
     f"{CHARACTER_DRAFT_PROPOSAL_V1!r}. The version field is required. "
-    "All creative content fields are optional: include only content you can "
-    "support from the frozen input. Do not add empty placeholders. The "
+    "Leave UNAUTHORIZED fields and ungrounded CANON_GROUNDED_ONLY facts omitted "
+    "instead of fabricating Canon; however, for any playable character "
+    "(non-npc_only) where NEW_DESIGN_AUTHORIZED applies, you MUST explicitly "
+    "author concrete, non-null values for occupation, social_role, design_pitch, "
+    "personality, background, story_hook, ability_concept (a bounded finite "
+    "cognitive/combat bias with concrete triggers and limits), knowledge_scope, "
+    "visual_direction, and weapon_design — NEVER escape by returning null for "
+    "ability_concept or social_role. Do not add empty placeholders. The "
     "program supplies draft IDs, status, gender and affiliation from the "
     "frozen input, combat-role structure, Canon basis, relationships as "
     "formal references, and missing-field diagnostics. Keep relationship "
     "ideas as prose; do not invent target IDs. Keep visual_direction as a "
     "proposal, not a Canon fact. Do not output age, age_range, age_band, "
+    "lifespan, or birth time. "
+    "正文用 naming_design.selected_name 或自然代词指代本人。风格化本名、音译名、单名或代号可独立成立，无需额外编造法定真名。"
+    "禁止在正文中复用未选中的命名候选或拒绝项，包括把它们写进 background、story_hook 或 social_role 充当原名、真名或化名。"
+    "只有用户明确要求、Canon 已确立或冻结方向明确需要双重身份时，才可使用独立有依据的第二称呼。"
+    "Each field has a distinct information role: consistency means fact-compatible "
+    "facets, not one repeated personality label. Personality, background, interests, "
+    "visual taste, and ability may have different origins; an interest need not "
+    "become a combat mechanic. When authorized, keep background concise around "
+    "defining choices, present standing, ordinary moments, or selective mystery; "
+    "do not force a pre-enlistment civilian-trade resume, trauma, or a fixed "
+    "turning-point story. Use supplied Canon roles "
+    "and organization ecology for specific relationship tensions. New or old "
+    "relationship people are review proposals, never established Canon facts; "
+    "do not force a fixed count. Do not output "
     "draft_id, status, faction_id, combat_role_profile, canon_basis, "
     "relationships, new_design_elements, or approval states. Unknown fields "
     "will be retained for human review and will not be interpreted as formal "
@@ -111,9 +132,25 @@ CHARACTER_DRAFT_PROPOSAL_V1_PROMPT_CONTRACT = (
     "When designing a playable character, include a weapon_design that covers "
     "name, free-form category, physical form, operation, concrete combat "
     "expression, confirmed special properties, character fit and explicit "
-    "limits. Never infer a fixed weapon family from occupation or personality; "
-    "NPCs may omit weapon_design. Do not invent numeric balance or new world rules. "
+    "limits. Never infer a fixed weapon family from occupation or personality, "
+    "graft hobby hardware literally onto weapon shapes, or name weapons as "
+    "office-task tools such as '签收锤'; "
+    "NPCs may omit weapon_design. Keep main_dps triggers repeatable in live "
+    "combat without pre-fight walk chores or once-per-day location lockouts, "
+    "and keep story_hook as one coherent scene. Do not invent numeric balance or new world rules. "
     "Weapon design is an unreviewed proposal; do not output approval status. "
+    "DIEGETIC PROSE BOUNDARY: A/S grades, rarity, stars, SSR/SR, banners, "
+    "pulling, main/sub DPS, frontline/backline slots, multipliers, constellations, "
+    "relics, T0 and internal IDs (such as faction_008 or division_022) are "
+    "out-of-universe metadata. They may only appear in structured metadata fields. "
+    "Never write them as in-world ranks, faction codes, career history, titles or "
+    "events in occupation, social_role, design_pitch, personality, background, "
+    "story_hook, ability_concept, knowledge_scope, visual_direction, weapon_design "
+    "or relationship_ideas. Always use the official organization name and crisp, "
+    "cinematic urban prose (no '玩家会想要……' pitch openers or 'XX·XX' weapon names). "
+    "Close every JSON array field (personality and relationship_ideas) with ']' "
+    "before starting the next root key, and keep weapon_design strictly to its "
+    "8 content keys without repeating null root keys inside weapon_design.\n"
     "Return JSON only, without markdown or surrounding prose.\n"
     "Provider-facing shape (only proposal_version is required):\n"
     + json.dumps(
@@ -223,6 +260,8 @@ class CharacterDraftProposalV1:
     unmapped_fields: Mapping[str, Any]
     normalized_fields: tuple[str, ...]
     new_design_fields: tuple[str, ...]
+    playable: bool | None = None
+    rarity: str | None = None
 
     def __post_init__(self) -> None:
         if not re.fullmatch(r"draft_[A-Za-z0-9][A-Za-z0-9_.-]*", self.draft_id):
@@ -231,6 +270,10 @@ class CharacterDraftProposalV1:
             raise ValueError("unsupported CharacterDraft proposal version")
         if self.legal_age_status not in {"minor", "adult", "unknown"}:
             raise ValueError("legal_age_status must be minor, adult, or unknown")
+        if self.playable is not None and not isinstance(self.playable, bool):
+            raise TypeError("playable must be a bool or None")
+        if self.rarity is not None and self.rarity not in {"A", "S"}:
+            raise ValueError("rarity must be 'A', 'S', or None")
         if not isinstance(self.combat_role_profile, CombatRoleProfile):
             raise TypeError("combat_role_profile must be a CombatRoleProfile")
         if self.weapon_design is not None and not isinstance(
@@ -269,6 +312,8 @@ class CharacterDraftProposalV1:
             "name": self.name,
             "legal_age_status": self.legal_age_status,
             "gender": self.gender,
+            "playable": self.playable,
+            "rarity": self.rarity,
             "faction_id": self.faction_id,
             "combat_role_profile": self.combat_role_profile.to_dict(),
             "occupation": self.occupation,
@@ -311,11 +356,28 @@ class CharacterDraftProposalV1:
         issues: list[ProposalFieldIssue] = []
         normalized: list[str] = []
         unmapped: dict[str, Any] = {}
+        provider_fields = frozenset(CHARACTER_DRAFT_PROPOSAL_V1_PROVIDER_FIELDS)
+        working_payload: dict[str, Any] = dict(payload)
+        overflow_notes: dict[str, Any] = {}
+        for array_field in _ARRAY_PROPOSAL_FIELDS:
+            raw_array = working_payload.get(array_field)
+            if isinstance(raw_array, list):
+                working_payload[array_field] = _unpack_overflow_list(
+                    array_field,
+                    raw_array,
+                    provider_fields,
+                    working_payload,
+                    overflow_notes,
+                    normalized,
+                )
+        overflow_unpacked = any(
+            entry.endswith(":unpacked_overflow_fields") for entry in normalized
+        )
 
         def text_field(name: str) -> str | None:
-            if name not in payload or payload[name] is None:
+            if name not in working_payload or working_payload[name] is None:
                 return None
-            value = payload[name]
+            value = working_payload[name]
             if not isinstance(value, str):
                 issues.append(ProposalFieldIssue(name, "FIELD_TYPE_INVALID", "string|null"))
                 unmapped[name] = value
@@ -324,9 +386,9 @@ class CharacterDraftProposalV1:
             return cleaned or None
 
         def text_collection(name: str) -> tuple[str, ...]:
-            if name not in payload or payload[name] is None:
+            if name not in working_payload or working_payload[name] is None:
                 return ()
-            value = payload[name]
+            value = working_payload[name]
             if isinstance(value, str):
                 cleaned = value.strip()
                 if not cleaned:
@@ -364,10 +426,15 @@ class CharacterDraftProposalV1:
         else:
             name = generated_name
 
-        legal_age_status = payload.get("legal_age_status")
+        semantic_age = semantic.get("legal_age_status")
+        legal_age_status = working_payload.get("legal_age_status")
         if legal_age_status is None:
-            legal_age_status = "unknown"
-            normalized.append("legal_age_status:unknown_default")
+            if semantic_age in {"minor", "adult"}:
+                legal_age_status = semantic_age
+                normalized.append("legal_age_status:from_resolved_intent")
+            else:
+                legal_age_status = "unknown"
+                normalized.append("legal_age_status:unknown_default")
         elif legal_age_status not in {"minor", "adult", "unknown"}:
             issues.append(
                 ProposalFieldIssue(
@@ -375,7 +442,15 @@ class CharacterDraftProposalV1:
                 )
             )
             unmapped["legal_age_status"] = legal_age_status
-            legal_age_status = "unknown"
+            legal_age_status = semantic_age if semantic_age in {"minor", "adult"} else "unknown"
+        elif legal_age_status == "unknown" and semantic_age in {"minor", "adult"}:
+            legal_age_status = semantic_age
+            normalized.append("legal_age_status:from_resolved_intent")
+
+        raw_playable = semantic.get("playable")
+        playable = raw_playable if isinstance(raw_playable, bool) else None
+        raw_rarity = semantic.get("rarity")
+        rarity = raw_rarity if raw_rarity in {"A", "S"} else None
 
         gender_requirement = semantic.get("gender_requirement")
         gender: str | None = None
@@ -419,8 +494,31 @@ class CharacterDraftProposalV1:
         relationship_ideas = text_collection("relationship_ideas")
         visual_direction = text_field("visual_direction")
         weapon_design: CharacterWeaponDesign | None = None
-        weapon_raw = payload.get("weapon_design")
+        weapon_raw = working_payload.get("weapon_design")
         if weapon_raw is not None:
+            if (
+                isinstance(weapon_raw, Mapping)
+                and set(WEAPON_DESIGN_CONTENT_FIELDS) <= set(weapon_raw)
+                and "design_status" not in weapon_raw
+            ):
+                extra_keys = set(weapon_raw) - set(WEAPON_DESIGN_CONTENT_FIELDS)
+                if extra_keys and all(
+                    (extra_key in provider_fields and weapon_raw[extra_key] is None)
+                    or (
+                        overflow_unpacked
+                        and extra_key.endswith("_note")
+                        and isinstance(weapon_raw[extra_key], str)
+                    )
+                    for extra_key in extra_keys
+                ):
+                    for extra_key in sorted(extra_keys):
+                        if weapon_raw[extra_key] is not None:
+                            unmapped[extra_key] = weapon_raw[extra_key]
+                            issues.append(ProposalFieldIssue(extra_key, "UNMAPPED_FIELD", None))
+                    weapon_raw = {
+                        field: weapon_raw[field] for field in WEAPON_DESIGN_CONTENT_FIELDS
+                    }
+                    normalized.append("weapon_design:stripped_spilled_sibling_keys")
             try:
                 if not isinstance(weapon_raw, Mapping):
                     raise ValueError("weapon_design must be an object or null")
@@ -431,8 +529,7 @@ class CharacterDraftProposalV1:
                 )
                 unmapped["weapon_design"] = weapon_raw
 
-        provider_fields = set(CHARACTER_DRAFT_PROPOSAL_V1_PROVIDER_FIELDS)
-        for key, value in payload.items():
+        for key, value in {**working_payload, **overflow_notes}.items():
             if key not in provider_fields:
                 unmapped[str(key)] = value
                 issues.append(
@@ -450,6 +547,15 @@ class CharacterDraftProposalV1:
             "knowledge_scope": knowledge_scope,
             "weapon_design": weapon_design.content_dict() if weapon_design else None,
         }
+        meta_leaks = evaluate_in_world_meta_game_text({
+            **field_values,
+            "relationship_ideas": relationship_ideas,
+            "visual_direction": visual_direction,
+        })
+        issues.extend(
+            ProposalFieldIssue(item.field_path, "META_GAME_TERMINOLOGY_LEAK", None)
+            for item in meta_leaks
+        )
         authorization_states, exact_values = _field_authority(finalization_input)
         unauthorized_content = False
         new_design_fields: list[str] = []
@@ -531,6 +637,8 @@ class CharacterDraftProposalV1:
             name=name,
             legal_age_status=legal_age_status,
             gender=gender,
+            playable=playable,
+            rarity=rarity,
             faction_id=faction_id,
             combat_role_profile=combat_role_profile,
             occupation=occupation,
@@ -572,6 +680,19 @@ def build_character_draft_from_review(
         raise CharacterDraftProposalError("PROPOSAL_VERSION_INVALID", "proposal_version")
     if payload.get("generation_status") == ProposalGenerationStatus.REJECTED.value:
         raise CharacterDraftProposalError("PROPOSAL_REJECTED", "generation_status")
+
+    meta_leaks = evaluate_in_world_meta_game_text({
+        field_name: payload.get(field_name, ())
+        for field_name in (
+            "occupation", "social_role", "design_pitch", "personality", "background",
+            "story_hook", "ability_concept", "knowledge_scope", "visual_direction",
+            "weapon_design", "relationship_ideas",
+        )
+    })
+    if meta_leaks:
+        raise CharacterDraftProposalError(
+            "META_GAME_TERMINOLOGY_LEAK", meta_leaks[0].field_path
+        )
 
     missing = tuple(
         field_name
@@ -737,6 +858,64 @@ def _field_authority(
             )
         exact_values[field_value.value] = tuple(values)
     return states, exact_values
+
+
+_ARRAY_PROPOSAL_FIELDS = ("personality", "relationship_ideas")
+
+
+def _unpack_overflow_list(
+    field_name: str,
+    items: list[Any],
+    sibling_fields: frozenset[str],
+    recovered: dict[str, Any],
+    overflow_notes: dict[str, Any],
+    normalized: list[str],
+) -> list[Any]:
+    """Losslessly extract sibling fields spilled inside an unclosed JSON array."""
+
+    first_key_index = next(
+        (
+            index
+            for index, item in enumerate(items)
+            if isinstance(item, str) and item in sibling_fields and item != field_name
+        ),
+        None,
+    )
+    if first_key_index is None:
+        return items
+
+    leading = list(items[:first_key_index])
+    trailing = list(items[first_key_index:])
+    index = 0
+    while index < len(trailing):
+        token = trailing[index]
+        if (
+            isinstance(token, str)
+            and token in sibling_fields
+            and token != field_name
+            and index + 1 < len(trailing)
+        ):
+            value = trailing[index + 1]
+            index += 2
+            if token in _ARRAY_PROPOSAL_FIELDS and isinstance(value, list):
+                value = _unpack_overflow_list(
+                    token,
+                    value,
+                    sibling_fields,
+                    recovered,
+                    overflow_notes,
+                    normalized,
+                )
+            if token not in recovered or recovered[token] is None:
+                recovered[token] = value
+            else:
+                overflow_notes[token] = value
+            continue
+        if isinstance(token, str) and token.strip():
+            overflow_notes.setdefault(token.strip(), None)
+        index += 1
+    normalized.append(f"{field_name}:unpacked_overflow_fields")
+    return leading
 
 
 def _proposal_draft_id(finalization_input: CharacterFinalizationInputV1) -> str:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
@@ -9,6 +10,7 @@ from typing import Any
 from ..naming_design import (
     CharacterNameKind,
     CharacterNamingDesignV1,
+    CharacterNamingOwner,
     NamingDesignError,
     NamingQualityObservationV1,
     validate_character_naming_design,
@@ -41,6 +43,13 @@ _OMITTED_FORMAL_CANDIDATE_FIELDS = (
 )
 
 
+# Count stated name construction, independently of whether the name is an alias.
+_DISTINCT_FORM = (
+    r"双关|谐音|音译|译名|外语|跨语|音韵|音感创作|风格化本名|风格本名|单名|意象|概念|艺名|别称|绰号|代号|昵称"
+    r"|alias|codename|stage name|transliterat|phonetic|stylized personal name|mononym"
+)
+
+
 def naming_proposal_v2_schema() -> dict[str, Any]:
     """Return the sole Provider-facing Naming Proposal schema used by Planner V2."""
 
@@ -56,7 +65,16 @@ def naming_proposal_v2_schema() -> dict[str, Any]:
         "tradeoffs": dict(text),
     }
     rejection_properties = {
-        "candidate_index": {"type": "integer", "minimum": 1, "maximum": 5},
+        "candidate_index": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 5,
+            "description": (
+                "One-based candidate position in candidates "
+                "(1 = candidates[0], 2 = candidates[1], ..., NEVER 0-based). "
+                "Must match the candidate discussed in reason."
+            ),
+        },
         "reason": dict(text),
     }
     return {
@@ -71,6 +89,18 @@ def naming_proposal_v2_schema() -> dict[str, Any]:
                 "type": "array",
                 "minItems": 3,
                 "maxItems": 5,
+                "description": (
+                    "开放命名可不含传统中文姓氏姓名。至少 2 个候选采用非常规构思，"
+                    "form 说明风格化本名、纯音韵创作、音译、单名、概念名、艺名或代号等形态。"
+                ),
+                "minContains": 2,
+                "contains": {
+                    "anyOf": [
+                        {"properties": {"identity_kind": {"enum": ["ALIAS", "CODENAME", "HONORIFIC_TITLE"]}}},
+                        {"required": ["form"], "properties": {"form": {"pattern": _DISTINCT_FORM}}},
+                        {"properties": {"name": {"pattern": "^[A-Za-z][A-Za-z .'-]*$"}}},
+                    ],
+                },
                 "items": {
                     "type": "object",
                     "additionalProperties": False,
@@ -82,6 +112,11 @@ def naming_proposal_v2_schema() -> dict[str, Any]:
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 5,
+                "description": (
+                    "One-based position of the chosen candidate in candidates "
+                    "(1 = candidates[0], 2 = candidates[1], ..., NEVER 0-based). "
+                    "Must match the candidate chosen in selection_rationale."
+                ),
             },
             "selection_rationale": dict(text),
             "rejected_candidates": {
@@ -248,6 +283,12 @@ def validate_naming_proposal_v2(
                 field_path=f"{path}.reason",
                 validation_rule_id="NAMING.TEXT_TYPE",
             )
+        _check_rejection_reason_matches_index(
+            reason,
+            referenced_name=referenced_candidate["name"],
+            candidate_names=tuple(item["name"] for item in candidate_records),
+            field_path=f"{path}.candidate_index",
+        )
         rejected_records.append(
             {
                 "candidate_id": referenced_candidate["candidate_id"],
@@ -259,6 +300,12 @@ def validate_naming_proposal_v2(
             review_required[
                 f"character_naming.rejected_candidates[{index}].reason"
             ] = "No rejection reason was supplied; human review remains required."
+
+    _check_selection_rationale_matches_index(
+        selection_rationale,
+        selected_name=candidate_records[selected_index - 1]["name"],
+        candidate_names=tuple(item["name"] for item in candidate_records),
+    )
 
     normalized = {
         "candidates": candidate_records,
@@ -273,7 +320,108 @@ def validate_naming_proposal_v2(
         reference_names=reference_names,
         occupation_context=occupation_context,
     )
+    # The model must compete across forms. An aesthetic miss goes to review,
+    # never fabricate a replacement or invalidate a frozen legal name.
+    alternatives = {
+        candidate.name.casefold()
+        for candidate in naming.candidates
+        if candidate.identity_kind in (CharacterNameKind.ALIAS, CharacterNameKind.CODENAME, CharacterNameKind.HONORIFIC_TITLE)
+        or re.search(_DISTINCT_FORM, candidate.naming_style)
+        or re.fullmatch("[A-Za-z][A-Za-z .'-]*", candidate.name)
+    }
+    if naming.owner == CharacterNamingOwner.PLANNER and len(alternatives) < 2:
+        review_required["character_naming.display_form_diversity"] = (
+            "非常规显示名不足两个，请比较称呼与角色卡池视觉、气质和社交身份的契合度。"
+        )
     return _retain_unresolved_review(naming, review_required)
+
+
+def _name_boundary_pattern(name: str) -> str:
+    escaped = re.escape(name)
+    if re.search(r"[A-Za-z0-9]", name):
+        return rf"(?<![A-Za-z0-9]){escaped}(?![A-Za-z0-9])"
+    return escaped
+
+
+def _mentions_name(text: str, name: str) -> bool:
+    return bool(name) and re.search(_name_boundary_pattern(name), text) is not None
+
+
+def _check_selection_rationale_matches_index(
+    selection_rationale: str,
+    *,
+    selected_name: str,
+    candidate_names: Sequence[str],
+) -> None:
+    """Reject unambiguous 0-based/wrong-index selection contradictions fail-closed."""
+
+    rationale = selection_rationale.strip()
+    if not rationale:
+        return
+    others = [name for name in candidate_names if name and name != selected_name]
+    if not others:
+        return
+    winning_others = []
+    for other in others:
+        pat = _name_boundary_pattern(other)
+        opens_as_winner = re.match(
+            rf'^\s*[「『"\'“《]?{pat}[」』"\'”》]?(?:\s*(?:在|念|读|听|最|更|既|以|为|作为|is\b|has\b))',
+            rationale,
+            re.IGNORECASE,
+        )
+        explicit_verdict = re.search(
+            rf'(?:故选|因此选|最终选|决定选(?:用|择)?|首选为|选定)\s*[「『"\'“《]?{pat}[」』"\'”》]?(?=[，。；,;！!\s]|$)',
+            rationale,
+        )
+        if explicit_verdict or (
+            opens_as_winner
+            and not re.match(r"^\s*(?:相比|对比|比起|虽然|尽管)", rationale)
+        ):
+            winning_others.append(other)
+    if not winning_others:
+        return
+    sel_pat = _name_boundary_pattern(selected_name)
+    selected_contrasted = re.search(
+        rf'(?:相比|对比|比起|弱于|不如|而非|而不是)[^。；\n]{{0,32}}[「『"\'“《]?{sel_pat}[」』"\'”》]?',
+        rationale,
+    )
+    selected_absent = not _mentions_name(rationale, selected_name)
+    if selected_contrasted or selected_absent:
+        raise NamingDesignError(
+            "selected_candidate_index does not match the candidate chosen in selection_rationale (check 1-based vs 0-based indexing)",
+            reason_code="naming_selected_candidate_rationale_mismatch",
+            field_path="character_naming.selected_candidate_index",
+            validation_rule_id="NAMING.SELECTED_CANDIDATE",
+        )
+
+
+def _check_rejection_reason_matches_index(
+    reason: str,
+    *,
+    referenced_name: str,
+    candidate_names: Sequence[str],
+    field_path: str,
+) -> None:
+    """Reject unambiguous candidate_index vs rejection reason subject mismatches."""
+
+    text = reason.strip()
+    if not text or _mentions_name(text, referenced_name):
+        return
+    for other in candidate_names:
+        if not other or other == referenced_name:
+            continue
+        pat = _name_boundary_pattern(other)
+        if re.match(
+            rf'^\s*[「『"\'“《]?{pat}[」』"\'”》]?(?=[，,：:、\s]|(?:作为|虽|音|在|读|与|偏|略|太|过|缺乏|本身|缺少|不够|是|has\b|is\b))',
+            text,
+            re.IGNORECASE,
+        ):
+            raise NamingDesignError(
+                "rejected_candidates candidate_index does not match the candidate named in reason (check 1-based vs 0-based indexing)",
+                reason_code="naming_rejection_reference_reason_mismatch",
+                field_path=field_path,
+                validation_rule_id="NAMING.REJECTION_REFERENCE",
+            )
 
 
 def _require_mapping(value: object, path: str) -> Mapping[str, Any]:

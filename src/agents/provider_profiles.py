@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from types import MappingProxyType
 from typing import Any, Literal, Mapping
@@ -12,6 +12,7 @@ from .errors import ModelConfigurationError
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 DEEPSEEK_OFFICIAL_PROVIDER_ID = "deepseek_official"
 DEEPSEEK_OFFICIAL_MODEL_ID = "deepseek-flash"
+DEEPSEEK_V4_FLASH_MODEL_ID = "deepseek-v4-flash"
 DEEPSEEK_V4_PRO_MODEL_ID = "deepseek-v4-pro"
 DEEPSEEK_STAGE_B_EXPERIMENT_OPERATION = "skill_generation_experiment"
 
@@ -55,6 +56,10 @@ class ProviderCapabilities:
     thinking_mode_behavior: ThinkingModeBehavior = (
         ThinkingModeBehavior.PROVIDER_DEFAULT
     )
+    # Provider-level declarations only. Model-level allowlists still decide
+    # whether a concrete model may receive thinking/reasoning controls.
+    supports_thinking_toggle: bool = False
+    supports_reasoning_effort: bool = False
 
     @property
     def supports_structured_output(self) -> bool:
@@ -68,12 +73,21 @@ class ProviderProfile:
     transport_family: TransportFamily
     capabilities: ProviderCapabilities
     provider_options: Mapping[str, Any]
+    # Routing headers a gateway requires before it will accept a completion.
+    # They are declared here, inside the trusted profile, and never come from
+    # request_options, so a configuration value still cannot inject headers.
+    default_headers: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         object.__setattr__(
             self,
             "provider_options",
             MappingProxyType(deepcopy(dict(self.provider_options))),
+        )
+        object.__setattr__(
+            self,
+            "default_headers",
+            MappingProxyType(dict(self.default_headers)),
         )
 
 
@@ -164,12 +178,23 @@ OPENAI_CAPABILITIES = ProviderCapabilities(
     supports_json_schema=False,
     supports_json_object=True,
     supports_parallel_tool_calls=True,
+    supports_reasoning_effort=True,
 )
 
 DEEPSEEK_CAPABILITIES = replace(
     CHAT_JSON_OBJECT_CAPABILITIES,
     thinking_mode_behavior=ThinkingModeBehavior.DISABLED,
+    supports_thinking_toggle=True,
 )
+
+# OpenCode Go exposes an OpenAI-compatible gateway in front of several vendor
+# models. It refuses to route a completion unless the caller also sends a
+# session header, so the requirement is declared here rather than being pushed
+# through request_options (which stay barred from injecting headers).
+OPENCODE_GO_PROVIDER_ID = "opencode_go"
+OPENCODE_GO_BASE_URL = "https://opencode.ai/inference/go/openai/v1"
+OPENCODE_GO_SESSION_HEADER = "x-opencode-session"
+OPENCODE_GO_DEFAULT_SESSION = "game-ai-agent-studio"
 
 
 PROVIDER_PROFILES: Mapping[str, ProviderProfile] = MappingProxyType(
@@ -204,6 +229,14 @@ PROVIDER_PROFILES: Mapping[str, ProviderProfile] = MappingProxyType(
             CHAT_JSON_OBJECT_CAPABILITIES,
             {},
         ),
+        OPENCODE_GO_PROVIDER_ID: ProviderProfile(
+            OPENCODE_GO_PROVIDER_ID,
+            OPENCODE_GO_BASE_URL,
+            TransportFamily.OPENAI_CHAT_COMPLETIONS,
+            CHAT_JSON_OBJECT_CAPABILITIES,
+            {},
+            {OPENCODE_GO_SESSION_HEADER: OPENCODE_GO_DEFAULT_SESSION},
+        ),
     }
 )
 
@@ -234,6 +267,71 @@ def resolve_provider_profile(
     if explicit_transport is not None:
         profile = replace(profile, transport_family=explicit_transport)
     return profile
+
+
+_CREATIVE_SAMPLING_TEMPERATURE_BY_PURPOSE: Mapping[str, float] = MappingProxyType(
+    {
+        "combat_skillkit_authoring_name": 1.05,
+        "combat_design_first_aesthetic": 1.05,
+        "character_concept_search_v2": 1.05,
+        "character_planner_v1": 1.0,
+        "combat_skillkit_mechanic_directions": 1.0,
+        "combat_skillkit_design_first": 0.95,
+        "combat_skillkit_core_concept": 0.9,
+    }
+)
+_DEEPSEEK_NON_THINKING_CHAT_MODELS = frozenset(
+    {
+        DEEPSEEK_OFFICIAL_MODEL_ID,
+        DEEPSEEK_V4_FLASH_MODEL_ID,
+        "deepseek-chat",
+    }
+)
+_DEEPSEEK_THINKING_MODELS = frozenset(
+    {
+        DEEPSEEK_V4_PRO_MODEL_ID,
+        "deepseek-reasoner",
+    }
+)
+_OPENAI_CHAT_TEMPERATURE_PREFIXES = (
+    "gpt-4o",
+    "gpt-4.1",
+    "gpt-4-turbo",
+    "gpt-3.5",
+)
+
+
+def task_sampling_overrides(
+    profile: ProviderProfile,
+    model: str,
+    invocation_purpose: str,
+) -> dict[str, float | str]:
+    """Return sampling controls for creative ideation, naming, and concept stages.
+
+    Temperature and reasoning mode are intentionally not combined here: non-thinking
+    chat models receive an elevated temperature, whereas known reasoning models
+    enable thinking without a temperature override. Strict IR, repair, numeric,
+    and unknown models keep their configured provider defaults.
+    """
+
+    temperature = _CREATIVE_SAMPLING_TEMPERATURE_BY_PURPOSE.get(invocation_purpose)
+    if temperature is None:
+        return {}
+    if profile.transport_family is not TransportFamily.OPENAI_CHAT_COMPLETIONS:
+        return {}
+
+    normalized_model = model.strip().lower()
+    if profile.logical_provider in {"deepseek", DEEPSEEK_OFFICIAL_PROVIDER_ID}:
+        if normalized_model in _DEEPSEEK_NON_THINKING_CHAT_MODELS:
+            return {"temperature": temperature}
+        if normalized_model in _DEEPSEEK_THINKING_MODELS:
+            return {"thinking": "enabled"}
+        return {}
+    if profile.logical_provider == "openai" and normalized_model.startswith(
+        _OPENAI_CHAT_TEMPERATURE_PREFIXES
+    ):
+        return {"temperature": temperature}
+    return {}
 
 
 def apply_structured_output_override(
@@ -275,7 +373,12 @@ __all__ = [
     "DEEPSEEK_OFFICIAL_MODEL_ID",
     "DEEPSEEK_OFFICIAL_PROVIDER_ID",
     "DEEPSEEK_STAGE_B_EXPERIMENT_OPERATION",
+    "DEEPSEEK_V4_FLASH_MODEL_ID",
     "DEEPSEEK_V4_PRO_MODEL_ID",
+    "OPENCODE_GO_BASE_URL",
+    "OPENCODE_GO_DEFAULT_SESSION",
+    "OPENCODE_GO_PROVIDER_ID",
+    "OPENCODE_GO_SESSION_HEADER",
     "PROVIDER_PROFILES",
     "ProviderCapabilities",
     "ProviderOperation",
@@ -286,5 +389,6 @@ __all__ = [
     "ThinkingModeBehavior",
     "TransportFamily",
     "resolve_provider_profile",
+    "task_sampling_overrides",
     "apply_structured_output_override",
 ]

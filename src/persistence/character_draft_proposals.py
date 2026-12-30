@@ -16,6 +16,7 @@ from .errors import (
     PersistenceContractUnsupportedError,
     PersistenceIntegrityError,
 )
+from .sqlite_store import ensure_proposal_batch_index, has_proposal_batch_index
 
 _PROPOSAL_VERSION = "character_draft_proposal_v1"
 _REVIEW_STATES = frozenset({"REVIEW_REQUIRED", "VALIDATED", "REJECTED"})
@@ -71,6 +72,13 @@ class CharacterDraftProposalRepository:
         _validate_contracts(generation_response, proposal)
         _validate_statuses(review_state, canon_status)
 
+        batch_id = None
+        if proposal.get("mode", "NEW_CHARACTER") == "NEW_CHARACTER":
+            batch_id = generation_response.get("concept_batch_id")
+        if not has_proposal_batch_index(self._connection):
+            # On a watermarked v11 database the DDL and this insert must commit
+            # together, so the external content digest covers both changes.
+            ensure_proposal_batch_index(self._connection)
         proposal_id = f"proposal_{uuid4().hex}"
         created_at = _now()
         self._connection.execute(
@@ -78,8 +86,8 @@ class CharacterDraftProposalRepository:
             INSERT INTO character_draft_proposals (
                 proposal_id, generation_response_json, proposal_payload_json,
                 validation_payload_json, review_state, canon_status, revision,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, NULL, ?, ?, 1, ?, ?)
+                created_at, updated_at, concept_batch_id
+            ) VALUES (?, ?, ?, NULL, ?, ?, 1, ?, ?, ?)
             """,
             (
                 proposal_id,
@@ -89,6 +97,7 @@ class CharacterDraftProposalRepository:
                 canon_status,
                 created_at,
                 created_at,
+                batch_id,
             ),
         )
         return self.get(proposal_id)
@@ -107,6 +116,138 @@ class CharacterDraftProposalRepository:
         if row is None:
             raise CharacterDraftProposalNotFoundError(proposal_id)
         return _record_from_row(row)
+
+    def find_by_generation_request(
+        self,
+        request_id: str,
+        draft_id: str,
+    ) -> CharacterDraftProposalRecord | None:
+        """Return the proposal already saved for one generation task identity."""
+
+        if not request_id or not draft_id:
+            return None
+        row = self._connection.execute(
+            """
+            SELECT proposal_id
+            FROM character_draft_proposals
+            WHERE json_valid(generation_response_json)
+              AND json_extract(generation_response_json, '$.request.request_id') = ?
+              AND json_extract(proposal_payload_json, '$.draft_id') = ?
+            ORDER BY created_at, proposal_id
+            LIMIT 1
+            """,
+            (request_id, draft_id),
+        ).fetchone()
+        if row is None:
+            return None
+        return self.get(row["proposal_id"])
+
+    def sibling_proposals_by_concept_id(self, proposal_id: str) -> dict[str, str]:
+        """Read only the current batch, or use the old signature among legacy rows."""
+
+        # An old protected database can be opened before its first managed write.
+        has_batch_column = any(
+            row[1] == "concept_batch_id"
+            for row in self._connection.execute("PRAGMA table_info(character_draft_proposals)")
+        )
+        if has_batch_column:
+            current = self._connection.execute(
+                "SELECT concept_batch_id FROM character_draft_proposals WHERE proposal_id = ?",
+                (proposal_id,),
+            ).fetchone()
+            if current is None:
+                raise CharacterDraftProposalNotFoundError(proposal_id)
+            if current["concept_batch_id"] is not None:
+                return self._indexed_siblings(proposal_id, current["concept_batch_id"])
+
+        record = self.get(proposal_id)
+        batch = _concept_batch_signature(record.generation_response, record.proposal)
+        if batch is None:
+            return {}
+        legacy_filter = "AND concept_batch_id IS NULL" if has_batch_column else ""
+        rows = self._connection.execute(
+            f"""
+            SELECT proposal_id, generation_response_json, proposal_payload_json
+            FROM character_draft_proposals
+            WHERE proposal_id != ? {legacy_filter}
+            ORDER BY updated_at DESC, proposal_id DESC
+            """,
+            (proposal_id,),
+        )
+        siblings: dict[str, str] = {}
+        concept_ids = set(batch[1])
+        for row in rows:
+            sibling_id = row["proposal_id"]
+            proposal = _load_mapping(row["proposal_payload_json"], "proposal")
+            generation = _load_mapping(
+                row["generation_response_json"], "generation response"
+            )
+            if _concept_batch_signature(generation, proposal) != batch:
+                continue
+            selected_id = _selected_concept_id(generation)
+            if selected_id in concept_ids:
+                siblings.setdefault(selected_id, sibling_id)
+        return siblings
+
+    def _indexed_siblings(self, proposal_id: str, batch_id: str) -> dict[str, str]:
+        rows = self._connection.execute(
+            """
+            SELECT proposal_id,
+                   json_extract(generation_response_json, '$.concept_selection.selected_concept_id')
+                       AS selected_id
+            FROM character_draft_proposals
+            WHERE concept_batch_id = ? AND proposal_id != ?
+            ORDER BY updated_at DESC, proposal_id
+            """,
+            (batch_id, proposal_id),
+        )
+        siblings: dict[str, str] = {}
+        for row in rows:
+            selected_id = row["selected_id"]
+            if isinstance(selected_id, str) and selected_id.strip():
+                siblings.setdefault(selected_id, row["proposal_id"])
+        return siblings
+
+    def recent_concept_batches(self, brief: str) -> tuple[tuple[str, ...], ...]:
+        """Bound comparison to saved searches for this brief, never edited prose."""
+        if not brief.strip():
+            return ()
+        # Read only original seed fields. A sibling expansion is another save
+        # of the same search, not another vote for its pattern.
+        rows = self._connection.execute(
+            """
+            SELECT json_extract(generation_response_json, '$.concept_batch_id') AS batch,
+                   json_extract(generation_response_json, '$.concept_candidates') AS seeds
+            FROM (
+                SELECT generation_response_json, created_at, proposal_id
+                FROM character_draft_proposals ORDER BY created_at DESC, proposal_id LIMIT 32
+            )
+            WHERE json_valid(generation_response_json)
+              AND json_extract(generation_response_json, '$.schema_version') = 'web-character-generation-proposal/0.1'
+              AND trim(json_extract(generation_response_json, '$.request.brief')) = ?
+              AND json_type(generation_response_json, '$.concept_candidates') = 'array'
+            ORDER BY created_at DESC, proposal_id
+            """,
+            (brief.strip(),),
+        )
+        batches: dict[str | tuple[str, ...], tuple[str, ...]] = {}
+        for row in rows:
+            directions = []
+            for seed in json.loads(row["seeds"])[:3]:
+                if not isinstance(seed, dict):
+                    continue
+                basis = seed.get("differentiation_basis")
+                identity = seed.get("one_line_identity")
+                parts = (identity, basis[0] if isinstance(basis, list) and basis else None)
+                summary = " / ".join(part.strip()[:48] for part in parts if isinstance(part, str) and part.strip())
+                if summary:
+                    directions.append(summary)
+            if directions:
+                batch = tuple(directions)
+                batches.setdefault(row["batch"] or batch, batch)
+            if len(batches) == 3:
+                break
+        return tuple(batches.values())
 
     def list_summaries(self) -> tuple[CharacterDraftProposalSummary, ...]:
         rows = self._connection.execute(
@@ -334,6 +475,41 @@ def _record_from_row(row: sqlite3.Row) -> CharacterDraftProposalRecord:
         created_at=row["created_at"],
         updated_at=row["updated_at"],
     )
+
+
+def _concept_batch_signature(
+    generation_response: Mapping[str, Any],
+    proposal: Mapping[str, Any],
+) -> tuple[str, tuple[str, ...]] | None:
+    if proposal.get("mode", "NEW_CHARACTER") != "NEW_CHARACTER":
+        return None
+    request = generation_response.get("request")
+    candidates = generation_response.get("concept_candidates")
+    if not isinstance(request, Mapping) or not isinstance(candidates, list):
+        return None
+    brief = request.get("brief")
+    if not isinstance(brief, str) or not brief.strip() or not candidates:
+        return None
+    concept_ids = [
+        item.get("concept_id")
+        for item in candidates
+        if isinstance(item, Mapping)
+    ]
+    if (
+        len(concept_ids) != len(candidates)
+        or any(not isinstance(item, str) or not item.strip() for item in concept_ids)
+        or len(concept_ids) != len(set(concept_ids))
+    ):
+        return None
+    return brief.strip(), tuple(sorted(concept_ids))
+
+
+def _selected_concept_id(generation_response: Mapping[str, Any]) -> str | None:
+    selection = generation_response.get("concept_selection")
+    if not isinstance(selection, Mapping):
+        return None
+    concept_id = selection.get("selected_concept_id")
+    return concept_id if isinstance(concept_id, str) and concept_id.strip() else None
 
 
 def _validate_contracts(

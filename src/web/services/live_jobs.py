@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import threading
 import time
 import uuid
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -27,7 +29,7 @@ from ..errors import (
 )
 from ..generation_diagnostics import live_job_diagnostic_context
 
-LiveJobStatus = Literal["PENDING", "RUNNING", "SUCCEEDED", "FAILED"]
+LiveJobStatus = Literal["PENDING", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED"]
 LiveJobKind = Literal[
     "character_generation",
     "character_edit_suggestion",
@@ -35,6 +37,12 @@ LiveJobKind = Literal[
     "character_skill_design",
 ]
 LOGGER = logging.getLogger(__name__)
+_CURRENT_JOB_ID: ContextVar[str | None] = ContextVar("live_job_id", default=None)
+
+
+def current_live_job_id() -> str | None:
+    """Return the actual registry key. Diagnostic identifiers may have been redacted."""
+    return _CURRENT_JOB_ID.get()
 
 
 @dataclass(frozen=True)
@@ -49,6 +57,8 @@ class LiveJobSnapshot:
     result: Any = None
     error: WebApplicationError | None = None
     progress: LiveExecutionProgressSnapshot | None = None
+    request_id: str | None = None
+    timeout_seconds: float | None = None
 
 
 @dataclass
@@ -58,6 +68,8 @@ class _LiveJob:
     provider: str
     model: str
     created_at: float
+    request_id: str | None = None
+    timeout_seconds: float = 240.0
     status: LiveJobStatus = "PENDING"
     started_at: float | None = None
     finished_at: float | None = None
@@ -67,10 +79,19 @@ class _LiveJob:
     cancellation: CancellationToken | None = None
     deadline: OperationDeadline | None = None
     future: Future[Any] | None = None
-    worker_settled: bool = False
     progress: LiveExecutionProgress | None = None
     on_state_change: Callable[[LiveJobSnapshot], None] | None = None
     acceptance_run_id: str | None = None
+
+    @property
+    def worker_settled(self) -> bool:
+        """Count the slot until the executor completes or successfully cancels work."""
+        # A terminal status can be published before _execute returns, or even
+        # before it starts. Deriving this from the Future covers every exit path
+        # and avoids racing a second settlement flag against the done callbacks.
+        if self.future is None:
+            return self.status == "FAILED"  # submission failed before obtaining a Future
+        return self.future.done()
 
 
 class LiveJobRegistry:
@@ -81,7 +102,7 @@ class LiveJobRegistry:
         *,
         max_workers: int = 2,
         max_in_flight: int = 2,
-        timeout_seconds: float = 90.0,
+        timeout_seconds: float = 240.0,
         ttl_seconds: float = 900.0,
         poll_after_ms: int = 1500,
         clock: Callable[[], float] = time.monotonic,
@@ -112,7 +133,7 @@ class LiveJobRegistry:
         return cls(
             max_workers=max_workers,
             max_in_flight=max_in_flight,
-            timeout_seconds=_bounded_float("NPC_WEB_LIVE_JOB_TIMEOUT_SECONDS", 90.0, 1.0, 300.0),
+            timeout_seconds=_bounded_float("NPC_WEB_LIVE_JOB_TIMEOUT_SECONDS", 240.0, 1.0, 600.0),
             ttl_seconds=_bounded_float("NPC_WEB_LIVE_JOB_TTL_SECONDS", 900.0, 1.0, 86400.0),
             poll_after_ms=_bounded_int("NPC_WEB_LIVE_POLL_AFTER_MS", 1500, 250, 10000),
         )
@@ -125,9 +146,28 @@ class LiveJobRegistry:
         model: str,
         work: Callable[[], Any],
         job_id: str | None = None,
+        request_id: str | None = None,
         acceptance_run_id: str | None = None,
+        timeout_seconds: float | None = None,
         on_state_change: Callable[[LiveJobSnapshot], None] | None = None,
     ) -> LiveJobSnapshot:
+        effective_timeout = (
+            self.timeout_seconds
+            if timeout_seconds is None
+            else float(timeout_seconds)
+        )
+        if (
+            not math.isfinite(effective_timeout)
+            or effective_timeout < 1.0
+            or effective_timeout > 600.0
+        ):
+            raise WebApplicationError(
+                "LIVE_JOB_TIMEOUT_INVALID",
+                "Live job timeout must be from 1 to 600 seconds.",
+                status_code=400,
+                stage="live_execution",
+                retryable=False,
+            )
         with self._lock:
             if self._closed:
                 raise WebApplicationError(
@@ -138,11 +178,19 @@ class LiveJobRegistry:
                     retryable=True,
                 )
             self._cleanup_locked()
-            in_flight = sum(
-                not item.worker_settled
-                for item in self._jobs.values()
-                if item.status in {"PENDING", "RUNNING", "FAILED"}
-            )
+            if job_id is not None:
+                existing = self._jobs.get(job_id)
+                if existing is not None:
+                    if existing.kind != kind:
+                        raise WebApplicationError(
+                            "LIVE_JOB_ID_CONFLICT",
+                            "The live job ID is already associated with another execution kind.",
+                            status_code=409,
+                            stage="live_execution",
+                            retryable=False,
+                        )
+                    return self._snapshot_locked(existing)
+            in_flight = sum(not item.worker_settled for item in self._jobs.values())
             if in_flight >= self.max_in_flight:
                 raise WebApplicationError(
                     "LIVE_EXECUTION_BUSY",
@@ -157,11 +205,13 @@ class LiveJobRegistry:
                 provider=provider,
                 model=model,
                 created_at=self._clock(),
+                request_id=request_id,
+                timeout_seconds=effective_timeout,
                 on_state_change=on_state_change,
                 acceptance_run_id=acceptance_run_id,
             )
             job.cancellation = CancellationToken()
-            job.deadline = OperationDeadline(self.timeout_seconds, monotonic=self._clock)
+            job.deadline = OperationDeadline(effective_timeout, monotonic=self._clock)
             job.progress = LiveExecutionProgress(deadline=job.deadline)
             self._jobs[job.job_id] = job
             if not self._notify_state_locked(job):
@@ -175,8 +225,21 @@ class LiveJobRegistry:
                 )
             try:
                 job.future = self._executor.submit(self._execute, job.job_id, work)
+                job.timer = threading.Timer(
+                    effective_timeout,
+                    self._mark_timeout,
+                    args=(job.job_id, job.future),
+                )
+                job.timer.daemon = True
+                job.timer.start()
             except Exception as error:
+                # A worker already dequeued by the executor must see FAILED before
+                # it acquires this lock. Never run unacknowledged or unbounded work.
                 job.status = "FAILED"
+                if job.timer is not None:
+                    job.timer.cancel()
+                if job.future is not None:
+                    job.future.cancel()
                 job.error = WebApplicationError(
                     "LIVE_EXECUTION_SUBMIT_FAILED",
                     "The Live job could not be queued.",
@@ -191,7 +254,6 @@ class LiveJobRegistry:
                     failed_phase="live_execution_submission",
                 )
                 job.finished_at = self._clock()
-                job.worker_settled = True
                 self._notify_state_locked(job)
                 raise WebApplicationError(
                     "LIVE_EXECUTION_SUBMIT_FAILED",
@@ -200,14 +262,6 @@ class LiveJobRegistry:
                     stage="live_execution",
                     retryable=False,
                 ) from None
-            timer = threading.Timer(
-                self.timeout_seconds,
-                self._mark_timeout,
-                args=(job.job_id,),
-            )
-            timer.daemon = True
-            job.timer = timer
-            timer.start()
             return self._snapshot_locked(job)
 
     def get(self, job_id: str) -> LiveJobSnapshot:
@@ -224,6 +278,35 @@ class LiveJobRegistry:
                 )
             return self._snapshot_locked(job)
 
+    def cancel(self, job_id: str) -> LiveJobSnapshot:
+        """Explicitly cancel one live job without retrying provider work."""
+
+        with self._lock:
+            self._cleanup_locked()
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise WebApplicationError(
+                    "LIVE_JOB_NOT_FOUND",
+                    "The live execution job was not found or has expired.",
+                    status_code=404,
+                    stage="live_execution",
+                    retryable=False,
+                )
+            if job.status in {"SUCCEEDED", "FAILED", "CANCELLED"}:
+                return self._snapshot_locked(job)
+            if job.cancellation is not None:
+                job.cancellation.cancel()
+            if job.future is not None and job.status == "PENDING":
+                job.future.cancel()
+            job.status = "CANCELLED"
+            job.result = None
+            job.error = None
+            job.finished_at = self._clock()
+            if job.timer is not None:
+                job.timer.cancel()
+            self._notify_state_locked(job)
+            return self._snapshot_locked(job)
+
     def shutdown(self) -> None:
         with self._lock:
             if self._closed:
@@ -232,26 +315,11 @@ class LiveJobRegistry:
             for job in self._jobs.values():
                 if job.cancellation is not None:
                     job.cancellation.cancel()
-                if job.status == "PENDING":
-                    if job.future is None or job.future.cancel():
-                        job.status = "FAILED"
-                        job.error = WebApplicationError(
-                            "LIVE_EXECUTION_CANCELLED",
-                            "The live execution was cancelled during shutdown.",
-                            status_code=503,
-                            stage="live_execution",
-                            retryable=True,
-                        )
-                        self._attach_job_diagnostic(
-                            job,
-                            job.error,
-                            original_error=job.error,
-                            failed_phase="live_execution_shutdown",
-                        )
-                        job.finished_at = self._clock()
-                        job.worker_settled = True
-                        self._notify_state_locked(job)
-                elif job.status == "RUNNING":
+                if job.status == "PENDING" and job.future is not None:
+                    # The executor may already have dequeued this job and be
+                    # waiting for this lock. Publish shutdown even if cancel fails.
+                    job.future.cancel()
+                if job.status in {"PENDING", "RUNNING"}:
                     job.status = "FAILED"
                     job.error = WebApplicationError(
                         "LIVE_EXECUTION_CANCELLED",
@@ -279,6 +347,10 @@ class LiveJobRegistry:
             job = self._jobs.get(job_id)
             if job is None or job.status != "PENDING":
                 return
+            # A delayed Timer must not let an expired queue entry start work.
+            if job.deadline is not None and job.deadline.expired():
+                self._mark_timeout(job_id)
+                return
             job.status = "RUNNING"
             job.started_at = self._clock()
             acceptance_run_id = job.acceptance_run_id
@@ -286,7 +358,6 @@ class LiveJobRegistry:
                 job.progress.set_queue_wait_ms(max(0.0, (job.started_at - job.created_at) * 1000.0))
             if not self._notify_state_locked(job):
                 self._finish(job_id, error=self._persistence_failure_error())
-                self._settle(job_id)
                 return
         try:
             if job is None or job.deadline is None or job.cancellation is None:
@@ -297,12 +368,16 @@ class LiveJobRegistry:
                     cancellation=job.cancellation,
                     policy=InvocationPolicy(
                         max_attempts=3,
-                        attempt_timeout_cap=self.timeout_seconds,
-                        operation_deadline_seconds=self.timeout_seconds,
+                        attempt_timeout_cap=job.timeout_seconds,
+                        operation_deadline_seconds=job.timeout_seconds,
                     ),
                     progress=job.progress,
                 ):
-                    result = work()
+                    token = _CURRENT_JOB_ID.set(job_id)
+                    try:
+                        result = work()
+                    finally:
+                        _CURRENT_JOB_ID.reset(token)
         except WebApplicationError as error:
             self._attach_job_diagnostic(
                 job,
@@ -343,8 +418,6 @@ class LiveJobRegistry:
             self._finish(job_id, error=mapped)
         else:
             self._finish(job_id, result=result)
-        finally:
-            self._settle(job_id)
 
     def _finish(
         self,
@@ -356,6 +429,9 @@ class LiveJobRegistry:
         with self._lock:
             job = self._jobs.get(job_id)
             if job is None or job.status != "RUNNING":
+                return
+            if job.deadline is not None and job.deadline.expired():
+                self._mark_timeout(job_id)
                 return
             if error is not None and error.failure_diagnostic is None:
                 self._attach_job_diagnostic(
@@ -408,20 +484,21 @@ class LiveJobRegistry:
                 provider_call_status=provider_call_status,
             )
 
-    def _settle(self, job_id: str) -> None:
+    def _mark_timeout(self, job_id: str, expected_future: Future[Any] | None = None) -> None:
         with self._lock:
             job = self._jobs.get(job_id)
-            if job is None:
+            if job is None or job.status in {"SUCCEEDED", "FAILED", "CANCELLED"}:
                 return
-            job.worker_settled = True
-
-    def _mark_timeout(self, job_id: str) -> None:
-        with self._lock:
-            job = self._jobs.get(job_id)
-            if job is None or job.status in {"SUCCEEDED", "FAILED"}:
+            # A cancelled timer can already be waiting on the lock while a
+            # later submission reuses this ID after TTL cleanup.
+            if expected_future is not None and job.future is not expected_future:
                 return
             if job.cancellation is not None:
                 job.cancellation.cancel()
+            if job.status == "PENDING" and job.future is not None:
+                job.future.cancel()
+            if job.timer is not None:
+                job.timer.cancel()
             progress = job.progress.freeze(timeout_source="LIVE_EXECUTION_BUDGET") if job.progress is not None else None
             job.status = "FAILED"
             job.error = WebApplicationError(
@@ -431,7 +508,7 @@ class LiveJobRegistry:
                 stage="live_execution",
                 retryable=True,
                 details={
-                    "timeout_seconds": self.timeout_seconds,
+                    "timeout_seconds": job.timeout_seconds,
                     **(progress.to_dict() if progress is not None else {}),
                 },
             )
@@ -457,7 +534,7 @@ class LiveJobRegistry:
         expired = [
             job_id
             for job_id, job in self._jobs.items()
-            if job.status in {"SUCCEEDED", "FAILED"}
+            if job.status in {"SUCCEEDED", "FAILED", "CANCELLED"}
             and job.worker_settled
             and job.finished_at is not None
             and now - job.finished_at >= self.ttl_seconds
@@ -482,6 +559,8 @@ class LiveJobRegistry:
             result=job.result,
             error=job.error,
             progress=job.progress.snapshot() if job.progress is not None else None,
+            request_id=job.request_id,
+            timeout_seconds=job.timeout_seconds,
         )
 
     def _notify_state_locked(self, job: _LiveJob) -> bool:

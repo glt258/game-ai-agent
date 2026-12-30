@@ -16,8 +16,8 @@ from ..schemas.character_proposals import (
     CharacterDraftProposalRecordDTO,
     CharacterDraftProposalSaveRequestDTO,
     CharacterDraftProposalSummaryDTO,
-    CharacterEditSuggestionJobRequestDTO,
     CharacterDraftProposalUpdateRequestDTO,
+    CharacterEditSuggestionJobRequestDTO,
 )
 from ..schemas.characters import (
     CharacterDraftProposalDTO,
@@ -29,21 +29,19 @@ from ..schemas.validation import (
     CharacterDraftProposalValidationRequestDTO,
     CharacterDraftProposalValidationResponseDTO,
 )
-from .character_validation import CharacterValidationApplication
 from .canon import CanonEntityNotFoundError, CanonReadApplication
 from .character_canon_updates import (
     CanonCharacterUpdateApplication,
     CanonCharacterUpdateResult,
     validate_character_canon_patch,
 )
-from .character_canon_updates import validate_character_canon_patch
 from .character_edit_suggestions import (
-    EDIT_FIELDS,
     EDIT_FIELD_PATHS,
+    EDIT_FIELDS,
     generate_existing_edit_suggestion,
     selected_character_values,
 )
-
+from .character_validation import CharacterValidationApplication
 
 _PROPOSAL_ONLY_FIELDS = frozenset(
     {"background", "relationship_ideas", "knowledge_scope", "social_role"}
@@ -64,6 +62,11 @@ class CharacterDraftProposalSaveService:
         self.validation_service = validation_service
         self.canon_service = canon_service
         self.canon_update_service = canon_update_service
+
+    def recent_concept_batches(self, brief: str) -> tuple[tuple[str, ...], ...]:
+        """Release the read transaction before contacting the provider."""
+        with PersistenceUnitOfWork(self.database_path) as unit:
+            return unit.character_draft_proposals.recent_concept_batches(brief)
 
     def list(self) -> CharacterDraftProposalListResponseDTO:
         with PersistenceUnitOfWork(self.database_path) as unit:
@@ -90,7 +93,7 @@ class CharacterDraftProposalSaveService:
     def open(self, proposal_id: str) -> CharacterDraftProposalRecordDTO:
         with PersistenceUnitOfWork(self.database_path) as unit:
             record = unit.character_draft_proposals.get(proposal_id)
-        return _record_dto(record)
+        return self._record_response(record)
 
     def create(
         self,
@@ -117,7 +120,7 @@ class CharacterDraftProposalSaveService:
                     review_state="REVIEW_REQUIRED",
                     canon_status="NOT_RUN",
                 )
-            return _record_dto(record)
+            return self._record_response(record)
 
         if payload.proposal.mode != "NEW_CHARACTER" or payload.generation is None:
             raise _invalid_edit_proposal(
@@ -132,14 +135,25 @@ class CharacterDraftProposalSaveService:
                 "canon_status": "NOT_RUN",
             }
         )
-        with PersistenceUnitOfWork(self.database_path) as unit:
-            record = unit.character_draft_proposals.create(
-                payload.generation.model_dump(mode="json"),
-                proposal.model_dump(mode="json"),
-                review_state=state,
-                canon_status="NOT_RUN",
+        request_id = payload.generation.request.request_id or ""
+        with PersistenceUnitOfWork(
+            self.database_path,
+            transaction_mode="IMMEDIATE",
+        ) as unit:
+            existing = unit.character_draft_proposals.find_by_generation_request(
+                request_id,
+                proposal.draft_id,
             )
-        return _record_dto(record)
+            if existing is not None:
+                record = existing
+            else:
+                record = unit.character_draft_proposals.create(
+                    payload.generation.model_dump(mode="json"),
+                    proposal.model_dump(mode="json"),
+                    review_state=state,
+                    canon_status="NOT_RUN",
+                )
+        return self._record_response(record)
 
     def update(
         self,
@@ -152,7 +166,10 @@ class CharacterDraftProposalSaveService:
             proposal = _prepare_edit_proposal(payload.proposal)
             # Revalidate names at the persistence boundary, including manual
             # candidate edits. Direct human profile editing is a separate path.
-            from character_intelligence.naming_design import NamingIntent, naming_candidate_diagnostics
+            from character_intelligence.naming_design import (
+                NamingIntent,
+                naming_candidate_diagnostics,
+            )
             for history in proposal.edit_context.ai_history if proposal.edit_context else []:
                 if history.naming_intent and history.field_decisions.get("name.display_name") != "REJECTED":
                     name = history.suggested_changes.get("name.display_name", "")
@@ -190,7 +207,7 @@ class CharacterDraftProposalSaveService:
                     review_state="REVIEW_REQUIRED",
                     canon_status="NOT_RUN",
                 )
-            return _record_dto(record)
+            return self._record_response(record)
 
         if payload.proposal.mode != "NEW_CHARACTER":
             raise _invalid_edit_proposal("Saved proposal mode cannot be changed.")
@@ -214,7 +231,7 @@ class CharacterDraftProposalSaveService:
                 review_state=state,
                 canon_status="NOT_RUN",
             )
-        return _record_dto(record)
+        return self._record_response(record)
 
     def generate_edit_suggestion(
         self,
@@ -339,9 +356,13 @@ class CharacterDraftProposalSaveService:
         self,
         proposal_id: str,
         confirmation: str,
+        *,
+        expected_revision: int | None = None,
     ) -> CharacterDraftProposalRecordDTO:
         with PersistenceUnitOfWork(self.database_path) as unit:
             existing = unit.character_draft_proposals.get(proposal_id)
+        if expected_revision is not None and existing.revision != expected_revision:
+            raise _publication_revision_conflict()
         if existing.proposal.get("mode", "NEW_CHARACTER") == "EXISTING_CHARACTER_EDIT":
             raise WebApplicationError(
                 "CANON_EDIT_REQUIRES_UPDATE_CONFIRMATION",
@@ -397,7 +418,41 @@ class CharacterDraftProposalSaveService:
                 review_state=review_state,
                 canon_status=canon_status,
             )
-        return _record_dto(record)
+        return self._record_response(record)
+
+    def create_new_canon(
+        self, proposal_id: str, expected_revision: int, confirmation: str, combat_reason: str | None = None,
+    ) -> CharacterDraftProposalRecordDTO:
+        """Validate the saved revision and publish only on explicit user confirmation."""
+        if confirmation != "CONFIRM_NEW_CHARACTER_CANON_CREATION":
+            raise WebApplicationError(
+                "CANON_CREATION_CONFIRMATION_REQUIRED", "请确认加入正式世界观。",
+                status_code=422, stage="canon_character_create", retryable=False,
+            )
+        writer = self.canon_update_service
+        if writer is None or not writer.write_enabled:
+            raise WebApplicationError(
+                "CANON_WRITE_DISABLED", "当前 Studio 实例未配置正式角色目录。",
+                status_code=503, stage="canon_character_create", retryable=False,
+            )
+        if writer.publication_id(proposal_id) is not None:
+            return self.open(proposal_id)
+
+        reviewed = self.validate(
+            proposal_id, "I_CONFIRM_PROPOSAL_REVIEW", expected_revision=expected_revision,
+        )
+        if reviewed.validation is None or reviewed.validation.draft is None:
+            return reviewed
+
+        # Hold the draft revision steady until the registry write finishes.
+        with PersistenceUnitOfWork(self.database_path, transaction_mode="IMMEDIATE") as unit:
+            current = unit.character_draft_proposals.get(proposal_id)
+            if current.revision != reviewed.revision or current.review_state != "VALIDATED":
+                raise _publication_revision_conflict()
+            character_id = writer.create_from_review(
+                proposal_id, current.revision, reviewed.validation.draft, reviewed.proposal, (combat_reason or '').strip() or None,
+            )
+        return reviewed.model_copy(update={"published_character_id": character_id})
 
     def update_existing_canon(
         self,
@@ -648,7 +703,7 @@ class CharacterDraftProposalSaveService:
                 canon_status=canon_status,
                 canon_source_update=source_changed,
             )
-        return _record_dto(updated)
+        return self._record_response(updated)
 
     def reject(self, proposal_id: str, expected_revision: int) -> CharacterDraftProposalRecordDTO:
         with PersistenceUnitOfWork(self.database_path) as unit:
@@ -662,7 +717,22 @@ class CharacterDraftProposalSaveService:
                     retryable=False,
                 )
             record = unit.character_draft_proposals.reject(proposal_id, expected_revision)
-        return _record_dto(record)
+        return self._record_response(record)
+
+    def _record_response(
+        self,
+        record: CharacterDraftProposalRecord,
+    ) -> CharacterDraftProposalRecordDTO:
+        with PersistenceUnitOfWork(self.database_path) as unit:
+            siblings = unit.character_draft_proposals.sibling_proposals_by_concept_id(
+                record.proposal_id
+            )
+        writer = self.canon_update_service
+        published_character_id = writer.publication_id(record.proposal_id) if writer is not None else None
+        return _record_dto(record).model_copy(update={
+            "sibling_proposals_by_concept_id": siblings,
+            "published_character_id": published_character_id,
+        })
 
     def _current_canon_detail(self, proposal: CharacterDraftProposalDTO):
         if self.canon_service is None or proposal.edit_context is None:
@@ -700,6 +770,13 @@ class CharacterDraftProposalSaveService:
                 stage="proposal_save",
                 retryable=False,
             )
+
+
+def _publication_revision_conflict() -> WebApplicationError:
+    return WebApplicationError(
+        "CHARACTER_PROPOSAL_CONFLICT", "草稿版本已变化，请重新打开后再加入正式世界观。",
+        status_code=409, stage="canon_character_create", retryable=False,
+    )
 
 
 def _ensure_same_draft(

@@ -18,18 +18,40 @@ from ctypes import wintypes
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Protocol
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 import httpx
 
+from agents.character_generation_policy import (
+    CHARACTER_GENERATION_MODES,
+    DEFAULT_CHARACTER_GENERATION_MODE,
+    character_generation_reasoning_plan,
+)
+from agents.character_generation_timeouts import (
+    CharacterGenerationTimeoutError,
+    GenerationTimeoutPolicy,
+    default_generation_timeout_policy,
+    generation_timeout_snapshot,
+    normalize_generation_timeout_policy,
+)
 from agents.errors import ModelConfigurationError
 from agents.model_factory import resolve_provider_route
 from agents.models import safe_provider_metadata
+from agents.provider_failover import (
+    DEFAULT_FAILOVER_MODE,
+    DEFAULT_FAILOVER_TRIGGERS,
+    ProviderCooldownRegistry,
+    failover_cost_notice,
+    normalize_failover_mode,
+    normalize_failover_triggers,
+    route_identity_key,
+)
 from agents.provider_profiles import (
     DEEPSEEK_OFFICIAL_MODEL_ID,
     DEEPSEEK_OFFICIAL_PROVIDER_ID,
     DEEPSEEK_STAGE_B_EXPERIMENT_OPERATION,
     DEEPSEEK_V4_PRO_MODEL_ID,
+    OPENCODE_GO_PROVIDER_ID,
     PROVIDER_PROFILES,
     SUPPORTED_PROVIDERS,
     ProviderRoute,
@@ -38,7 +60,7 @@ from agents.provider_profiles import (
 )
 from runtime_paths import resolve_app_data_directory
 
-SETTINGS_SCHEMA_VERSION = 2
+SETTINGS_SCHEMA_VERSION = 5
 SETTINGS_FILE_NAME = "llm-provider-settings.json"
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 MAX_CONNECTION_RESPONSE_BYTES = 64 * 1024
@@ -153,6 +175,30 @@ class WindowsDPAPISecretProtector:
                 kernel32.LocalFree(description)
 
 
+def _normalize_generation_mode(value: object) -> str:
+    if value is None:
+        return DEFAULT_CHARACTER_GENERATION_MODE
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in CHARACTER_GENERATION_MODES:
+            return normalized
+    raise LLMProviderSettingsError(
+        "LLM_GENERATION_MODE_INVALID",
+        "生成模式必须是快速模式、均衡模式或深度模式。",
+    )
+
+
+@dataclass(frozen=True)
+class StoredFallbackProviderSettings:
+    provider: str
+    model: str
+    base_url: str | None
+    encrypted_api_key: str | None = field(repr=False)
+    credential_origin: str | None = None
+    generation_mode: str = DEFAULT_CHARACTER_GENERATION_MODE
+    enabled: bool = False
+
+
 @dataclass(frozen=True)
 class StoredLLMProviderSettings:
     provider: str
@@ -160,6 +206,15 @@ class StoredLLMProviderSettings:
     base_url: str | None
     encrypted_api_key: str | None = field(repr=False)
     credential_origin: str | None = None
+    generation_mode: str = DEFAULT_CHARACTER_GENERATION_MODE
+    fallback: StoredFallbackProviderSettings | None = None
+    failover_mode: str = DEFAULT_FAILOVER_MODE
+    failover_triggers: Mapping[str, bool] = field(
+        default_factory=lambda: dict(DEFAULT_FAILOVER_TRIGGERS)
+    )
+    generation_timeout: GenerationTimeoutPolicy = field(
+        default_factory=default_generation_timeout_policy
+    )
 
 
 @dataclass(frozen=True)
@@ -167,12 +222,35 @@ class ResolvedLiveProviderConfiguration:
     route: ProviderRoute
     api_key: str = field(repr=False)
     source: str
+    generation_mode: str = DEFAULT_CHARACTER_GENERATION_MODE
+    fallback_route: ProviderRoute | None = None
+    fallback_api_key: str = field(default="", repr=False)
+    fallback_generation_mode: str = DEFAULT_CHARACTER_GENERATION_MODE
+    failover_mode: str = DEFAULT_FAILOVER_MODE
+    failover_triggers: Mapping[str, bool] = field(
+        default_factory=lambda: dict(DEFAULT_FAILOVER_TRIGGERS)
+    )
+    generation_timeout: GenerationTimeoutPolicy = field(
+        default_factory=default_generation_timeout_policy
+    )
+    config_fingerprint: str | None = None
+
+    @property
+    def has_fallback(self) -> bool:
+        return self.fallback_route is not None
 
     def __repr__(self) -> str:
         return (
             "ResolvedLiveProviderConfiguration("
             f"provider={self.route.provider_id!r}, model={self.route.model_id!r}, "
-            f"source={self.source!r}, api_key='<redacted>')"
+            f"source={self.source!r}, generation_mode={self.generation_mode!r}, "
+            f"fallback_provider="
+            f"{(self.fallback_route.provider_id if self.fallback_route else None)!r}, "
+            f"fallback_model="
+            f"{(self.fallback_route.model_id if self.fallback_route else None)!r}, "
+            f"failover_mode={self.failover_mode!r}, "
+            f"timeout_mode={self.generation_timeout.mode!r}, "
+            "api_key='<redacted>', fallback_api_key='<redacted>')"
         )
 
 
@@ -311,6 +389,38 @@ def _normalized_origin(base_url: str | None) -> str:
     return f"{scheme}://{host_part}:{effective_port}"
 
 
+def same_actual_route(first: ProviderRoute, second: ProviderRoute) -> bool:
+    """Reject primary/fallback pairs resolving to the same provider/model/API root."""
+
+    return (
+        first.provider_id == second.provider_id
+        and first.model_id == second.model_id
+        and same_provider_endpoint(first, second)
+    )
+
+
+def same_provider_endpoint(first: ProviderRoute, second: ProviderRoute) -> bool:
+    """Require the same provider and API root before sharing a key across stages."""
+
+    if first.provider_id != second.provider_id:
+        return False
+    if not first.base_url or not second.base_url:
+        # Only two implicit OpenAI routes use the very same SDK default.
+        return first.provider_id == "openai" and first.base_url == second.base_url
+    left, right = urlsplit(first.base_url), urlsplit(second.base_url)
+    if left.query or left.fragment or right.query or right.fragment:
+        return False
+    # Different IDNA versions can fold distinct Unicode hosts to one ASCII name.
+    # Never grant key reuse on the strength of that conversion alone.
+    if left.hostname != right.hostname and not (left.netloc.isascii() and right.netloc.isascii()):
+        return False
+    # The same origin can serve different tenants under case-sensitive paths.
+    return (
+        _normalized_origin(first.base_url) == _normalized_origin(second.base_url)
+        and left.path.rstrip("/") == right.path.rstrip("/")
+    )
+
+
 class LocalLLMProviderSettingsStore:
     """Persist non-secret settings beside an OS-protected credential blob."""
 
@@ -342,24 +452,94 @@ class LocalLLMProviderSettingsStore:
         base_url: str | None,
         api_key: str | None,
         clear_api_key: bool,
+        generation_mode: str | None = None,
+        fallback_enabled: bool | None = None,
+        fallback_provider: str | None = None,
+        fallback_model: str | None = None,
+        fallback_base_url: str | None = None,
+        fallback_api_key: str | None = None,
+        fallback_clear_api_key: bool | None = None,
+        fallback_generation_mode: str | None = None,
+        failover_mode: str | None = None,
+        failover_triggers: Mapping[str, bool] | None = None,
+        generation_timeout_mode: str | None = None,
+        generation_timeout_stage_seconds: Mapping[str, int | None] | None = None,
+        generation_timeout_total_seconds: int | None = None,
     ) -> StoredLLMProviderSettings:
         route = _validate_public_configuration(
             provider, model, base_url, source="user_settings"
         )
-        normalized_key = api_key.strip() if isinstance(api_key, str) else None
-        if normalized_key is not None and not normalized_key:
-            normalized_key = None
-        if normalized_key is not None and (len(normalized_key) > 8192 or "\x00" in normalized_key):
-            raise LLMProviderSettingsError(
-                "LLM_API_KEY_INVALID", "API Key 格式无效。"
-            )
+        normalized_key = self._normalize_secret(api_key, label="API Key")
         if clear_api_key and normalized_key is not None:
             raise LLMProviderSettingsError(
                 "LLM_API_KEY_UPDATE_INVALID", "不能同时提交新 Key 和清除操作。"
             )
+        requested_generation_mode = (
+            _normalize_generation_mode(generation_mode)
+            if generation_mode is not None
+            else None
+        )
+        try:
+            requested_failover_mode = (
+                normalize_failover_mode(failover_mode)
+                if failover_mode is not None
+                else None
+            )
+            requested_failover_triggers = (
+                normalize_failover_triggers(failover_triggers)
+                if failover_triggers is not None
+                else None
+            )
+        except ValueError as error:
+            raise LLMProviderSettingsError(
+                "LLM_FAILOVER_CONFIG_INVALID",
+                "故障切换配置无效；模式必须是 OFF / AUTO / CONFIRM，触发项必须是布尔值。",
+            ) from error
+        requested_fallback_generation_mode = (
+            _normalize_generation_mode(fallback_generation_mode)
+            if fallback_generation_mode is not None
+            else None
+        )
+        timeout_requested = any(
+            value is not None
+            for value in (
+                generation_timeout_mode,
+                generation_timeout_stage_seconds,
+                generation_timeout_total_seconds,
+            )
+        )
+        requested_generation_timeout: GenerationTimeoutPolicy | None = None
+        if timeout_requested:
+            try:
+                requested_generation_timeout = normalize_generation_timeout_policy(
+                    mode=(
+                        generation_timeout_mode
+                        or (
+                            "custom"
+                            if generation_timeout_total_seconds is not None
+                            else "default"
+                        )
+                    ),
+                    stage_seconds=generation_timeout_stage_seconds,
+                    total_seconds=generation_timeout_total_seconds,
+                )
+            except CharacterGenerationTimeoutError as error:
+                raise LLMProviderSettingsError(
+                    "LLM_GENERATION_TIMEOUT_INVALID",
+                    f"{error.message}（字段：{error.field}）",
+                ) from error
 
         with self._lock:
             existing = self._load_unlocked()
+            effective_generation_mode = (
+                requested_generation_mode
+                if requested_generation_mode is not None
+                else (
+                    existing.generation_mode
+                    if existing is not None
+                    else DEFAULT_CHARACTER_GENERATION_MODE
+                )
+            )
             credential_origin = _normalized_origin(route.base_url)
             if normalized_key is not None:
                 protected_payload = json.dumps(
@@ -399,21 +579,250 @@ class LocalLLMProviderSettingsStore:
                 encrypted_api_key = None
                 credential_origin = None
 
+            existing_fallback = existing.fallback if existing is not None else None
+            fallback_requested = any(
+                value is not None
+                for value in (
+                    fallback_enabled,
+                    fallback_provider,
+                    fallback_model,
+                    fallback_base_url,
+                    fallback_api_key,
+                    fallback_clear_api_key,
+                    fallback_generation_mode,
+                )
+            )
+            effective_fallback: StoredFallbackProviderSettings | None
+            if fallback_requested:
+                base = existing_fallback
+                fb_provider = (
+                    fallback_provider
+                    if fallback_provider is not None
+                    else (base.provider if base is not None else None)
+                )
+                fb_model = (
+                    fallback_model
+                    if fallback_model is not None
+                    else (base.model if base is not None else None)
+                )
+                if fallback_provider is not None or fallback_model is not None:
+                    fb_base_url = fallback_base_url
+                else:
+                    fb_base_url = (
+                        fallback_base_url
+                        if fallback_base_url is not None
+                        else (base.base_url if base is not None else None)
+                    )
+                fb_enabled = (
+                    fallback_enabled
+                    if fallback_enabled is not None
+                    else (base.enabled if base is not None else True)
+                )
+                fb_generation_mode = (
+                    requested_fallback_generation_mode
+                    if requested_fallback_generation_mode is not None
+                    else (
+                        base.generation_mode
+                        if base is not None
+                        else DEFAULT_CHARACTER_GENERATION_MODE
+                    )
+                )
+                if fb_enabled and (not fb_provider or not fb_model):
+                    raise LLMProviderSettingsError(
+                        "LLM_FALLBACK_CONFIGURATION_REQUIRED",
+                        "启用备用模型前必须填写备用服务商和备用模型 ID。",
+                    )
+                if fb_provider and fb_model:
+                    fb_route = _validate_public_configuration(
+                        fb_provider,
+                        fb_model,
+                        fb_base_url,
+                        source="user_settings",
+                    )
+                    if same_actual_route(route, fb_route):
+                        raise LLMProviderSettingsError(
+                            "LLM_FALLBACK_ROUTE_IDENTICAL",
+                            "主模型与备用模型不能解析到完全相同的实际路由；请更换模型或服务端点。",
+                        )
+                    normalized_fb_key = self._normalize_secret(
+                        fallback_api_key, label="备用模型 API Key"
+                    )
+                    clear_fb = bool(fallback_clear_api_key)
+                    if clear_fb and normalized_fb_key is not None:
+                        raise LLMProviderSettingsError(
+                            "LLM_API_KEY_UPDATE_INVALID",
+                            "不能同时提交备用模型的新 Key 和清除操作。",
+                        )
+                    fb_origin = _normalized_origin(fb_route.base_url)
+                    fb_encrypted, fb_origin_saved = self._resolve_saved_credential(
+                        existing=base,
+                        route=fb_route,
+                        origin=fb_origin,
+                        new_key=normalized_fb_key,
+                        clear=clear_fb,
+                        label="备用模型",
+                    )
+                    effective_fallback = StoredFallbackProviderSettings(
+                        provider=fb_route.provider_id,
+                        model=fb_route.model_id,
+                        base_url=(
+                            fb_base_url.strip()
+                            if isinstance(fb_base_url, str) and fb_base_url.strip()
+                            else None
+                        ),
+                        encrypted_api_key=fb_encrypted,
+                        credential_origin=fb_origin_saved,
+                        generation_mode=fb_generation_mode,
+                        enabled=fb_enabled,
+                    )
+                else:
+                    if fb_enabled:
+                        raise LLMProviderSettingsError(
+                            "LLM_FALLBACK_CONFIGURATION_REQUIRED",
+                            "启用备用模型前必须填写备用服务商和备用模型 ID。",
+                        )
+                    effective_fallback = None
+            else:
+                effective_fallback = existing_fallback
+
+            effective_failover_mode = (
+                requested_failover_mode
+                if requested_failover_mode is not None
+                else (
+                    existing.failover_mode
+                    if existing is not None
+                    else DEFAULT_FAILOVER_MODE
+                )
+            )
+            effective_triggers = (
+                requested_failover_triggers
+                if requested_failover_triggers is not None
+                else (
+                    dict(existing.failover_triggers)
+                    if existing is not None
+                    else dict(DEFAULT_FAILOVER_TRIGGERS)
+                )
+            )
+            if (
+                effective_failover_mode != DEFAULT_FAILOVER_MODE
+                and (effective_fallback is None or not effective_fallback.enabled)
+            ):
+                raise LLMProviderSettingsError(
+                    "LLM_FALLBACK_REQUIRED",
+                    "启用自动故障切换（AUTO / CONFIRM）前，请先启用并配置备用模型；OFF 模式不会切换。",
+                )
+            effective_generation_timeout = (
+                requested_generation_timeout
+                if requested_generation_timeout is not None
+                else (
+                    existing.generation_timeout
+                    if existing is not None
+                    else default_generation_timeout_policy()
+                )
+            )
+
             settings = StoredLLMProviderSettings(
                 provider=route.provider_id,
                 model=route.model_id,
                 base_url=(base_url.strip() if isinstance(base_url, str) and base_url.strip() else None),
                 encrypted_api_key=encrypted_api_key,
                 credential_origin=credential_origin,
+                generation_mode=effective_generation_mode,
+                fallback=effective_fallback,
+                failover_mode=effective_failover_mode,
+                failover_triggers=effective_triggers,
+                generation_timeout=effective_generation_timeout,
             )
             self._write_unlocked(settings)
             return settings
 
+    @staticmethod
+    def _normalize_secret(value: str | None, *, label: str) -> str | None:
+        normalized = value.strip() if isinstance(value, str) else None
+        if normalized is not None and not normalized:
+            normalized = None
+        if normalized is not None and (
+            len(normalized) > 8192 or "\x00" in normalized
+        ):
+            raise LLMProviderSettingsError(
+                "LLM_API_KEY_INVALID", f"{label}格式无效。"
+            )
+        return normalized
+
+    def _resolve_saved_credential(
+        self,
+        *,
+        existing: StoredFallbackProviderSettings | None,
+        route: ProviderRoute,
+        origin: str,
+        new_key: str | None,
+        clear: bool,
+        label: str,
+    ) -> tuple[str | None, str | None]:
+        if new_key is not None:
+            protected_payload = json.dumps(
+                {
+                    "provider": route.provider_id,
+                    "origin": origin,
+                    "api_key": new_key,
+                },
+                ensure_ascii=True,
+                separators=(",", ":"),
+            )
+            try:
+                return self.protector.protect(protected_payload), origin
+            except SecretProtectionError as error:
+                raise LLMProviderSettingsError(
+                    "LLM_SECRET_STORAGE_UNAVAILABLE",
+                    f"当前系统无法安全保存{label} API Key。",
+                    status_code=503,
+                ) from error
+        if clear:
+            return None, None
+        if (
+            existing is not None
+            and existing.provider == route.provider_id
+            and existing.encrypted_api_key is not None
+        ):
+            if existing.credential_origin != origin:
+                raise LLMProviderSettingsError(
+                    "LLM_CREDENTIAL_REAUTH_REQUIRED",
+                    f"{label}服务商或 API Origin 已变化，不能沿用已保存的 API Key。请为{label}重新输入 API Key 后保存。",
+                    status_code=409,
+                )
+            return existing.encrypted_api_key, existing.credential_origin
+        return None, None
+
     def decrypt_api_key(self, settings: StoredLLMProviderSettings) -> str | None:
-        if settings.encrypted_api_key is None or settings.credential_origin is None:
+        return self._decrypt_bound_credential(
+            encrypted=settings.encrypted_api_key,
+            origin=settings.credential_origin,
+            provider=settings.provider,
+            label="API Key",
+        )
+
+    def decrypt_fallback_api_key(
+        self, settings: StoredFallbackProviderSettings
+    ) -> str | None:
+        return self._decrypt_bound_credential(
+            encrypted=settings.encrypted_api_key,
+            origin=settings.credential_origin,
+            provider=settings.provider,
+            label="备用模型 API Key",
+        )
+
+    def _decrypt_bound_credential(
+        self,
+        *,
+        encrypted: str | None,
+        origin: str | None,
+        provider: str,
+        label: str,
+    ) -> str | None:
+        if encrypted is None or origin is None:
             return None
         try:
-            protected_payload = self.protector.unprotect(settings.encrypted_api_key)
+            protected_payload = self.protector.unprotect(encrypted)
         except SecretProtectionError as error:
             raise LLMProviderSettingsError(
                 "LLM_SECRET_STORAGE_UNREADABLE",
@@ -431,14 +840,14 @@ class LocalLLMProviderSettingsStore:
         if (
             not isinstance(payload, dict)
             or set(payload) != {"provider", "origin", "api_key"}
-            or payload.get("provider") != settings.provider
-            or payload.get("origin") != settings.credential_origin
+            or payload.get("provider") != provider
+            or payload.get("origin") != origin
             or not isinstance(payload.get("api_key"), str)
             or not payload["api_key"]
         ):
             raise LLMProviderSettingsError(
                 "LLM_CREDENTIAL_BINDING_INVALID",
-                "已保存的 API Key 无法验证目标绑定，请重新输入并保存。",
+                f"已保存的{label}无法验证目标绑定，请重新输入并保存。",
                 status_code=503,
             )
         return payload["api_key"]
@@ -455,16 +864,61 @@ class LocalLLMProviderSettingsStore:
         legacy_expected = {
             "schema_version", "provider", "model", "base_url", "api_key_ciphertext"
         }
-        current_expected = legacy_expected | {"credential_origin"}
+        version_2_expected = legacy_expected | {"credential_origin"}
+        version_3_expected = version_2_expected | {"generation_mode"}
+        version_4_expected = version_3_expected | {
+            "fallback",
+            "failover_mode",
+            "failover_triggers",
+        }
+        current_expected = version_4_expected | {"generation_timeout"}
         if not isinstance(raw, dict):
             raise LLMProviderSettingsError(
                 "LLM_SETTINGS_INVALID", "本地模型配置文件格式无效，请重新保存设置。", status_code=503
             )
         schema_version = raw.get("schema_version")
+        generation_mode = DEFAULT_CHARACTER_GENERATION_MODE
+        fallback: StoredFallbackProviderSettings | None = None
+        failover_mode = DEFAULT_FAILOVER_MODE
+        failover_triggers = dict(DEFAULT_FAILOVER_TRIGGERS)
+        generation_timeout = default_generation_timeout_policy()
         if schema_version == 1 and set(raw) == legacy_expected:
             credential_origin = None
-        elif schema_version == SETTINGS_SCHEMA_VERSION and set(raw) == current_expected:
+        elif schema_version == 2 and set(raw) == version_2_expected:
             credential_origin = raw.get("credential_origin")
+        elif schema_version == 3 and set(raw) == version_3_expected:
+            credential_origin = raw.get("credential_origin")
+            try:
+                generation_mode = _normalize_generation_mode(raw.get("generation_mode"))
+            except LLMProviderSettingsError as error:
+                raise LLMProviderSettingsError(
+                    "LLM_SETTINGS_INVALID",
+                    "本地模型配置文件格式无效，请重新保存设置。",
+                    status_code=503,
+                ) from error
+        elif schema_version in {4, SETTINGS_SCHEMA_VERSION} and set(raw) == (
+            version_4_expected if schema_version == 4 else current_expected
+        ):
+            credential_origin = raw.get("credential_origin")
+            try:
+                generation_mode = _normalize_generation_mode(raw.get("generation_mode"))
+                failover_mode = normalize_failover_mode(raw.get("failover_mode"))
+                failover_triggers = normalize_failover_triggers(
+                    raw.get("failover_triggers")
+                )
+                raw_fallback = raw.get("fallback")
+                if raw_fallback is not None:
+                    fallback = self._parse_stored_fallback(raw_fallback)
+                if schema_version == SETTINGS_SCHEMA_VERSION:
+                    generation_timeout = GenerationTimeoutPolicy.from_mapping(
+                        raw.get("generation_timeout")
+                    )
+            except (LLMProviderSettingsError, ValueError) as error:
+                raise LLMProviderSettingsError(
+                    "LLM_SETTINGS_INVALID",
+                    "本地模型配置文件格式无效，请重新保存设置。",
+                    status_code=503,
+                ) from error
         else:
             raise LLMProviderSettingsError(
                 "LLM_SETTINGS_INVALID", "本地模型配置文件格式无效，请重新保存设置。", status_code=503
@@ -486,13 +940,76 @@ class LocalLLMProviderSettingsStore:
         # that the saved route must be replaced. Live resolution validates the
         # route before obtaining or using its credential.
         return StoredLLMProviderSettings(
-            provider, model, base_url, encrypted, credential_origin
+            provider,
+            model,
+            base_url,
+            encrypted,
+            credential_origin,
+            generation_mode,
+            fallback,
+            failover_mode,
+            failover_triggers,
+            generation_timeout,
+        )
+
+    @staticmethod
+    def _parse_stored_fallback(raw: Any) -> StoredFallbackProviderSettings:
+        expected = {
+            "enabled",
+            "provider",
+            "model",
+            "base_url",
+            "api_key_ciphertext",
+            "credential_origin",
+            "generation_mode",
+        }
+        if not isinstance(raw, dict) or set(raw) != expected:
+            raise LLMProviderSettingsError(
+                "LLM_SETTINGS_INVALID", "本地模型配置文件格式无效，请重新保存设置。", status_code=503
+            )
+        enabled = raw.get("enabled")
+        provider = raw.get("provider")
+        model = raw.get("model")
+        base_url = raw.get("base_url")
+        encrypted = raw.get("api_key_ciphertext")
+        credential_origin = raw.get("credential_origin")
+        if (
+            not isinstance(enabled, bool)
+            or not isinstance(provider, str)
+            or not isinstance(model, str)
+            or (base_url is not None and not isinstance(base_url, str))
+            or (encrypted is not None and not isinstance(encrypted, str))
+            or (credential_origin is not None and not isinstance(credential_origin, str))
+        ):
+            raise LLMProviderSettingsError(
+                "LLM_SETTINGS_INVALID", "本地模型配置文件格式无效，请重新保存设置。", status_code=503
+            )
+        generation_mode = _normalize_generation_mode(raw.get("generation_mode"))
+        return StoredFallbackProviderSettings(
+            provider=provider,
+            model=model,
+            base_url=base_url,
+            encrypted_api_key=encrypted,
+            credential_origin=credential_origin,
+            generation_mode=generation_mode,
+            enabled=enabled,
         )
 
     def _write_unlocked(self, settings: StoredLLMProviderSettings) -> None:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self._secure_directory(self.path.parent)
+            fallback_document = None
+            if settings.fallback is not None:
+                fallback_document = {
+                    "enabled": settings.fallback.enabled,
+                    "provider": settings.fallback.provider,
+                    "model": settings.fallback.model,
+                    "base_url": settings.fallback.base_url,
+                    "api_key_ciphertext": settings.fallback.encrypted_api_key,
+                    "credential_origin": settings.fallback.credential_origin,
+                    "generation_mode": settings.fallback.generation_mode,
+                }
             document = {
                 "schema_version": SETTINGS_SCHEMA_VERSION,
                 "provider": settings.provider,
@@ -500,6 +1017,18 @@ class LocalLLMProviderSettingsStore:
                 "base_url": settings.base_url,
                 "api_key_ciphertext": settings.encrypted_api_key,
                 "credential_origin": settings.credential_origin,
+                "generation_mode": settings.generation_mode,
+                "fallback": fallback_document,
+                "failover_mode": settings.failover_mode,
+                "failover_triggers": dict(settings.failover_triggers),
+                "generation_timeout": {
+                    "mode": settings.generation_timeout.mode,
+                    "stage_seconds": {
+                        stage: settings.generation_timeout.stage_seconds[stage]
+                        for stage in settings.generation_timeout.stage_seconds
+                    },
+                    "total_seconds": settings.generation_timeout.total_seconds,
+                },
             }
             descriptor, temporary_name = tempfile.mkstemp(
                 prefix=".llm-provider-settings-", suffix=".tmp", dir=self.path.parent
@@ -532,16 +1061,19 @@ class LLMProviderSettingsService:
         *,
         environment: Mapping[str, str] | None = None,
         connection_tester: "ProviderConnectionTester | None" = None,
+        cooldown_registry: ProviderCooldownRegistry | None = None,
     ) -> None:
         self.store = store or LocalLLMProviderSettingsStore()
         self.environment = os.environ if environment is None else environment
         self.connection_tester = connection_tester or ProviderConnectionTester()
+        self.cooldown_registry = cooldown_registry or ProviderCooldownRegistry()
 
     def providers(self) -> list[dict[str, Any]]:
         labels = {
             "deepseek": "DeepSeek 官方 API",
             "openai": "OpenAI API",
             "openai_compatible": "OpenAI Compatible",
+            OPENCODE_GO_PROVIDER_ID: "OpenCode Go（接入 Claude / GPT / Grok 等）",
         }
         providers: list[dict[str, Any]] = []
         for provider in SUPPORTED_WEB_PROVIDERS:
@@ -560,6 +1092,11 @@ class LLMProviderSettingsService:
     def snapshot(self) -> dict[str, Any]:
         stored = self.store.load()
         if stored is not None:
+            generation_mode = stored.generation_mode
+            failover_mode = stored.failover_mode
+            triggers = dict(stored.failover_triggers)
+            timeout_fields = generation_timeout_snapshot(stored.generation_timeout)
+            fallback_fields = self._fallback_snapshot_fields(stored.fallback, None)
             try:
                 route = _validate_public_configuration(
                     stored.provider, stored.model, stored.base_url, source="user_settings"
@@ -567,6 +1104,7 @@ class LLMProviderSettingsService:
                 saved_key = self._saved_api_key_for_route(stored, route)
                 env_key = self._environment_key_for_route(route)
             except LLMProviderSettingsError as error:
+                fallback_fields = self._fallback_snapshot_fields(stored.fallback, None)
                 return self._snapshot(
                     source="user_settings",
                     status="invalid",
@@ -576,6 +1114,11 @@ class LLMProviderSettingsService:
                     credential_source="unavailable",
                     configured=False,
                     error_code=error.code,
+                    generation_mode=generation_mode,
+                    failover_mode=failover_mode,
+                    failover_triggers=triggers,
+                    fallback_fields=fallback_fields,
+                    timeout_fields=timeout_fields,
                 )
             key_source = "user_settings" if saved_key else ("environment" if env_key else "missing")
             credential_error = (
@@ -585,6 +1128,7 @@ class LLMProviderSettingsService:
                 and self._stored_credential_needs_reentry(stored, route)
                 else "LLM_API_KEY_MISSING"
             )
+            fallback_fields = self._fallback_snapshot_fields(stored.fallback, route)
             return self._snapshot(
                 source="user_settings",
                 status="ready" if saved_key or env_key else "missing_credentials",
@@ -594,6 +1138,23 @@ class LLMProviderSettingsService:
                 credential_source=key_source,
                 configured=bool(saved_key or env_key),
                 error_code=None if saved_key or env_key else credential_error,
+                generation_mode=generation_mode,
+                reasoning_modes=character_generation_reasoning_plan(
+                    route.profile,
+                    route.model_id,
+                    generation_mode,
+                    base_url=route.base_url,
+                ),
+                failover_mode=failover_mode,
+                failover_triggers=triggers,
+                fallback_fields=fallback_fields,
+                timeout_fields=timeout_fields,
+                primary_cooldown=self._cooldown_fields(route),
+                fallback_cooldown=(
+                    self._cooldown_fields_from_fallback(stored.fallback)
+                    if stored.fallback is not None and stored.fallback.enabled
+                    else None
+                ),
             )
 
         try:
@@ -632,6 +1193,16 @@ class LLMProviderSettingsService:
             credential_source="environment" if api_key else "missing",
             configured=bool(api_key),
             error_code=None if api_key else "LLM_API_KEY_MISSING",
+            reasoning_modes=character_generation_reasoning_plan(
+                route.profile,
+                route.model_id,
+                DEFAULT_CHARACTER_GENERATION_MODE,
+                base_url=route.base_url,
+            ),
+            timeout_fields=generation_timeout_snapshot(
+                default_generation_timeout_policy()
+            ),
+            primary_cooldown=self._cooldown_fields(route),
         )
 
     def resolve_for_live(
@@ -641,9 +1212,15 @@ class LLMProviderSettingsService:
     ) -> ResolvedLiveProviderConfiguration:
         """Resolve one operation route using its existing trusted source."""
 
-        if operation == "skill_generation":
-            return self._resolve_official_skill_generation()
         stored = self.store.load()
+        if operation == "skill_generation" and stored is None:
+            return self._resolve_official_skill_generation()
+        fallback_route: ProviderRoute | None = None
+        fallback_api_key = ""
+        fallback_generation_mode = DEFAULT_CHARACTER_GENERATION_MODE
+        failover_mode = DEFAULT_FAILOVER_MODE
+        failover_triggers = dict(DEFAULT_FAILOVER_TRIGGERS)
+        generation_timeout = default_generation_timeout_policy()
         if stored is not None:
             route = _validate_public_configuration(
                 stored.provider,
@@ -656,6 +1233,45 @@ class LLMProviderSettingsService:
             if not api_key:
                 api_key = self._environment_key_for_route(route)
             source = "user_settings"
+            generation_mode = (
+                stored.generation_mode
+                if operation == "character_generation"
+                else DEFAULT_CHARACTER_GENERATION_MODE
+            )
+            generation_timeout = (
+                stored.generation_timeout
+                if operation == "character_generation"
+                else default_generation_timeout_policy()
+            )
+            failover_triggers = dict(stored.failover_triggers)
+            if operation == "character_generation" and (
+                stored.fallback is not None and stored.fallback.enabled
+            ):
+                fallback = stored.fallback
+                fallback_route = _validate_public_configuration(
+                    fallback.provider,
+                    fallback.model,
+                    fallback.base_url,
+                    source="user_settings",
+                    operation=operation,
+                )
+                if same_actual_route(route, fallback_route):
+                    raise LLMProviderSettingsError(
+                        "LLM_FALLBACK_ROUTE_IDENTICAL",
+                        "主模型与备用模型不能解析到完全相同的实际路由；请更换模型或服务端点。",
+                        status_code=503,
+                    )
+                fallback_api_key = (
+                    self.store.decrypt_fallback_api_key(fallback) or ""
+                )
+                if not fallback_api_key:
+                    raise LLMProviderSettingsError(
+                        "LLM_API_KEY_MISSING",
+                        "备用模型没有可用的 API Key，请在模型/API 设置页面为备用模型配置。",
+                        status_code=503,
+                    )
+                fallback_generation_mode = fallback.generation_mode
+                failover_mode = stored.failover_mode
         else:
             try:
                 route = resolve_provider_route(
@@ -678,6 +1294,7 @@ class LLMProviderSettingsService:
                     status_code=503,
                 ) from error
             source = "environment"
+            generation_mode = DEFAULT_CHARACTER_GENERATION_MODE
         if not api_key:
             if stored is not None and self._stored_credential_needs_reentry(stored, route):
                 raise LLMProviderSettingsError(
@@ -690,7 +1307,134 @@ class LLMProviderSettingsService:
                 "当前服务商没有可用的 API Key，请在模型/API 设置页面配置。",
                 status_code=503,
             )
-        return ResolvedLiveProviderConfiguration(route=route, api_key=api_key, source=source)
+        return ResolvedLiveProviderConfiguration(
+            route=route,
+            api_key=api_key,
+            source=source,
+            generation_mode=generation_mode,
+            fallback_route=fallback_route,
+            fallback_api_key=fallback_api_key,
+            fallback_generation_mode=fallback_generation_mode,
+            failover_mode=failover_mode,
+            failover_triggers=failover_triggers,
+            generation_timeout=generation_timeout,
+        )
+
+    def _fallback_snapshot_fields(
+        self,
+        fallback: StoredFallbackProviderSettings | None,
+        primary_route: ProviderRoute | None,
+    ) -> dict[str, Any]:
+        fields: dict[str, Any] = {
+            "fallback_enabled": False,
+            "fallback_provider": None,
+            "fallback_model": None,
+            "fallback_base_url": None,
+            "fallback_api_key_configured": False,
+            "fallback_api_key_masked": None,
+            "fallback_credential_source": "missing",
+            "fallback_error_code": None,
+            "fallback_generation_mode": DEFAULT_CHARACTER_GENERATION_MODE,
+            "fallback_reasoning_modes": [],
+        }
+        if fallback is None:
+            return fields
+        fields["fallback_enabled"] = fallback.enabled
+        fields["fallback_provider"] = fallback.provider
+        fields["fallback_model"] = fallback.model
+        fields["fallback_base_url"] = fallback.base_url
+        fields["fallback_generation_mode"] = fallback.generation_mode
+        try:
+            route = _validate_public_configuration(
+                fallback.provider,
+                fallback.model,
+                fallback.base_url,
+                source="user_settings",
+            )
+            if primary_route is not None and same_actual_route(primary_route, route):
+                raise LLMProviderSettingsError(
+                    "LLM_FALLBACK_ROUTE_IDENTICAL",
+                    "主模型与备用模型不能解析到完全相同的实际路由；请更换模型或服务端点。",
+                )
+            configured = False
+            credential_source = "missing"
+            error_code: str | None = None
+            if (
+                fallback.provider == route.provider_id
+                and fallback.credential_origin == _normalized_origin(route.base_url)
+            ):
+                try:
+                    key = self.store.decrypt_fallback_api_key(fallback)
+                    configured = bool(key)
+                    credential_source = "user_settings" if key else "missing"
+                except LLMProviderSettingsError as error:
+                    credential_source = "unavailable"
+                    error_code = error.code
+            elif fallback.encrypted_api_key is not None:
+                credential_source = "unavailable"
+                error_code = "LLM_CREDENTIAL_REAUTH_REQUIRED"
+            else:
+                error_code = "LLM_API_KEY_MISSING"
+            if not configured and error_code is None:
+                error_code = "LLM_API_KEY_MISSING"
+            fields.update(
+                {
+                    "fallback_provider": route.provider_id,
+                    "fallback_model": route.model_id,
+                    "fallback_base_url": route.base_url,
+                    "fallback_api_key_configured": configured,
+                    "fallback_api_key_masked": "••••••••" if configured else None,
+                    "fallback_credential_source": credential_source,
+                    "fallback_error_code": error_code if fallback.enabled else None,
+                    "fallback_reasoning_modes": character_generation_reasoning_plan(
+                        route.profile,
+                        route.model_id,
+                        fallback.generation_mode,
+                        base_url=route.base_url,
+                    ),
+                }
+            )
+            return fields
+        except LLMProviderSettingsError as error:
+            fields["fallback_credential_source"] = "unavailable"
+            fields["fallback_error_code"] = error.code
+            return fields
+
+    def _cooldown_fields(self, route: ProviderRoute) -> dict[str, Any] | None:
+        snapshot = self.cooldown_registry.active(
+            route_identity_key(
+                provider=route.provider_id,
+                model=route.model_id,
+                base_url=route.base_url,
+            )
+        )
+        return self._cooldown_to_dict(snapshot)
+
+    def _cooldown_fields_from_fallback(
+        self, fallback: StoredFallbackProviderSettings | None
+    ) -> dict[str, Any] | None:
+        if fallback is None:
+            return None
+        try:
+            route = _validate_public_configuration(
+                fallback.provider,
+                fallback.model,
+                fallback.base_url,
+                source="user_settings",
+            )
+        except LLMProviderSettingsError:
+            return None
+        return self._cooldown_fields(route)
+
+    @staticmethod
+    def _cooldown_to_dict(snapshot: Any) -> dict[str, Any] | None:
+        if snapshot is None:
+            return None
+        return {
+            "trigger": snapshot.trigger,
+            "label": snapshot.reason,
+            "remaining_seconds": snapshot.remaining_seconds,
+        }
 
     def resolve_for_skill_generation_experiment(
         self,
@@ -794,6 +1538,19 @@ class LLMProviderSettingsService:
         base_url: str | None,
         api_key: str | None,
         clear_api_key: bool,
+        generation_mode: str | None = None,
+        fallback_enabled: bool | None = None,
+        fallback_provider: str | None = None,
+        fallback_model: str | None = None,
+        fallback_base_url: str | None = None,
+        fallback_api_key: str | None = None,
+        fallback_clear_api_key: bool | None = None,
+        fallback_generation_mode: str | None = None,
+        failover_mode: str | None = None,
+        failover_triggers: Mapping[str, bool] | None = None,
+        generation_timeout_mode: str | None = None,
+        generation_timeout_stage_seconds: Mapping[str, int | None] | None = None,
+        generation_timeout_total_seconds: int | None = None,
     ) -> dict[str, Any]:
         self.store.save(
             provider=provider,
@@ -801,7 +1558,59 @@ class LLMProviderSettingsService:
             base_url=base_url,
             api_key=api_key,
             clear_api_key=clear_api_key,
+            generation_mode=generation_mode,
+            fallback_enabled=fallback_enabled,
+            fallback_provider=fallback_provider,
+            fallback_model=fallback_model,
+            fallback_base_url=fallback_base_url,
+            fallback_api_key=fallback_api_key,
+            fallback_clear_api_key=fallback_clear_api_key,
+            fallback_generation_mode=fallback_generation_mode,
+            failover_mode=failover_mode,
+            failover_triggers=failover_triggers,
+            generation_timeout_mode=generation_timeout_mode,
+            generation_timeout_stage_seconds=generation_timeout_stage_seconds,
+            generation_timeout_total_seconds=generation_timeout_total_seconds,
         )
+        # A saved model/failover configuration change re-evaluates cooldowns.
+        self.cooldown_registry.clear()
+        return self.snapshot()
+
+    def reset_cooldown(self, *, route: str = "all") -> dict[str, Any]:
+        if route == "all":
+            self.cooldown_registry.clear()
+            return self.snapshot()
+        stored = self.store.load()
+        if stored is None:
+            return self.snapshot()
+        if route in {"primary", "fallback"}:
+            try:
+                routes = []
+                if route == "primary":
+                    routes.append(
+                        _validate_public_configuration(
+                            stored.provider, stored.model, stored.base_url, source="user_settings"
+                        )
+                    )
+                elif stored.fallback is not None:
+                    routes.append(
+                        _validate_public_configuration(
+                            stored.fallback.provider,
+                            stored.fallback.model,
+                            stored.fallback.base_url,
+                            source="user_settings",
+                        )
+                    )
+                for item in routes:
+                    self.cooldown_registry.clear(
+                        route_identity_key(
+                            provider=item.provider_id,
+                            model=item.model_id,
+                            base_url=item.base_url,
+                        )
+                    )
+            except LLMProviderSettingsError:
+                pass
         return self.snapshot()
 
     def test_connection(
@@ -811,6 +1620,7 @@ class LLMProviderSettingsService:
         model: str,
         base_url: str | None,
         api_key: str | None,
+        use_saved_fallback: bool = False,
     ) -> ConnectionTestResult:
         started = time.perf_counter()
         try:
@@ -827,11 +1637,26 @@ class LLMProviderSettingsService:
             requires_reentry = False
             try:
                 saved = self.store.load()
-                if saved is not None and saved.provider == route.provider_id:
-                    normalized_key = self._saved_api_key_for_route(saved, route) or ""
-                    requires_reentry = self._stored_credential_needs_reentry(saved, route)
-                if not normalized_key:
-                    normalized_key = self._environment_key_for_route(route)
+                if use_saved_fallback:
+                    fallback = saved.fallback if saved is not None else None
+                    if (
+                        fallback is not None
+                        and fallback.provider == route.provider_id
+                        and fallback.credential_origin == _normalized_origin(route.base_url)
+                    ):
+                        normalized_key = self.store.decrypt_fallback_api_key(fallback) or ""
+                    elif (
+                        fallback is not None
+                        and fallback.provider == route.provider_id
+                        and fallback.encrypted_api_key is not None
+                    ):
+                        requires_reentry = True
+                else:
+                    if saved is not None and saved.provider == route.provider_id:
+                        normalized_key = self._saved_api_key_for_route(saved, route) or ""
+                        requires_reentry = self._stored_credential_needs_reentry(saved, route)
+                    if not normalized_key:
+                        normalized_key = self._environment_key_for_route(route)
             except LLMProviderSettingsError as error:
                 return ConnectionTestResult(
                     "FAILED", error.code, error.message, route.provider_id, route.model_id,
@@ -972,7 +1797,29 @@ class LLMProviderSettingsService:
         credential_source: str,
         configured: bool,
         error_code: str | None,
+        generation_mode: str = DEFAULT_CHARACTER_GENERATION_MODE,
+        reasoning_modes: list[dict[str, Any]] | None = None,
+        failover_mode: str = DEFAULT_FAILOVER_MODE,
+        failover_triggers: Mapping[str, bool] | None = None,
+        fallback_fields: Mapping[str, Any] | None = None,
+        timeout_fields: Mapping[str, Any] | None = None,
+        primary_cooldown: Mapping[str, Any] | None = None,
+        fallback_cooldown: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
+        fallback = {
+            "fallback_enabled": False,
+            "fallback_provider": None,
+            "fallback_model": None,
+            "fallback_base_url": None,
+            "fallback_api_key_configured": False,
+            "fallback_api_key_masked": None,
+            "fallback_credential_source": "missing",
+            "fallback_error_code": None,
+            "fallback_generation_mode": DEFAULT_CHARACTER_GENERATION_MODE,
+            "fallback_reasoning_modes": [],
+        }
+        if fallback_fields:
+            fallback.update(dict(fallback_fields))
         return {
             "schema_version": "web-llm-provider-settings/0.1",
             "configuration_source": source,
@@ -985,6 +1832,21 @@ class LLMProviderSettingsService:
             "credential_source": credential_source,
             "error_code": error_code,
             "providers": self.providers(),
+            "generation_mode": generation_mode,
+            "reasoning_modes": list(reasoning_modes or []),
+            **fallback,
+            "failover_mode": failover_mode,
+            "failover_triggers": dict(
+                failover_triggers or DEFAULT_FAILOVER_TRIGGERS
+            ),
+            "failover_cost_notice": failover_cost_notice(),
+            **(
+                dict(timeout_fields)
+                if timeout_fields is not None
+                else generation_timeout_snapshot(default_generation_timeout_policy())
+            ),
+            "primary_cooldown": dict(primary_cooldown) if primary_cooldown else None,
+            "fallback_cooldown": dict(fallback_cooldown) if fallback_cooldown else None,
         }
 
 
@@ -1017,6 +1879,20 @@ class ProviderConnectionTester:
         if isinstance(extra_body, Mapping):
             payload.update(extra_body)
 
+        # WHY: some gateways refuse to route before they ever look at the
+        # credential, so a probe that omits the profile's routing headers would
+        # report a misleading model/request failure. These headers come from the
+        # trusted profile; the credential header stays owned by this method.
+        request_headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        for name, value in route.profile.default_headers.items():
+            if name.lower() == "authorization":
+                continue
+            request_headers[name] = value
+
         try:
             with httpx.Client(
                 timeout=httpx.Timeout(self.timeout_seconds, connect=min(4.0, self.timeout_seconds)),
@@ -1027,11 +1903,7 @@ class ProviderConnectionTester:
                 with client.stream(
                     "POST",
                     endpoint,
-                    headers={
-                        "Authorization": f"Bearer {api_key}",
-                        "Content-Type": "application/json",
-                        "Accept": "application/json",
-                    },
+                    headers=request_headers,
                     json=payload,
                 ) as response:
                     request_id = safe_provider_metadata(
@@ -1174,4 +2046,5 @@ __all__ = [
     "ResolvedLiveProviderConfiguration",
     "SUPPORTED_WEB_PROVIDERS",
     "WindowsDPAPISecretProtector",
+    "same_provider_endpoint",
 ]

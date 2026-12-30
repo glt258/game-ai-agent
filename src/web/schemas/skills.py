@@ -13,7 +13,7 @@ SkillMode = Literal["active", "passive", "reaction"]
 SkillSlot = Literal["primary", "secondary", "passive", "utility"]
 OutputLanguage = Literal["auto", "en", "zh-CN"]
 SkillExecutionMode = Literal["offline", "live"]
-SkillProviderName = Literal["deepseek", "opencode_go"]
+SkillProviderName = Literal["deepseek", "openai", "openai_compatible"]
 ArtifactCompatibility = Literal[
     "CURRENT_COMPATIBLE",
     "REEVALUATION_RECOMMENDED",
@@ -33,7 +33,7 @@ class SkillPlaygroundRequestDTO(WebModel):
     model: str = Field(default="web-offline-fixture", min_length=1, max_length=100)
     preset_id: str | None = Field(default=None, max_length=100)
     execution_mode: SkillExecutionMode = "offline"
-    provider: SkillProviderName = "opencode_go"
+    provider: SkillProviderName = "deepseek"
 
     @field_validator("brief")
     @classmethod

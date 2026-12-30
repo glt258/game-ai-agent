@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
-import copy
+import math
 from dataclasses import dataclass
 from datetime import date, datetime
+from pathlib import Path
 from typing import Any, Mapping
 
 from knowledge import KnowledgeResolver
@@ -12,6 +14,7 @@ from story import StoryRepository, load_story_repository
 
 from ..mappers.canon import to_canon_detail, to_canon_list
 from ..schemas.canon import CanonEntityDetailDTO, CanonEntityListDTO, CanonEntityType
+from .combat_world import resolve_skill_design
 
 CANON_ENTITY_TYPES: tuple[CanonEntityType, ...] = (
     "faction",
@@ -37,6 +40,33 @@ class _CanonRecord:
 
 def _text(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
+
+
+def _damage_parameter_slot(parameter_id: Any) -> str | None:
+    slots = {
+        "basic_attack_multiplier": "basic_attack",
+        "basic_attack_third_multiplier": "basic_attack",
+        "basic_attack_echo_trigger": "basic_attack",
+        "e_immediate_multiplier": "e",
+        "e_delayed_per_mark": "e",
+        "q_base_multiplier": "q",
+        "q_delayed_per_mark": "q",
+    }
+    return slots.get(parameter_id) if isinstance(parameter_id, str) else None
+
+
+def _confirmed_number(value: Any, parameter_id: Any) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise RuntimeError(
+            f"Finalized Canon damage value is invalid: {parameter_id!r}."
+        ) from error
+    if not math.isfinite(number) or number < 0:
+        raise RuntimeError(
+            f"Finalized Canon damage value is invalid: {parameter_id!r}."
+        )
+    return number
 
 
 class CanonReadApplication:
@@ -90,6 +120,85 @@ class CanonReadApplication:
             _record_fingerprint(record.data),
         )
 
+    def list_confirmed_skill_damage_values(
+        self,
+        *,
+        data_dir: Path | None = None,
+    ) -> list[dict[str, Any]]:
+        """Expose finalized skill multipliers from public Canon, never draft values."""
+
+        result: list[dict[str, Any]] = []
+        characters = (
+            KnowledgeResolver(data_dir=data_dir).characters
+            if data_dir is not None
+            else self.resolver.characters
+        )
+        for character_id, character in characters.items():
+            combat = character.get("combat")
+            if not isinstance(combat, Mapping):
+                continue
+            skillkit = combat.get("skillkit_v2")
+            if not isinstance(skillkit, Mapping) or skillkit.get("source_world") != "local_canon":
+                skillkit = {}
+            creative_design = combat.get("creative_design")
+            active = resolve_skill_design(skillkit, creative_design, combat.get("retired_skill_design_id"))
+            if active.kind == "LEGACY":
+                design = skillkit["authoring_design"]
+                snapshot = design.get("authoring_snapshot")
+                numeric = snapshot.get("numeric") if isinstance(snapshot, Mapping) else None
+                values = numeric.get("values") if isinstance(numeric, Mapping) else None
+                skills = skillkit.get("skills")
+                runtime_status = design.get("runtime_validation_status")
+            elif active.kind == "CREATIVE":
+                numeric = creative_design.get("numeric")
+                values = numeric.get("values") if isinstance(numeric, Mapping) else None
+                skills = creative_design.get("skills")
+                runtime_status = creative_design.get("runtime_status") or "NOT_VERIFIED"
+            else:
+                continue
+            if not isinstance(values, list):
+                continue
+
+            for item in values:
+                if not isinstance(item, Mapping) or item.get("unit") != "%ATK":
+                    continue
+                parameter_id = item.get("authoring_id")
+                slot = _damage_parameter_slot(parameter_id)
+                if slot is None:
+                    continue
+                skill = skills.get(slot) if isinstance(skills, Mapping) else None
+                if not isinstance(skill, Mapping):
+                    continue
+
+                level_values = item.get("level_values")
+                if not isinstance(level_values, list):
+                    level_values = []
+                parsed_levels = [
+                    _confirmed_number(value, parameter_id)
+                    for value in level_values
+                ]
+                value = _confirmed_number(item.get("value"), parameter_id)
+                name = character.get("name")
+                character_name = (
+                    _text(name.get("display_name"))
+                    if isinstance(name, Mapping)
+                    else character_id
+                )
+                result.append({
+                    "character_id": character_id,
+                    "character_name": character_name,
+                    "skill_slot": slot,
+                    "skill_name": _text(skill.get("name")),
+                    "parameter_id": parameter_id,
+                    "parameter_label": _text(item.get("label")) or parameter_id,
+                    "value": value,
+                    "level_values": parsed_levels,
+                    "unit": "%ATK",
+                    "design_status": active.status,
+                    "runtime_validation_status": runtime_status,
+                })
+        return result
+
     def replace_character_record(
         self,
         entity_id: str,
@@ -99,6 +208,15 @@ class CanonReadApplication:
 
         if entity_id not in self.resolver.characters:
             raise CanonEntityNotFoundError(entity_id)
+        self._store_character_record(entity_id, data)
+
+    def add_character_record(self, entity_id: str, data: Mapping[str, Any]) -> None:
+        """Make a newly published character available without restarting Studio."""
+        if entity_id in self._records or entity_id in self.resolver.characters:
+            raise ValueError("Canon entity ID already exists")
+        self._store_character_record(entity_id, data)
+
+    def _store_character_record(self, entity_id: str, data: Mapping[str, Any]) -> None:
         record_data = copy.deepcopy(dict(data))
         self.resolver.characters[entity_id] = record_data
         self._records[entity_id] = _CanonRecord(entity_id, "character", record_data)

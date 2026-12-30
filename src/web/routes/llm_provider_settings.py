@@ -12,6 +12,7 @@ from ..schemas.llm_provider_settings import (
     LLMProviderConnectionTestResponseDTO,
     LLMProviderSettingsResponseDTO,
     LLMProviderSettingsUpdateDTO,
+    LLMSettingsCooldownResetRequestDTO,
 )
 from ..services.llm_provider_settings import (
     LLMProviderSettingsError,
@@ -126,8 +127,42 @@ def save_llm_provider_settings(
                 else None
             ),
             clear_api_key=payload.clear_api_key,
+            generation_mode=payload.generation_mode,
+            fallback_enabled=payload.fallback_enabled,
+            fallback_provider=payload.fallback_provider,
+            fallback_model=payload.fallback_model,
+            fallback_base_url=payload.fallback_base_url,
+            fallback_api_key=(
+                payload.fallback_api_key.get_secret_value()
+                if payload.fallback_api_key is not None
+                else None
+            ),
+            fallback_clear_api_key=payload.fallback_clear_api_key,
+            fallback_generation_mode=payload.fallback_generation_mode,
+            failover_mode=payload.failover_mode,
+            failover_triggers=payload.failover_triggers,
+            generation_timeout_mode=payload.generation_timeout_mode,
+            generation_timeout_stage_seconds=payload.generation_timeout_stage_seconds,
+            generation_timeout_total_seconds=payload.generation_timeout_total_seconds,
         )
         return LLMProviderSettingsResponseDTO(**snapshot)
+    except LLMProviderSettingsError as error:
+        _raise_settings_error(error)
+
+
+@router.post(
+    "/llm/cooldown/reset",
+    response_model=LLMProviderSettingsResponseDTO,
+)
+def reset_llm_provider_cooldown(
+    payload: LLMSettingsCooldownResetRequestDTO,
+    request: Request,
+) -> LLMProviderSettingsResponseDTO:
+    _require_local_browser_request(request)
+    try:
+        return LLMProviderSettingsResponseDTO(
+            **_service(request).reset_cooldown(route=payload.route)
+        )
     except LLMProviderSettingsError as error:
         _raise_settings_error(error)
 
@@ -148,6 +183,7 @@ def test_llm_provider_connection(
         api_key=(
             payload.api_key.get_secret_value() if payload.api_key is not None else None
         ),
+        use_saved_fallback=payload.target == "fallback",
     )
     return LLMProviderConnectionTestResponseDTO(
         outcome=result.outcome,

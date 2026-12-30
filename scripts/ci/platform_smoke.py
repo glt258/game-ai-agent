@@ -14,12 +14,25 @@ from typing import Any
 
 from fastapi.testclient import TestClient
 
+from character_intelligence.character_draft import CharacterDraft
+from character_intelligence.character_skill_alignment import (
+    CharacterSkillAlignmentContext,
+    evaluate_character_skill_alignment,
+)
+from character_intelligence.character_skill_association import build_character_skill_association
+from character_intelligence.character_skill_projection import build_character_skill_design_context
+from character_intelligence.hybrid_ir.playground import run_playground_pipeline
+from character_intelligence.hybrid_ir.runner import FakeProvider
+from character_intelligence.planner import CharacterDesignPlan
+from character_intelligence.skill_artifact import (
+    build_skill_design_artifact_from_pipeline_result,
+    current_skill_artifact_versions,
+)
 from persistence import PersistenceUnitOfWork
 from runtime_paths import resolve_app_data_directory
 from web.app import create_app
-from web.schemas.character_skill import CharacterSkillDesignRequestDTO
-from web.services.character_skill_design import CharacterSkillDesignApplication
-from web.services.skill_playground import SkillPlaygroundApplication
+from web.schemas.characters import CharacterGenerationRequestDTO
+from web.services.character_generation_v2_production import CharacterGenerationApplication
 
 
 def _unified_cli_command() -> list[str]:
@@ -115,6 +128,38 @@ def _assert_runtime_path_contract() -> None:
         root.rmdir()
 
 
+def offline_support_association(generated: dict[str, Any]) -> dict[str, object]:
+    """Build a real session binding from the shared, offline support skill fixture."""
+    root = Path(__file__).resolve().parents[2]
+    fixtures = root / "tests" / "fixtures" / "hybrid_final_coverage_v2_goldens.json"
+    support = json.loads(fixtures.read_text(encoding="utf-8"))["character_alignment_support_v1"]
+    pipeline = run_playground_pipeline(
+        FakeProvider(support), "support", "active", "Protect allies",
+        model="offline-fixture", language="zh-CN", repo_root=root,
+    )
+    artifact = build_skill_design_artifact_from_pipeline_result(pipeline)
+    payload = CharacterGenerationRequestDTO.model_validate(generated["request"])
+    context = build_character_skill_design_context(
+        CharacterGenerationApplication.to_domain_request(payload),
+        CharacterDraft.from_mapping(generated["draft"]),
+        CharacterDesignPlan.from_mapping(generated["plan"]),
+    )
+    alignment = evaluate_character_skill_alignment(
+        CharacterSkillAlignmentContext(
+            character_context=context, skill_family="support", skill_mode="active",
+            candidate=artifact.canonical_artifact, skill_evaluation=artifact.original_evaluation,
+            artifact_digest=artifact.artifact_digest,
+            source_context_fingerprint=context.source_context_fingerprint,
+        )
+    )
+    association = build_character_skill_association(
+        artifact, context, alignment, slot="primary", family="support", mode="active",
+        display_summary="Protect allies",
+    )
+    compatibility = association.compatibility_for(current_skill_artifact_versions())
+    return {**association.to_mapping(), "artifact_compatibility": compatibility.status.value}
+
+
 def _save_payload(
     generated: dict[str, object], association: dict[str, object]
 ) -> dict[str, object]:
@@ -157,37 +202,7 @@ def main() -> int:
                 200,
                 "character generation",
             )
-            skill_request = CharacterSkillDesignRequestDTO.model_validate({
-                "character": {
-                    "request": generated["request"],
-                    "draft": generated["draft"],
-                    "plan": generated["plan"],
-                },
-                "skill": {
-                    "family": "support",
-                    "mode": "active",
-                    "brief": "Protect allies",
-                    "constraints": [],
-                    "preset_id": "character_support_skill_v1",
-                    "execution_mode": "offline",
-                },
-            })
-            # The retired single-skill API is no longer mounted. Build only the
-            # synthetic artifact used to exercise saved association persistence.
-            skill = CharacterSkillDesignApplication(
-                skill_playground=SkillPlaygroundApplication()
-            ).design(skill_request).model_dump(mode="json")
-            association = {
-                "association_id": f"session-skill:primary:{skill['artifact_digest']}",
-                "artifact": skill["artifact"],
-                "binding": skill["binding"],
-                "artifact_compatibility": skill["artifact_compatibility"],
-                "slot": "primary",
-                "order": 0,
-                "family": "support",
-                "mode": "active",
-                "display_summary": "Protect allies",
-            }
+            association = offline_support_association(generated)
             saved = _expect(
                 client.post("/api/saved-characters", json=_save_payload(generated, association)),
                 201,

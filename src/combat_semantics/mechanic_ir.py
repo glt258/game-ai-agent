@@ -148,8 +148,11 @@ def mechanic_operation_required_fields(operation: str) -> frozenset[str]:
     return MECHANIC_OPERATION_REQUIRED_FIELDS.get(operation, frozenset())
 
 MechanicEventType = Literal[
+    "combat_start",
     "skill_used",
     "direct_hit",
+    "second_cast",
+    "second_hit",
     "damage_settled",
     "resource_changed",
     "state_changed",
@@ -362,7 +365,7 @@ class MechanicEventV1(_StrictModel):
     @model_validator(mode="after")
     def validate_source_identity(self) -> "MechanicEventV1":
         requires_action = self.event_type in {
-            "skill_used", "direct_hit", "damage_settled", "support_switch"
+            "skill_used", "direct_hit", "damage_settled", "support_switch", "second_cast", "second_hit",
         }
         if requires_action and (
             not self.source.actor_id or not self.source.skill_slot
@@ -371,10 +374,14 @@ class MechanicEventV1(_StrictModel):
             raise ValueError("action events require actor, skill slot, and source_action_id")
         if self.source.skill_mode_id is not None and self.source.skill_slot is None:
             raise ValueError("mode-qualified events require a skill slot")
-        if self.event_type in {"direct_hit", "damage_settled"} and not self.source.target_id:
+        if self.event_type in {"second_cast", "second_hit"} and (
+            self.source.skill_slot != "e" or not self.source.cause_event_id or not self.source.skill_execution_id
+        ):
+            raise ValueError("E recast events require an explicit predecessor and skill execution ID")
+        if self.event_type in {"direct_hit", "damage_settled", "second_hit"} and not self.source.target_id:
             raise ValueError("hit and damage events require target_id")
         if self.damage_application is not None and self.event_type not in {
-            "skill_used", "direct_hit", "support_switch"
+            "skill_used", "direct_hit", "support_switch", "second_hit",
         }:
             raise ValueError("only a supported skill event can request a damage application")
         return self
@@ -915,6 +922,8 @@ class MechanicProgramV1(_StrictModel):
 
     schema_version: Literal["generic_mechanic_program_v1"] = "generic_mechanic_program_v1"
     dynamic_resource_scaling_version: Literal["dynamic_resource_scaling_v1"] | None = None
+    # No implicit second press. Omit the absent setting from legacy wire snapshots.
+    recast_window_ms: StrictInt | None = Field(default=None, ge=1, le=60_000, exclude_if=lambda value: value is None)
     owner_actor_id: Annotated[str, Field(min_length=1, max_length=100)]
     states: list[MechanicStateSpecV1] = Field(default_factory=list, max_length=MAX_MECHANIC_STATES)
     parameters: dict[MechanicKey, NumericParameter] = Field(default_factory=dict, max_length=MAX_MECHANIC_PARAMETERS)

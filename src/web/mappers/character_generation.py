@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from agents.canon_checker import CanonCheckReport, CanonCheckStatus
@@ -9,6 +10,11 @@ from agents.models import (
     ModelInvocationAudit,
     ModelUsage,
     summarize_model_usage,
+)
+from character_intelligence.taste_guard import (
+    DIRECTION_REVIEW_RULES,
+    direction_notes,
+    evaluate_concept_seed_set_taste,
 )
 
 from ..errors import WebApplicationError
@@ -24,6 +30,8 @@ from ..schemas.characters import (
     CharacterPlanDTO,
     CombatDTO,
     CombatRoleProfileDTO,
+    ConceptCandidateDTO,
+    ConceptSelectionDTO,
     ContractRecoveryDTO,
     GenerationAuditDTO,
     PipelineStepDTO,
@@ -61,7 +69,19 @@ def _usage(value: ModelUsage | None) -> ModelUsageDTO | None:
         input_tokens=value.input_tokens,
         output_tokens=value.output_tokens,
         total_tokens=value.total_tokens,
+        cached_input_tokens=value.cached_input_tokens,
+        cache_miss_input_tokens=value.cache_miss_input_tokens,
+        reasoning_tokens=value.reasoning_tokens,
+        visible_output_tokens=value.visible_output_tokens,
     )
+
+
+def _plain_json_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(key): _plain_json_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain_json_value(item) for item in value]
+    return value
 
 
 def to_model_invocation(value: ModelInvocationAudit) -> ModelInvocationDTO:
@@ -80,6 +100,9 @@ def to_model_invocation(value: ModelInvocationAudit) -> ModelInvocationDTO:
         provider_status_code=value.provider_status_code,
         provider_retryable=value.provider_retryable,
         provider_request_id=value.provider_request_id,
+        retry_after_seconds=value.retry_after_seconds,
+        suggested_wait_seconds=value.suggested_wait_seconds,
+        rate_limit_category=value.rate_limit_category,
         upstream_status=value.upstream_status,
         upstream_error_type=value.upstream_error_type,
         upstream_error_code=value.upstream_error_code,
@@ -90,6 +113,28 @@ def to_model_invocation(value: ModelInvocationAudit) -> ModelInvocationDTO:
         remaining_budget_at_start_ms=value.remaining_budget_at_start_ms,
         attempts_started=value.attempts_started,
         attempts_completed=value.attempts_completed,
+        effective_thinking_mode=value.effective_thinking_mode,
+        effective_reasoning_effort=value.effective_reasoning_effort,
+        effective_max_output_tokens=value.effective_max_output_tokens,
+        attempt_latency_ms=value.attempt_latency_ms,
+        retry_wait_ms=value.retry_wait_ms,
+        time_to_first_token_ms=value.time_to_first_token_ms,
+        provider_queue_ms=value.provider_queue_ms,
+        timeout_classification=value.timeout_classification,
+        retry_stop_reason=value.retry_stop_reason,
+        logical_stage=value.logical_stage,
+        route_role=value.route_role,
+        failover_trigger=value.failover_trigger,
+        failover_count=value.failover_count,
+        original_provider=value.original_provider,
+        original_model=value.original_model,
+        attempt_index=value.attempt_index,
+        resumed_from_checkpoint=value.resumed_from_checkpoint,
+        contract_diagnostics=(
+            _plain_json_value(value.contract_diagnostics)
+            if isinstance(value.contract_diagnostics, Mapping)
+            else None
+        ),
         attempts=[
             ModelAttemptDTO(
                 attempt_number=item.attempt_number,
@@ -107,6 +152,15 @@ def to_model_invocation(value: ModelInvocationAudit) -> ModelInvocationDTO:
                 remaining_budget_at_start_ms=item.remaining_budget_at_start_ms,
                 effective_attempt_timeout_ms=item.effective_attempt_timeout_ms,
                 retry_reason=item.retry_reason,
+                attempt_latency_ms=item.attempt_latency_ms,
+                retry_wait_ms=item.retry_wait_ms,
+                time_to_first_token_ms=item.time_to_first_token_ms,
+                provider_queue_ms=item.provider_queue_ms,
+                effective_thinking_mode=item.effective_thinking_mode,
+                effective_reasoning_effort=item.effective_reasoning_effort,
+                effective_max_output_tokens=item.effective_max_output_tokens,
+                timeout_classification=item.timeout_classification,
+                retry_stop_reason=item.retry_stop_reason,
             )
             for item in value.attempts
         ],
@@ -122,6 +176,10 @@ def to_usage_summary(values: tuple[ModelInvocationAudit, ...]) -> ModelUsageSumm
         known_output_tokens=summary.known_output_tokens,
         known_total_tokens=summary.known_total_tokens,
         complete=summary.complete,
+        cached_input_tokens=summary.cached_input_tokens,
+        cache_miss_input_tokens=summary.cache_miss_input_tokens,
+        reasoning_tokens=summary.reasoning_tokens,
+        visible_output_tokens=summary.visible_output_tokens,
     )
 
 
@@ -136,7 +194,14 @@ def _plan(value: Any) -> CharacterPlanDTO | None:
     intent_payload = dict(payload["parsed_intent"])
     # Keep the established public V1 plan DTO stable; V2's typed constraints
     # remain in the audit's raw plan projection and the generated draft.
-    intent_payload.pop("gender_requirement", None)
+    for v2_only_key in (
+        "gender_requirement",
+        "requested_sub_unit",
+        "playable",
+        "rarity_tier",
+        "legal_age_status",
+    ):
+        intent_payload.pop(v2_only_key, None)
     return CharacterPlanDTO(
         parsed_intent=CharacterIntentDTO.model_validate(intent_payload),
         combat_role_profile=payload["combat_role_profile"],
@@ -419,6 +484,21 @@ def _to_character_generation_response(
         "spec_id": workflow.spec_id if workflow is not None else None,
         "spec_digest": workflow.spec_digest if workflow is not None else None,
         "selected_concept_id": workflow.selected_concept_id if workflow is not None else None,
+        "resumed_from_stage": workflow.resumed_from_stage if workflow is not None else None,
+        **(
+            {
+                "failover": {
+                    "trigger": workflow.failover_trigger,
+                    "count": workflow.failover_count,
+                    "original_provider": workflow.original_provider,
+                    "original_model": workflow.original_model,
+                    "fallback_provider": workflow.fallback_provider,
+                    "fallback_model": workflow.fallback_model,
+                }
+            }
+            if workflow is not None and (workflow.failover_count or workflow.failover_trigger)
+            else {}
+        ),
         "call_accounting": (
             result.call_accounting.__dict__ if result.call_accounting is not None else {}
         ),
@@ -456,6 +536,8 @@ def to_character_generation_response(
     payload: CharacterGenerationRequestDTO,
     result: CharacterGenerationApplicationResult | CharacterGenerationProposalApplicationResult,
 ) -> CharacterGenerationResponseDTO | CharacterGenerationProposalResponseDTO:
+    if payload.request_id is None:
+        payload = payload.model_copy(update={"request_id": result.request.request_id})
     return _to_character_generation_response(payload, result)
 
 
@@ -537,16 +619,100 @@ def _to_character_generation_proposal_response(
     validators.extend(
         ValidatorResultDTO(
             name="proposal_field_review",
-            status="failed" if item.code.startswith("UNAUTHORIZED_") or item.code == "CANON_VALUE_MISMATCH" else "warning",
+            status=(
+                "failed"
+                if item.code.startswith("UNAUTHORIZED_")
+                or item.code in {"CANON_VALUE_MISMATCH", "META_GAME_TERMINOLOGY_LEAK"}
+                else "warning"
+            ),
             code=item.code,
-            severity="error" if item.code.startswith("UNAUTHORIZED_") or item.code == "CANON_VALUE_MISMATCH" else "warning",
-            blocking=item.code.startswith("UNAUTHORIZED_") or item.code == "CANON_VALUE_MISMATCH",
+            severity=(
+                "error"
+                if item.code.startswith("UNAUTHORIZED_")
+                or item.code in {"CANON_VALUE_MISMATCH", "META_GAME_TERMINOLOGY_LEAK"}
+                else "warning"
+            ),
+            blocking=(
+                item.code.startswith("UNAUTHORIZED_")
+                or item.code in {"CANON_VALUE_MISMATCH", "META_GAME_TERMINOLOGY_LEAK"}
+            ),
             field_path=item.field_path,
-            message=f"提案字段需要人工处理：{item.code}。",
+            message=(
+                "档案正文含戏外游戏系统术语，请改写为戏内职务或战术描述。"
+                if item.code == "META_GAME_TERMINOLOGY_LEAK"
+                else f"提案字段需要人工处理：{item.code}。"
+            ),
         )
         for item in proposal.field_issues
     )
     validators.extend(_naming_quality_validators(result))
+    # Deterministic re-projection only: the same pure function the workflow already
+    # used, so a human can see why a batch reads as one operating template or why
+    # a direction never left the job. No model call and no new authority.
+    concept_reports = evaluate_concept_seed_set_taste(
+        result.concept_candidates,
+        brief=payload.brief,
+    )
+    for concept_id, concept_report in concept_reports.items():
+        for finding in concept_report.findings:
+            if finding.rule_id not in DIRECTION_REVIEW_RULES:
+                continue
+            validators.append(ValidatorResultDTO(
+                name="concept_direction_review",
+                status="warning",
+                code=finding.rule_id,
+                severity="warning",
+                blocking=False,
+                field_path=finding.field_path,
+                message=f"{concept_id}：{finding.message}",
+            ))
+    for concept_id, rule_id, field_path, message, _evidence in direction_notes(
+        result.concept_candidates,
+        brief=payload.brief,
+    ):
+        validators.append(ValidatorResultDTO(
+            name="concept_direction_review",
+            status="warning",
+            code=rule_id,
+            severity="warning",
+            blocking=False,
+            field_path=field_path,
+            message=f"{concept_id}：{message}",
+        ))
+    taste_report = result.taste_guard_report
+    taste_findings = taste_report.get("findings", ()) if isinstance(taste_report, Mapping) else ()
+    if isinstance(taste_findings, (list, tuple)):
+        for item in taste_findings:
+            if not isinstance(item, Mapping):
+                continue
+            rule_id = item.get("rule_id")
+            field_path = item.get("field_path")
+            severity_value = item.get("severity")
+            message = item.get("message")
+            if not all(isinstance(value, str) for value in (rule_id, field_path, severity_value, message)):
+                continue
+            blocking = rule_id == "SLOP.META_GAME_TERMINOLOGY_LEAK"
+            validators.append(ValidatorResultDTO(
+                name="urban_taste_guard",
+                status="failed" if blocking else "warning",
+                code=rule_id,
+                severity="error" if blocking else "warning",
+                blocking=blocking,
+                field_path=field_path,
+                message=message,
+            ))
+    if result.semantic_intent_resolution is not None:
+        for code in result.semantic_intent_resolution.diagnostics:
+            validators.append(
+                ValidatorResultDTO(
+                    name="semantic_intent_resolution",
+                    status="warning",
+                    code=code,
+                    severity="warning",
+                    blocking=False,
+                    message=f"语义意图校验已过滤无效模型提取项：{code}。",
+                )
+            )
     plan = _plan(result.design_plan)
     audit = {
         "route": result.route.value,
@@ -557,17 +723,58 @@ def _to_character_generation_proposal_response(
         "planning_model_invocation_count": len(result.workflow_audit.planning_model_invocations),
         "spec_id": result.workflow_audit.spec_id,
         "spec_digest": result.workflow_audit.spec_digest,
+        "resumed_from_stage": result.workflow_audit.resumed_from_stage,
+        **(
+            {
+                "failover": {
+                    "trigger": result.workflow_audit.failover_trigger,
+                    "count": result.workflow_audit.failover_count,
+                    "original_provider": result.workflow_audit.original_provider,
+                    "original_model": result.workflow_audit.original_model,
+                    "fallback_provider": result.workflow_audit.fallback_provider,
+                    "fallback_model": result.workflow_audit.fallback_model,
+                }
+            }
+            if result.workflow_audit.failover_count
+            or result.workflow_audit.failover_trigger
+            else {}
+        ),
+        # Preserve Planner provenance separately from the editable draft name.
+        **({"naming_design": result.naming_design.to_dict()} if result.naming_design else {}),
         "call_accounting": result.call_accounting.__dict__,
         "canon_checker_run": False,
         "evaluation_run": False,
+        **(
+            {"semantic_intent_resolution": result.semantic_intent_resolution.to_dict()}
+            if result.semantic_intent_resolution is not None
+            else {}
+        ),
     }
     status = "rejected" if rejected else "review_required"
     return CharacterGenerationProposalResponseDTO(
         schema_version="web-character-generation-proposal/0.1",
         status=status,
-        request=payload,
+        request=payload.model_copy(update={"concept_batch_id": result.concept_batch_id}),
+        concept_batch_id=result.concept_batch_id,
         proposal=CharacterDraftProposalDTO.model_validate(proposal.to_dict()),
         plan=plan,
+        concept_candidates=[
+            ConceptCandidateDTO.model_validate({
+                **seed.to_dict(),
+                "status": (
+                    "SELECTED"
+                    if result.concept_selection is not None
+                    and seed.concept_id == result.concept_selection.selected_concept_id
+                    else "PROPOSED"
+                ),
+            })
+            for seed in result.concept_candidates
+        ],
+        concept_selection=(
+            ConceptSelectionDTO.model_validate(result.concept_selection.to_dict())
+            if result.concept_selection is not None
+            else None
+        ),
         validators=validators,
         model_invocations=[to_model_invocation(item) for item in result.model_invocations],
         usage_summary=to_usage_summary(result.model_invocations),

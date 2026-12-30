@@ -58,6 +58,7 @@ class _Runtime:
     effects: list[dict[str, Any]]
     damage_intents: dict[DamageApplicationKey, DamageIntentV1]
     event_history: list[MechanicEventV1]
+    recast_sources: dict[str, MechanicEventV1]
     actor_identities: Mapping[str, Mapping[str, str]]
     constellation_levels: Mapping[str, int]
     rule_triggers: dict[str, int]
@@ -103,7 +104,7 @@ def interpret_mechanic_program(
         item if isinstance(item, MechanicEventV1) else MechanicEventV1.model_validate(item)
         for item in events
     ]
-    if any(item.derived_depth != 0 or item.event_type == "scheduled" for item in normalized_events):
+    if any(item.derived_depth != 0 or item.event_type in {"scheduled", "combat_start"} for item in normalized_events):
         raise MechanicProgramExecutionError("MECHANIC_EXTERNAL_DERIVED_EVENT_FORBIDDEN")
     normalized_events.sort(key=lambda item: (item.at_ms, item.sequence, item.event_id))
     if len({item.event_id for item in normalized_events}) != len(normalized_events):
@@ -155,6 +156,7 @@ def interpret_mechanic_program(
         effects=[],
         damage_intents={},
         event_history=[],
+        recast_sources={},
         actor_identities=actor_identities or {},
         constellation_levels=constellation_levels or {},
         rule_triggers={},
@@ -189,6 +191,24 @@ def interpret_mechanic_program(
     pending: list[tuple[int, int, str, MechanicEventV1]] = []
     for event in normalized_events:
         heapq.heappush(pending, (event.at_ms, event.sequence, event.event_id, event))
+    if any(rule.event_type == "combat_start" for rule in effective_program.rules):
+        # A simulation is one battle. Initialize its owner once, before even
+        # sequence-zero actions, without adding an external action to the log.
+        start = MechanicEventV1(
+            event_id="runtime:combat_start",
+            event_type="combat_start",
+            at_ms=0,
+            source={
+                "actor_id": effective_program.owner_actor_id,
+                "skill_slot": "passive",
+                "source_action_id": "runtime:combat_start",
+            },
+            derived_depth=1,
+            provenance_status="simulator_accepted",
+        )
+        if any(event.event_id == start.event_id for event in normalized_events):
+            raise MechanicProgramExecutionError("MECHANIC_EVENT_ID_DUPLICATE")
+        heapq.heappush(pending, (0, -1, start.event_id, start))
 
     trace: list[dict[str, Any]] = []
     derived_count = 0
@@ -217,6 +237,24 @@ def interpret_mechanic_program(
             if derived_count > MAX_DERIVED_EVENTS:
                 raise MechanicProgramExecutionError("MECHANIC_DERIVED_EVENT_LIMIT")
         last_time_ms = at_ms
+        if (effective_program.recast_window_ms is not None and event.event_type == "direct_hit"
+                and event.source.skill_slot == "e" and event.source.actor_id == effective_program.owner_actor_id
+                and any(prior.event_type == "second_cast" and _same_execution(prior, event)
+                        for prior in runtime.event_history)):
+            # A new event ID cannot turn the projectile into a first-segment
+            # hit and earn a second resource gain, even before it lands.
+            trace.append(_event_trace(event, "REJECTED", reason_code="MECHANIC_RECAST_HIT_MISMATCH", rejected_operations=1))
+            continue
+        if event.event_type in {"second_cast", "second_hit"}:
+            # Team simulations feed the same event stream to each owner. Only
+            # the program owning this E can authorize its recast and effects.
+            if event.source.actor_id != effective_program.owner_actor_id:
+                trace.append(_event_trace(event, "IGNORED", reason_code="MECHANIC_RECAST_OTHER_ACTOR"))
+                continue
+            rejection = _recast_rejection_reason(runtime, event)
+            if rejection is not None:
+                trace.append(_event_trace(event, "REJECTED", reason_code=rejection, rejected_operations=1))
+                continue
         try:
             damage_action_id = _select_damage_action(
                 event, effective_program.owner_actor_id, damage_actions, fixed_damage_actions.values(),
@@ -280,6 +318,7 @@ def interpret_mechanic_program(
             pending_snapshot = list(pending)
             rule_effects_start = len(runtime.effects)
             operation_records: list[dict[str, Any]] = []
+            replayed_transaction = False
             try:
                 for operation in rule.operations:
                     before_operation = _snapshot_runtime(runtime)
@@ -293,6 +332,15 @@ def interpret_mechanic_program(
                         "schedules", "effects", "spend_receipts", "spend_outcomes"
                     ))
                     operation_records.append(record)
+                    # A receipt and its same-rule payoff commit together. A
+                    # replay must not run a trailing clear against a new mark.
+                    if (operation is rule.operations[0] and operation.operation == "resource_spend_receipt"
+                            and event.event_type == "skill_used" and event.source.skill_slot == "r"
+                            and record["status"] == "IDEMPOTENT_REPLAY"
+                            and any(op.dynamic_damage and op.dynamic_damage.receipt_ref == operation.receipt_ref
+                                    for op in rule.operations)):
+                        replayed_transaction = True
+                        break
             except _OperationFailure as error:
                 _restore_runtime(runtime, snapshot)
                 if error.spend_attempt_key is not None:
@@ -317,11 +365,11 @@ def interpret_mechanic_program(
                 })
                 continue
 
-            if operation_records and all(
+            if replayed_transaction or (operation_records and all(
                 record["status"] == "NOT_SELECTED"
                 or (record["status"] == "IDEMPOTENT_REPLAY" and "damage_intent_id" in record)
                 for record in operation_records
-            ):
+            )):
                 # Nonselected or replayed damage must not use a rule's trigger budget.
                 matching_rules.append({
                     "rule_id": rule.rule_id,
@@ -341,6 +389,12 @@ def interpret_mechanic_program(
                 "resource_changes": int(runtime.actor_resources != snapshot["actor_resources"]),
             })
 
+        # Event history includes observed inputs with rejected operations.
+        # Only settled presses may authorize a following press or hit.
+        if (effective_program.recast_window_ms is not None and event.event_type in {"skill_used", "second_cast"}
+                and event.source.actor_id == effective_program.owner_actor_id and event.source.skill_slot == "e"
+                and not any(rule["status"] == "REJECTED" for rule in matching_rules)):
+            runtime.recast_sources[event.event_id] = event
         runtime.event_history.append(event)
         trace.append(_event_trace(
             event,
@@ -358,7 +412,7 @@ def interpret_mechanic_program(
         "program_version": effective_program.schema_version,
         "status": (
             "NOT_RUN"
-            if not normalized_events
+            if not trace
             else "EXECUTABLE_WITH_GAPS"
             if effective_program.capability_gaps
             else "EXECUTED" if evidence["observable_operations"] or evidence["effects_emitted"] or evidence["resource_changes"] else "EXECUTED_NO_EFFECT"
@@ -411,6 +465,61 @@ def interpret_mechanic_program(
             "trace_records": MAX_TRACE_RECORDS,
         },
     }
+
+
+def _same_execution(first: MechanicEventV1, second: MechanicEventV1) -> bool:
+    """Legacy presses can identify an execution only by their action ID."""
+    left, right = first.source, second.source
+    if left.actor_id != right.actor_id or left.skill_slot != right.skill_slot:
+        return False
+    if left.skill_execution_id and right.skill_execution_id:
+        return left.skill_execution_id == right.skill_execution_id
+    return left.source_action_id == right.source_action_id
+
+
+def _recast_rejection_reason(runtime: _Runtime, event: MechanicEventV1) -> str | None:
+    """Validate an explicit press → recast → hit chain against accepted events only."""
+    window = runtime.program.recast_window_ms
+    if window is None:
+        return "MECHANIC_RECAST_UNAVAILABLE"
+    source = event.source
+    parent = runtime.recast_sources.get(source.cause_event_id or "")
+    is_cast = event.event_type == "second_cast"
+    if (parent is None or parent.event_type != ("skill_used" if is_cast else "second_cast")
+            or parent.source.actor_id != source.actor_id or parent.source.skill_slot != "e"
+            or parent.source.skill_mode_id != source.skill_mode_id):
+        return "MECHANIC_RECAST_SOURCE_MISMATCH"
+    if any(
+        prior.event_type == event.event_type and prior.source.cause_event_id == parent.event_id
+        for prior in runtime.event_history
+    ):
+        return "MECHANIC_RECAST_ALREADY_RESOLVED"
+
+    if is_cast:
+        # The window limits the press. A projectile can land after the window.
+        if not 0 < event.at_ms - parent.at_ms <= window:
+            return "MECHANIC_RECAST_OUTSIDE_WINDOW"
+        initial_execution = parent.source.skill_execution_id or parent.source.source_action_id
+        if source.source_action_id == parent.source.source_action_id or source.skill_execution_id == initial_execution:
+            return "MECHANIC_RECAST_EXECUTION_MISMATCH"
+        # A replay of the first press with a fresh event ID cannot reopen the
+        # window. A recast execution cannot be shared across two first presses.
+        before_parent = True
+        for prior in runtime.event_history:
+            if prior is parent:
+                before_parent = False
+                continue
+            if prior.source.actor_id != source.actor_id or prior.source.skill_slot != "e":
+                continue
+            if prior.event_type in {"skill_used", "second_cast", "direct_hit"} and _same_execution(prior, event):
+                return "MECHANIC_RECAST_EXECUTION_MISMATCH"
+            if before_parent and prior.event_type == "skill_used" and _same_execution(prior, parent):
+                return "MECHANIC_RECAST_ALREADY_RESOLVED"
+    elif (source.source_action_id != parent.source.source_action_id
+          or source.skill_execution_id != parent.source.skill_execution_id
+          or (parent.source.target_id is not None and parent.source.target_id != source.target_id)):
+        return "MECHANIC_RECAST_HIT_MISMATCH"
+    return None
 
 
 def _apply_constellation_modifiers(
@@ -560,6 +669,31 @@ def _apply_constellation_modifiers(
     return MechanicProgramV1.model_validate(data), applied
 
 
+def _has_live_target_mark(runtime: _Runtime, state_id: str) -> bool:
+    """Read current marks without selecting a target or mutating its state."""
+    # Timers were expired before rule selection. Match each remaining mark
+    # to its creation event in reverse order so a later invalidation wins,
+    # even when both events share a timestamp. Reapplication starts anew.
+    candidates = {}
+    for target_id, states in runtime.actor_states.items():
+        mark = states.get(state_id)
+        if target_id == runtime.program.owner_actor_id or not isinstance(mark, dict):
+            continue
+        source = mark.get("source")
+        if (mark.get("target_id") == target_id and isinstance(source, dict)
+                and source.get("actor_id") == runtime.program.owner_actor_id):
+            candidates[target_id] = source.get("event_id")
+    for prior in reversed(runtime.event_history):
+        if not candidates:
+            return False
+        target_id = prior.source.target_id
+        if prior.event_type == "target_invalidated":
+            candidates.pop(target_id, None)
+        elif candidates.get(target_id) == prior.event_id:
+            return True
+    return False
+
+
 def _evaluate_condition(
     condition: MechanicConditionV1,
     runtime: _Runtime,
@@ -623,7 +757,12 @@ def _evaluate_condition(
                 expected *= 1000
         return _compare(actual, condition.comparison or "eq", expected)
     if op == "state_exists":
-        return condition.state_id in _state_store(runtime, event, state_specs.get(condition.state_id or ""), condition.actor_scope)
+        spec = state_specs.get(condition.state_id or "")
+        if (condition.actor_scope == "any" and event.event_type == "skill_used" and event.source.skill_slot == "q"
+                and spec is not None and spec.owner_scope == "target"
+                and spec.state_type == "target_mark" and spec.lifecycle == "timed"):
+            return _has_live_target_mark(runtime, spec.state_id)
+        return condition.state_id in _state_store(runtime, event, spec, condition.actor_scope)
     if op == "identity_match":
         actor = _actor_for_scope(condition.actor_scope or "source", event, runtime.program.owner_actor_id)
         return runtime.actor_identities.get(actor or "", {}).get(condition.identity_key or "") == condition.expected_value
@@ -697,7 +836,7 @@ def _damage_action_scopes(rules: list[MechanicRuleV1]):
                 operation.operation == "emit_effect" and effect is not None
                 and effect.effect_type == "damage" and effect.unit in {"percent_atk", "flat"}
                 and rule.actor_scope == "owner"
-                and rule.event_type in {"skill_used", "direct_hit", "support_switch"}
+                and rule.event_type in {"skill_used", "direct_hit", "support_switch", "second_hit"}
             ):
                 continue
             expressions = [condition.expression for condition in rule.conditions]
@@ -954,6 +1093,13 @@ def _execute_operation(
         application = event.damage_application
         if application and application.expected_receipt_id not in (None, receipt.receipt_id):
             raise _OperationFailure("MECHANIC_SPEND_RECEIPT_ID_MISMATCH", operation_id)
+        # R's on-use payoff belongs to the committed execution, even when a
+        # second skill_used notification has a new event ID. Hit-based effects
+        # remain per event so separate applications can reuse the receipt.
+        on_use = binding.skill_slot == "r" and event.event_type == "skill_used"
+        dedupe_key = (binding.effect_id, receipt.receipt_id if on_use else event.event_id)
+        if on_use and dedupe_key in runtime.used_effects:
+            return {"operation_id": operation_id, "status": "IDEMPOTENT_REPLAY", "receipt_id": receipt.receipt_id}
         coefficient = _damage_numeric_source(runtime, binding.coefficient_parameter_id, event)
         base = (
             _damage_numeric_source(runtime, binding.base_parameter_id, event, target_id=binding.base_target_id)
@@ -985,7 +1131,6 @@ def _execute_operation(
             amount = compute_intent_multiplier(base, scaling)
         if len(runtime.effects) >= MAX_TRACE_RECORDS:
             raise _OperationFailure("MECHANIC_EFFECT_TRACE_LIMIT", operation_id)
-        dedupe_key = (binding.effect_id, event.event_id)
         if dedupe_key in runtime.used_effects:
             raise _OperationFailure("MECHANIC_DYNAMIC_DAMAGE_DUPLICATE", operation_id)
         runtime.used_effects.add(dedupe_key)

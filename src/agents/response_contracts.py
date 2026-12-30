@@ -15,14 +15,22 @@ from character_intelligence.character_edit_proposal_v1 import (
     CHARACTER_EDIT_PROPOSAL_V1,
     CharacterEditProposalV1,
 )
+from character_intelligence.combat_design_first_aesthetic import (
+    COMBAT_DESIGN_FIRST_AESTHETIC_V1,
+    CombatDesignFirstAestheticProposalV1,
+)
 from character_intelligence.combat_mechanic_exploration import (
     COMBAT_MECHANIC_DIRECTIONS,
     MechanicDirectionSet,
 )
 from character_intelligence.combat_skillkit_creative_ir import (
+    COMBAT_AUTHORING_CREATIVE_KIT_V1,
+    COMBAT_AUTHORING_CREATIVE_NUMERIC_V1,
     COMBAT_AUTHORING_NAME_IR_V1,
     COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2,
     COMBAT_AUTHORING_SKILL_INTENT_IR_V1,
+    CombatAuthoringCreativeKitV1,
+    CombatAuthoringCreativeNumericV1,
     COMBAT_SKILLKIT_AUTHORING_IR_V1,
     COMBAT_SKILLKIT_CONCEPT_IR_V1,
     COMBAT_SKILLKIT_CONCEPT_IR_V2,
@@ -31,6 +39,7 @@ from character_intelligence.combat_skillkit_creative_ir import (
     COMBAT_SKILLKIT_NUMERIC_IR_V2,
     COMBAT_SKILLKIT_SKILL_IR_V1,
     COMBAT_SKILLKIT_SKILL_IR_V2,
+    AuthoringConstellation,
     CombatAuthoringNameIRV1,
     CombatAuthoringNumericIRV1,
     CombatAuthoringNumericProposalIRV2,
@@ -59,6 +68,15 @@ from character_intelligence.combat_skillkit_staging import (
 )
 from character_intelligence.combat_skillkit_v2 import CombatSkillKitV2
 from character_intelligence.draft_proposal_v1 import CHARACTER_DRAFT_PROPOSAL_V1
+from character_intelligence.intent.semantic_resolution import SEMANTIC_INTENT_JSON_SCHEMA
+from story_generation.contracts import (
+    STORY_BLUEPRINT_V1,
+    STORY_CONCEPT_SEARCH_V1,
+    STORY_SCENE_SCRIPT_V1,
+    StoryBlueprintIRV1,
+    StoryConceptSearchIRV1,
+    StorySceneScriptIRV1,
+)
 
 
 @dataclass(frozen=True)
@@ -114,6 +132,7 @@ CHARACTER_CONCEPT_SEED_JSON_SCHEMA: Mapping[str, Any] = {
         "player_hook": {"type": "string", "minLength": 1},
         "relationship_axis": {"type": "string", "minLength": 1},
         "gameplay_fantasy": {"type": "string", "minLength": 1},
+        "bias_rule": {"type": "string", "minLength": 1},
         "visual_anchor": {"type": "string", "minLength": 1},
         "differentiation_basis": {
             "type": "array",
@@ -130,6 +149,7 @@ CHARACTER_CONCEPT_SEED_JSON_SCHEMA: Mapping[str, Any] = {
         "player_hook",
         "relationship_axis",
         "gameplay_fantasy",
+        "bias_rule",
         "visual_anchor",
         "differentiation_basis",
         "major_risk",
@@ -144,7 +164,15 @@ CHARACTER_CONCEPT_SEARCH_JSON_SCHEMA: Mapping[str, Any] = {
             "minItems": 3,
             "maxItems": 3,
             "items": CHARACTER_CONCEPT_SEED_JSON_SCHEMA,
-        }
+        },
+        "resolved_intent": {
+            "type": ["object", "null"],
+            **{
+                key: value
+                for key, value in SEMANTIC_INTENT_JSON_SCHEMA.items()
+                if key != "type"
+            },
+        },
     },
     "required": ["concepts"],
 }
@@ -762,13 +790,63 @@ HYBRID_SEMANTIC_IR_RESPONSE_CONTRACT = ResponseContract(
 )
 
 
+COMBAT_AUTHORING_CONSTELLATIONS_V1 = "combat_authoring_constellations_v1"
+
+
+def _authoring_constellations_schema() -> dict[str, Any]:
+    """Project the existing numeric wire format onto the six text-only slots."""
+
+    properties = AuthoringConstellation.model_json_schema()["properties"]
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["schema_version", "values", "constellations", "rotations"],
+        "properties": {
+            "schema_version": {"type": "string", "const": "combat_authoring_numeric_ir_v1"},
+            "values": {"type": "array", "items": {"type": "null"}, "maxItems": 0},
+            "rotations": {"type": "array", "items": {"type": "null"}, "maxItems": 0},
+            "constellations": {
+                "type": "array",
+                "minItems": 6,
+                "maxItems": 6,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["id", "name", "effect"],
+                    "properties": {
+                        key: properties[key] for key in ("id", "name", "effect")
+                    },
+                },
+            },
+        },
+    }
+
+
 def response_contract_for(response_format: str) -> ResponseContract:
+    if response_format == COMBAT_DESIGN_FIRST_AESTHETIC_V1:
+        return ResponseContract(
+            response_format, strict=True, json_schema=CombatDesignFirstAestheticProposalV1.model_json_schema(),
+        )
     if response_format == COMBAT_AUTHORING_NAME_IR_V1:
-        schema = CombatAuthoringNameIRV1.model_json_schema()
-        # Generation requests multiple ideas; parsing retains partial valid
-        # subsets and legacy one-candidate audits without fabricating fillers.
-        schema["$defs"]["CombatAuthoringNameItemV1"]["properties"]["candidates"]["minItems"] = 3
-        return ResponseContract(response_format, strict=True, json_schema=schema)
+        return ResponseContract(
+            response_format,
+            strict=True,
+            json_schema=CombatAuthoringNameIRV1.model_json_schema(),
+        )
+    if response_format == COMBAT_AUTHORING_CREATIVE_KIT_V1:
+        return ResponseContract(
+            response_format,
+            strict=True,
+            json_schema=CombatAuthoringCreativeKitV1.model_json_schema(),
+        )
+    if response_format == COMBAT_AUTHORING_CREATIVE_NUMERIC_V1:
+        return ResponseContract(
+            response_format,
+            strict=True,
+            json_schema=CombatAuthoringCreativeNumericV1.model_json_schema(),
+        )
+    if response_format == COMBAT_AUTHORING_CONSTELLATIONS_V1:
+        return ResponseContract(response_format, strict=True, json_schema=_authoring_constellations_schema())
     if response_format == "combat_authoring_numeric_ir_v1":
         return ResponseContract(response_format, strict=True, json_schema=CombatAuthoringNumericIRV1.model_json_schema())
     if response_format == COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2:
@@ -829,6 +907,24 @@ def response_contract_for(response_format: str) -> ResponseContract:
         return GROUNDED_RESPONSE_CONTRACT
     if response_format == "hybrid_semantic_ir":
         return HYBRID_SEMANTIC_IR_RESPONSE_CONTRACT
+    if response_format == STORY_CONCEPT_SEARCH_V1:
+        return ResponseContract(
+            STORY_CONCEPT_SEARCH_V1,
+            strict=True,
+            json_schema=StoryConceptSearchIRV1.model_json_schema(),
+        )
+    if response_format == STORY_BLUEPRINT_V1:
+        return ResponseContract(
+            STORY_BLUEPRINT_V1,
+            strict=True,
+            json_schema=StoryBlueprintIRV1.model_json_schema(),
+        )
+    if response_format == STORY_SCENE_SCRIPT_V1:
+        return ResponseContract(
+            STORY_SCENE_SCRIPT_V1,
+            strict=True,
+            json_schema=StorySceneScriptIRV1.model_json_schema(),
+        )
     return TEXT_RESPONSE_CONTRACT
 
 

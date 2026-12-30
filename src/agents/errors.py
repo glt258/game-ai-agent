@@ -4,6 +4,11 @@ from enum import Enum
 from typing import Any
 
 from .models import ActionTerminationDiagnostic, ModelInvocationAudit
+from .rate_limits import (
+    RateLimitCategory,
+    normalize_rate_limit_category,
+    parse_retry_after,
+)
 
 
 class AgentError(Exception):
@@ -67,9 +72,74 @@ class ModelTimeoutError(ModelError):
 class ModelOutputTruncatedError(ModelError):
     """Raised when a provider stops at the bounded output-token limit."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        response_format: str | None = None,
+        output_token_budget: int | None = None,
+        finish_reason: str | None = "length",
+        reasoning_tokens: int | None = None,
+        visible_output_tokens: int | None = None,
+        reasoning_dominant_truncation: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.response_format = response_format
+        self.output_token_budget = output_token_budget
+        self.finish_reason = finish_reason
+        self.reasoning_tokens = reasoning_tokens
+        self.visible_output_tokens = visible_output_tokens
+        self.reasoning_dominant_truncation = bool(reasoning_dominant_truncation)
+
+
+class ModelReasoningBudgetExhaustedError(ModelOutputTruncatedError):
+    """High-confidence case: output budget was entirely consumed by reasoning."""
+
+    reason_code = "REASONING_BUDGET_EXHAUSTED"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        response_format: str | None = None,
+        output_token_budget: int | None = None,
+        finish_reason: str | None = "length",
+        reasoning_tokens: int | None = None,
+        visible_output_tokens: int | None = 0,
+    ) -> None:
+        super().__init__(
+            message,
+            response_format=response_format,
+            output_token_budget=output_token_budget,
+            finish_reason=finish_reason,
+            reasoning_tokens=reasoning_tokens,
+            visible_output_tokens=visible_output_tokens,
+            reasoning_dominant_truncation=False,
+        )
+        self.reasoning_budget_exhausted = True
+
 
 class ModelRateLimitError(ModelError):
-    """Raised after bounded retries for provider rate limiting."""
+    """Raised after bounded retries or an unrecoverable provider rate limit."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        rate_limit_category: str | None = None,
+        retry_after_seconds: float | None = None,
+        suggested_wait_seconds: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.rate_limit_category = normalize_rate_limit_category(
+            rate_limit_category
+        ) or RateLimitCategory.UNKNOWN_RATE_LIMIT.value
+        self.retry_after_seconds = parse_retry_after(retry_after_seconds)
+        self.suggested_wait_seconds = (
+            parse_retry_after(suggested_wait_seconds)
+            if suggested_wait_seconds is not None
+            else self.retry_after_seconds
+        )
 
 
 class ModelProviderError(ModelError):
@@ -99,6 +169,8 @@ class ModelMalformedResponseError(ModelError):
         self.finalization_diagnostics = finalization_diagnostics
         self.action_termination_diagnostics = action_termination_diagnostics
         self.action_termination_reason = None
+        # A conflicting Stage B field may be named only through the contract allowlist.
+        self.stage_b_conflict_path: str | None = None
         supported_reason_codes = {
             "INVALID_JSON",
             "JSON_TRAILING_CONTENT",
@@ -159,3 +231,91 @@ class ModelCancelledError(ModelError):
 
 class ModelDeadlineExceededError(ModelError):
     """Raised when an invocation's absolute deadline is exhausted."""
+
+
+class CharacterGenerationCheckpointError(ValueError):
+    """Raised when a stored Character V2 stage checkpoint cannot be resumed."""
+
+    def __init__(self, reason_code: str, message: str) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+        self.message = message
+
+
+class ProviderFailoverFailedError(ModelProviderError):
+    """Primary and fallback both failed; never loops into another switch."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        trigger: str,
+        failed_stage: str,
+        primary_provider: str | None,
+        primary_model: str | None,
+        fallback_provider: str | None,
+        fallback_model: str | None,
+        primary_failure_code: str | None = None,
+        fallback_failure_code: str | None = None,
+        primary_invocations: tuple[Any, ...] = (),
+        fallback_invocations: tuple[Any, ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.trigger = trigger
+        self.failed_stage = failed_stage
+        self.primary_provider = primary_provider
+        self.primary_model = primary_model
+        self.fallback_provider = fallback_provider
+        self.fallback_model = fallback_model
+        self.primary_failure_code = primary_failure_code
+        self.fallback_failure_code = fallback_failure_code
+        self.primary_invocations = tuple(primary_invocations)
+        self.fallback_invocations = tuple(fallback_invocations)
+
+
+class ProviderFailoverConfirmationRequiredError(AgentError):
+    """CONFIRM mode stopped after a primary failure without calling fallback."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        trigger: str,
+        failed_stage: str,
+        primary_provider: str | None,
+        primary_model: str | None,
+        fallback_provider: str | None,
+        fallback_model: str | None,
+        primary_failure_code: str | None = None,
+        primary_invocations: tuple[Any, ...] = (),
+        checkpoint_stage: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.trigger = trigger
+        self.failed_stage = failed_stage
+        self.primary_provider = primary_provider
+        self.primary_model = primary_model
+        self.fallback_provider = fallback_provider
+        self.fallback_model = fallback_model
+        self.primary_failure_code = primary_failure_code
+        self.primary_invocations = tuple(primary_invocations)
+        self.checkpoint_stage = checkpoint_stage
+
+
+class ProviderCooldownActiveError(ModelProviderError):
+    """The selected primary route is temporarily cooling down."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider: str | None,
+        model: str | None,
+        trigger: str | None,
+        remaining_seconds: float,
+    ) -> None:
+        super().__init__(message)
+        self.provider = provider
+        self.model = model
+        self.trigger = trigger
+        self.remaining_seconds = max(0.0, float(remaining_seconds))

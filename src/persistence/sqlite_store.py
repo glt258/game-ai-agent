@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
 from typing import TYPE_CHECKING, Literal
+from weakref import WeakValueDictionary
 
 from runtime_paths import RuntimePathError, physical_file_identity
 
@@ -38,7 +39,19 @@ if TYPE_CHECKING:
 CURRENT_SCHEMA_VERSION = 11
 LEGACY_SCHEMA_VERSION = 1
 DEFAULT_BUSY_TIMEOUT_MS = 5_000
-_SCHEMA_INITIALIZATION_LOCK = RLock()
+_SCHEMA_LOCKS_GUARD = RLock()
+_SCHEMA_LOCKS: WeakValueDictionary[Path, RLock] = WeakValueDictionary()
+
+
+def _schema_lock(database: Path) -> RLock:
+    """Coordinate opens of one file without retaining locks for old databases."""
+    path = database.resolve()
+    with _SCHEMA_LOCKS_GUARD:
+        lock = _SCHEMA_LOCKS.get(path)
+        if lock is None:
+            lock = RLock()
+            _SCHEMA_LOCKS[path] = lock
+        return lock
 
 
 @dataclass(frozen=True)
@@ -325,6 +338,28 @@ _QUICK_SCHEMA_REQUIRED_TABLES = frozenset(
 )
 
 
+def has_proposal_batch_index(connection: sqlite3.Connection) -> bool:
+    """Check the optional v11 lookup projection without taking a writer lock."""
+
+    return connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' "
+        "AND tbl_name = 'character_draft_proposals' "
+        "AND name = 'character_draft_proposals_by_batch'"
+    ).fetchone() is not None
+
+
+def ensure_proposal_batch_index(connection: sqlite3.Connection) -> None:
+    """Extend proposal storage inside the caller's transaction, leaving old rows NULL."""
+
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(character_draft_proposals)")}
+    if "concept_batch_id" not in columns:
+        connection.execute("ALTER TABLE character_draft_proposals ADD COLUMN concept_batch_id TEXT")
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS character_draft_proposals_by_batch "
+        "ON character_draft_proposals (concept_batch_id, updated_at DESC, proposal_id)"
+    )
+
+
 class PersistenceUnitOfWork:
     """Own one configured SQLite connection and its transaction boundary."""
 
@@ -575,19 +610,20 @@ class PersistenceUnitOfWork:
                     "SELECT name FROM sqlite_master WHERE type = 'table'"
                 )
             }
-            return _QUICK_SCHEMA_REQUIRED_TABLES <= tables
+            # Protected v11 files must stay read-only on open. Their first proposal
+            # insert installs the projection under the normal watermark transaction.
+            return _QUICK_SCHEMA_REQUIRED_TABLES <= tables and (
+                self._watermark_path is not None or has_proposal_batch_index(self.connection)
+            )
         except (sqlite3.DatabaseError, TypeError, ValueError):
             return False
 
     def _ensure_schema(self) -> None:
-        """Validate normal opens read-only; lock only cold bootstraps and migrations."""
-
-        if self._schema_is_current():
-            self._validate_schema()
-            return
-        # SQLite's BEGIN IMMEDIATE remains the cross-process migration lock. This
-        # process-local lock prevents request threads from racing a cold bootstrap.
-        with _SCHEMA_INITIALIZATION_LOCK:
+        """Keep read-only validation and bootstrap in the same per-file critical section."""
+        # Unlocked probes can race bootstrap or each other's table_info reads
+        # with a zero busy timeout. BEGIN IMMEDIATE still gates cross-process
+        # migration. No Python lock is held for the caller's transaction.
+        with _schema_lock(self.database_path):
             if self._schema_is_current():
                 self._validate_schema()
                 return
@@ -727,6 +763,7 @@ class PersistenceUnitOfWork:
             """
             CREATE TABLE IF NOT EXISTS character_draft_proposals (
                 proposal_id TEXT PRIMARY KEY,
+                concept_batch_id TEXT,
                 generation_response_json TEXT NOT NULL,
                 proposal_payload_json TEXT NOT NULL,
                 validation_payload_json TEXT,
@@ -748,6 +785,7 @@ class PersistenceUnitOfWork:
                 ON character_draft_proposals (updated_at DESC, proposal_id)
             """
         )
+        ensure_proposal_batch_index(self.connection)
 
     def _create_live_acceptance_schema(self) -> None:
         statements = (

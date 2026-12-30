@@ -300,7 +300,8 @@ def _load_combat_design_catalog(
         raise CombatDesignCatalogError("combat design document must be a mapping")
 
     catalog = CombatDesignCatalog(document, source_kind=source_kind)
-    _validate_character_references(root, document)
+    for reference in _pending_studio_references(root, document):
+        catalog._add_record("character_combat_reference", reference)
     return catalog
 
 
@@ -481,13 +482,15 @@ def validate_combat_design_document(document: Mapping[str, Any]) -> None:
         )
 
 
-def _validate_character_references(root: Resource, document: Mapping[str, Any]) -> None:
-    """Keep the combat coverage index aligned with the actual character registries."""
+def _pending_studio_references(
+    root: Resource, document: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Validate coverage and project unindexed Studio publications without modifying Canon."""
 
     character_path = join_resource(root, "characters", "characters.yaml")
     protagonist_path = join_resource(root, "characters", "player_protagonist.yaml")
     if not character_path.is_file():
-        return
+        return []
 
     character_document = load_yaml(character_path)
     characters = character_document.get("characters", [])
@@ -507,12 +510,44 @@ def _validate_character_references(root: Resource, document: Mapping[str, Any]) 
         for reference in document["character_combat_references"]
         if isinstance(reference, Mapping)
     }
+    # Studio publishes character identity separately from combat review. Only generated
+    # IDs with publication provenance may lack a curated row, never ordinary Canon IDs.
+    pending = []
+    for character in characters:
+        if not isinstance(character, Mapping):
+            continue
+        character_id = character.get("id")
+        origin = character.get("studio_origin")
+        name = character.get("name")
+        if (
+            not isinstance(character_id, str)
+            or character_id in referenced_ids
+            or not re.fullmatch(r"char_studio_[0-9a-f]{24}", character_id)
+            or not isinstance(origin, Mapping)
+            or not origin.get("proposal_id")
+            or not isinstance(name, Mapping)
+            or not name.get("display_name")
+        ):
+            continue
+        pending.append({
+            "id": character_id,
+            "name": name["display_name"],
+            "coverage_status": "NO_APPROVED_SKILL_REFERENCE_FOUND",
+            "approval_status": "NOT_FOUND_IN_REVIEWED_SOURCES",
+            "approved_skill_ids": [],
+            "historical_experimental_skill_ids": [],
+            "experimental_actor_link": "NONE",
+            "unresolved_slots": list(_SKILL_SLOTS),
+            "character_source": "characters/characters.yaml",
+        })
+        referenced_ids.add(character_id)
     if referenced_ids != expected_ids:
         missing = sorted(expected_ids - referenced_ids)
         stale = sorted(referenced_ids - expected_ids)
         raise CombatDesignCatalogError(
             f"character coverage references drifted; missing={missing}, stale={stale}"
         )
+    return pending
 
 
 def _record_statuses(record: Mapping[str, Any]) -> set[str]:

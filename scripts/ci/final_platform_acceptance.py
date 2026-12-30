@@ -18,9 +18,10 @@ import urllib.request
 from pathlib import Path
 from typing import Any, TextIO
 
-from web.schemas.character_skill import CharacterSkillDesignRequestDTO
-from web.services.character_skill_design import CharacterSkillDesignApplication
-from web.services.skill_playground import SkillPlaygroundApplication
+if __name__ == "__main__" and not __package__:
+    from platform_smoke import offline_support_association
+else:
+    from scripts.ci.platform_smoke import offline_support_association
 
 STAGE_TIMEOUT = 120.0
 READY_TIMEOUTS = {"backend": 45.0, "frontend": 90.0}
@@ -295,37 +296,7 @@ def _persist_once(base_url: str) -> dict[str, Any]:
             "request_id": "w4_s5e_final_acceptance",
         },
     )
-    skill_request = CharacterSkillDesignRequestDTO.model_validate(
-        {
-            "character": {
-                "request": generated["request"],
-                "draft": generated["draft"],
-                "plan": generated["plan"],
-            },
-            "skill": {
-                "family": "support",
-                "mode": "active",
-                "brief": "Protect allies",
-                "constraints": [],
-                "preset_id": "character_support_skill_v1",
-                "execution_mode": "offline",
-            },
-        }
-    )
-    skill = CharacterSkillDesignApplication(
-        skill_playground=SkillPlaygroundApplication()
-    ).design(skill_request).model_dump(mode="json")
-    association = {
-        "association_id": f"session-skill:primary:{skill['artifact_digest']}",
-        "artifact": skill["artifact"],
-        "binding": skill["binding"],
-        "artifact_compatibility": skill["artifact_compatibility"],
-        "slot": "primary",
-        "order": 0,
-        "family": "support",
-        "mode": "active",
-        "display_summary": "Protect allies",
-    }
+    association = offline_support_association(generated)
     saved = _request_json(base_url, "POST", "/api/saved-characters", _save_payload(generated, association))["saved"]
     if not isinstance(saved, dict):
         raise RuntimeError("save response did not contain a saved character")

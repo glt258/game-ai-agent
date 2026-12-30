@@ -95,7 +95,7 @@ def main(argv: list[str] | None = None) -> int:
         "--minimal-transport-sanity",
         "--minimal-transport-sanity-probe",
         action="store_true",
-        help="run or plan the isolated tiny JSON OpenCode Go transport sanity probe",
+        help="plan the frozen OpenCode Go transport probe; its live provider route is retired",
     )
     parser.add_argument(
         "--full-input-tiny-output",

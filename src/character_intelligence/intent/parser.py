@@ -95,7 +95,7 @@ _PERSONALITY_PATTERNS = (
     (r"外向|开朗|热情|outgoing|extrovert(?:ed)?", "外向"),
     (r"内向|introvert(?:ed)?", "内向"),
     (r"冷静|沉着|calm", "冷静"),
-    (r"温柔|体贴|gentle|kind", "温柔"),
+    (r"温柔|温和|体贴|gentle|kind", "温柔"),
     (r"坚强|坚韧|strong-willed|resilient", "坚强"),
     (r"神秘|mysterious", "神秘"),
     (r"理性|理智|rational", "理性"),
@@ -137,6 +137,12 @@ _GENDER_NEGATION_PATTERNS = (
 )
 
 _GENDER_POSITIVE_PATTERNS = (
+    re.compile(
+        r"(?m)^\s*(?:[-*•]\s*)?(?:基础)?定位\s*[:：]\s*"
+        r"(?:(?!(?:非|不是|并非|不要|禁止|不得|避免|不能|不可|不应|不可以)"
+        r"(?:把|将|设定为|为|是)?(?:女性|男性)).)*?"
+        r"(?P<value>女性|男性)(?!向)(?=\s*(?:[，、,；;。！？!?\n]|$))"
+    ),
     re.compile(r"(?P<value>女性|男性)(?:可抽|可玩|游戏)?(?:角色|人物|主角)"),
     re.compile(
         r"(?:角色|人物|主角)(?:的)?性别\s*(?:(?:必须|应当|应该|要)\s*)?"
@@ -430,9 +436,17 @@ class DeterministicCharacterDesignIntentParser:
         target_audience = _first_match(text, _TARGET_PATTERNS) or "general"
         requested_affiliation_id = self._parse_requested_affiliation(text)
 
+        personality_text = re.sub(
+            r"(?:不要|避免|禁止|不希望|拒绝|不得|不能|勿|忌|避开|切忌|"
+            r"\bdo\s+not\b|\bdon't\b|\bavoid\b|\bnever\b)"
+            r"[^，。；;,.!?！？\n]*",
+            " ",
+            text,
+            flags=re.IGNORECASE,
+        )
         personality: list[str] = []
         for pattern, keyword in _PERSONALITY_PATTERNS:
-            if re.search(pattern, text, flags=re.IGNORECASE):
+            if re.search(pattern, personality_text, flags=re.IGNORECASE):
                 _append_once(personality, keyword)
 
         design_goals: list[str] = []

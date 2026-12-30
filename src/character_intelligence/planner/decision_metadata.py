@@ -487,6 +487,7 @@ class DecisionMetadataSet:
         *,
         source_invocation_id: str | None = None,
         selector_invocation_id: str | None = None,
+        allow_single_candidate: bool = False,
     ) -> "DecisionMetadataSet":
         """Overlay legacy selector resolution without changing seeds or selection.
 
@@ -508,7 +509,14 @@ class DecisionMetadataSet:
         if not all(isinstance(seed, CharacterConceptSeedV2) for seed in seeds):
             raise TypeError("seeds must contain CharacterConceptSeedV2 values")
         try:
-            valid_seeds = validate_concept_seed_set(seeds)
+            if allow_single_candidate and len(seeds) == 1:
+                valid_seeds = tuple(seeds)
+                if not all(isinstance(seed, CharacterConceptSeedV2) for seed in valid_seeds):
+                    raise TypeError("single candidate must be a CharacterConceptSeedV2")
+                if len({seed.concept_id for seed in valid_seeds}) != 1:
+                    raise ValueError("single candidate identity is invalid")
+            else:
+                valid_seeds = validate_concept_seed_set(seeds)
         except Exception as exc:
             raise DecisionMetadataError("selector lineage received invalid seeds") from exc
         candidate_ids = {seed.concept_id for seed in valid_seeds}
@@ -611,7 +619,7 @@ class CandidateLineage:
 
 @dataclass(frozen=True)
 class CharacterCandidateSet:
-    """The three Phase 4 seeds plus lineage retained for one request only."""
+    """One direct user selection or three Phase 4 seeds with request lineage."""
 
     candidates: tuple[object, ...]
     lineage: tuple[CandidateLineage, ...]
@@ -622,9 +630,9 @@ class CharacterCandidateSet:
 
         candidates = _sequence(self.candidates, "candidates")
         lineage = _sequence(self.lineage, "lineage")
-        if len(candidates) != 3:
+        if len(candidates) not in {1, 3}:
             raise DecisionMetadataError(
-                "CharacterCandidateSet must contain exactly three Phase 4 candidates"
+                "CharacterCandidateSet must contain one explicit selection or three Phase 4 candidates"
             )
         if not all(isinstance(item, CharacterConceptSeedV2) for item in candidates):
             raise TypeError("candidates must contain CharacterConceptSeedV2 values")
@@ -1003,9 +1011,9 @@ class CharacterResolutionResult:
             raise TypeError("lineage must contain CandidateLineage values")
         candidate_lineage = tuple(candidate_lineage)
         lineage_ids = tuple(item.candidate_id for item in candidate_lineage)
-        if len(lineage_ids) != 3 or len(lineage_ids) != len(set(lineage_ids)):
+        if len(lineage_ids) not in {1, 3} or len(lineage_ids) != len(set(lineage_ids)):
             raise DecisionMetadataError(
-                "resolution result must preserve exactly three unique candidate lineage entries"
+                "resolution result must preserve one selected candidate or three unique candidate lineage entries"
             )
 
         if self.action is ResolutionAction.REQUEST_MORE:
@@ -1258,6 +1266,8 @@ def build_resolution_input_from_search_and_selection(
     search_result: object,
     selection_result: object,
     decision_metadata: DecisionMetadataSet,
+    *,
+    allow_single_candidate: bool = False,
 ) -> CharacterResolutionInput:
     """Build resolution input before Planner without fabricating a Phase 4 result.
 
@@ -1280,13 +1290,14 @@ def build_resolution_input_from_search_and_selection(
     selection = selection_result.selection
     search_seeds = tuple(search_result.seeds)
     selected_seeds = tuple(selection_result.seeds)
-    if len(search_seeds) != 3 or len(selected_seeds) != 3:
-        raise DecisionMetadataError("Phase 4 resolution input requires exactly three seeds")
+    allowed_lengths = {1, 3} if allow_single_candidate else {3}
+    if len(search_seeds) not in allowed_lengths or len(selected_seeds) not in allowed_lengths:
+        raise DecisionMetadataError("resolution input requires one selected seed or three search seeds")
     search_by_id = {seed.concept_id: seed for seed in search_seeds}
     selected_by_id = {seed.concept_id: seed for seed in selected_seeds}
     if (
-        len(search_by_id) != 3
-        or len(selected_by_id) != 3
+        len(search_by_id) != len(selected_by_id)
+        or len(search_by_id) not in allowed_lengths
         or set(search_by_id) != set(selected_by_id)
     ):
         raise DecisionMetadataError("Phase 4 search and selection candidates diverged")

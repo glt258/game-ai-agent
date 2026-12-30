@@ -27,8 +27,9 @@ class SavedCharacterRevisionDTO(WebModel):
 
 class SavedCharacterSummaryDTO(WebModel):
     character_id: str
-    display_name: str
+    display_name: str | None
     current_revision_id: str
+    revision_count: int
     revision_kind: Literal["GENERATED", "EDITED"]
     created_at: str
     updated_at: str

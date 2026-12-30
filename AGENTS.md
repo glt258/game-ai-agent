@@ -1,5 +1,11 @@
 # Agent Development Rules
 
+## Optional AOCI Source Navigation
+
+AOCI, when already available, is an optional source-navigation aid. Its MCP availability, index state, review queue, cursor transfer, Attestation, and Maintain status never gate source access, implementation, tests, builds, or delivery. If AOCI is unavailable or stale, use direct source search and project test tools.
+
+The repository-local Engineering Preflight and Postflight operate on knowledge/project_graph.yaml. They are independent project tools, not AOCI; their existing tests and CI checks remain.
+
 Before modifying architecture-sensitive code, run the repository-local Engineering Preflight and capture the task baseline:
 
 ```powershell
@@ -31,3 +37,20 @@ Preflight + Capture Baseline → Inspect → Implementation → Targeted Tests �
 ```
 
 Postflight only detects and reports possible knowledge drift. It never updates the graph, writes an ADR, resolves a limitation, or changes lifecycle status automatically.
+
+## Project LLM Wiki
+
+Before substantial work:
+
+- Read `wiki/index.md`, `wiki/00-overview.md`, and `wiki/roadmap/current.md`.
+- Load only the relevant architecture, decision, constraint, experiment, failure, or finding pages.
+
+After substantial work, update the Wiki only when durable project knowledge changed.
+
+Persist architecture, decisions and rationale, hard constraints, reproducible experiment results, important failures, durable findings, and roadmap blockers.
+
+Never create Wiki pages for conversations, Codex threads, sessions, daily chat summaries, raw transcripts, or command logs.
+
+The repository is authoritative. If source code, tracked docs, tests, configs, or experiment artifacts conflict with stale Wiki text, update the Wiki.
+
+Use the LLM Wiki CLI only for installation, initialization, lint/maintenance, and inspection. The Codex Desktop App remains the daily operating surface.

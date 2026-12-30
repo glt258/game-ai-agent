@@ -5,10 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
+import sys
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock, RLock
 from typing import Iterator, Mapping
@@ -18,6 +20,11 @@ from runtime_paths import RuntimePathError, fingerprint_path, physical_file_iden
 
 WATERMARK_VERSION = 1
 _WATERMARK_PURPOSES = {"ACTIVE", "ISOLATED_TEST", "RECOVERY_BASELINE"}
+# Keep every backup from the last 24h, then the newest per earlier UTC day,
+# plus the oldest managed backup as the baseline archive. See
+# prune_immutable_online_backups for the complete contract.
+BACKUP_RETENTION_WINDOW = timedelta(hours=24)
+_MANAGED_BACKUP_PATTERN = re.compile(r"^studio-(\d{8}T\d{6}Z)-[0-9a-f]{32}\.sqlite3$")
 _LOCAL_LOCKS: dict[str, RLock] = {}
 _LOCAL_LOCKS_GUARD = Lock()
 
@@ -48,6 +55,15 @@ class OnlineBackupResult:
     database_path: Path
     file_sha256: str
     state: SQLiteDatabaseState
+
+
+@dataclass(frozen=True)
+class BackupRetentionResult:
+    """Files kept, deleted, and failed while pruning one backup directory."""
+
+    kept: tuple[str, ...]
+    deleted: tuple[str, ...]
+    errors: tuple[str, ...]
 
 
 def _quote_identifier(value: str) -> str:
@@ -289,7 +305,7 @@ def create_immutable_online_backup(
     source_database_path: str | Path,
     backup_directory: str | Path,
 ) -> tuple[OnlineBackupResult, Path]:
-    """Create a timestamped immutable backup and an exclusive verification manifest."""
+    """Create a timestamped immutable backup, manifest, and prune older managed backups."""
 
     directory = Path(backup_directory)
     directory.mkdir(parents=True, exist_ok=True)
@@ -311,7 +327,106 @@ def create_immutable_online_backup(
         "foreign_key_violations": result.state.foreign_key_violations,
     }
     _write_json(manifest_path, manifest, exclusive=True)
+    retention = prune_immutable_online_backups(directory)
+    if retention.errors:
+        # WHY: retention is maintenance, not part of the fresh backup's
+        # integrity. A locked old file must not fail or stop the required
+        # backup that Studio depends on, but it must never fail silently.
+        print(
+            "Warning: Studio backup retention could not remove every old backup: "
+            + "; ".join(retention.errors),
+            file=sys.stderr,
+        )
     return result, manifest_path
+
+
+def _parse_managed_backup_timestamp(name: str) -> datetime | None:
+    match = _MANAGED_BACKUP_PATTERN.match(name)
+    if match is None:
+        return None
+    try:
+        return datetime.strptime(match.group(1), "%Y%m%dT%H%M%SZ").replace(
+            tzinfo=timezone.utc
+        )
+    except ValueError:
+        return None
+
+
+def prune_immutable_online_backups(
+    backup_directory: str | Path,
+    *,
+    now: datetime | None = None,
+) -> BackupRetentionResult:
+    """Delete managed Studio backups beyond the retention policy.
+
+    Managed backups are exactly the files named by
+    ``create_immutable_online_backup``: ``studio-<UTC timestamp>-<32 hex>.sqlite3``.
+    Any other file, directory or symlink in ``backup_directory`` is ignored.
+
+    Retention keeps every managed backup created within the last 24 hours, the
+    newest managed backup for each earlier UTC calendar day, and the oldest
+    managed backup as the baseline archive. A deleted backup takes its sidecar
+    ``.manifest.json`` with it. Per-file deletion failures are returned in
+    ``errors`` instead of raising, so a prune problem cannot break the fresh
+    backup that triggered it.
+    """
+
+    directory = Path(backup_directory)
+    current = datetime.now(timezone.utc) if now is None else now
+    if current.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    current = current.astimezone(timezone.utc)
+
+    managed: list[tuple[datetime, Path]] = []
+    for entry in directory.iterdir():
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        timestamp = _parse_managed_backup_timestamp(entry.name)
+        if timestamp is not None:
+            managed.append((timestamp, entry))
+    managed.sort(key=lambda item: (item[0], item[1].name))
+
+    cutoff = current - BACKUP_RETENTION_WINDOW
+    kept: set[str] = set()
+    older: list[tuple[datetime, Path]] = []
+    for timestamp, entry in managed:
+        if timestamp >= cutoff:
+            kept.add(entry.name)
+        else:
+            older.append((timestamp, entry))
+    newest_per_day: dict[date, str] = {}
+    for timestamp, entry in older:
+        # ``older`` is chronological, so the last assignment per UTC day wins.
+        newest_per_day[timestamp.date()] = entry.name
+    kept.update(newest_per_day.values())
+    if managed:
+        kept.add(managed[0][1].name)
+
+    deleted: list[str] = []
+    errors: list[str] = []
+    for _, entry in managed:
+        if entry.name in kept:
+            continue
+        try:
+            entry.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            errors.append(f"{entry.name}: {error}")
+            continue
+        manifest_path = entry.with_name(entry.name + ".manifest.json")
+        try:
+            manifest_path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            errors.append(f"{manifest_path.name}: {error}")
+        deleted.append(entry.name)
+    return BackupRetentionResult(
+        kept=tuple(sorted(kept)),
+        deleted=tuple(sorted(deleted)),
+        errors=tuple(errors),
+    )
 
 
 def create_watermarked_online_backup(
@@ -614,6 +729,8 @@ def write_database_watermark_after_commit(
 
 
 __all__ = [
+    "BACKUP_RETENTION_WINDOW",
+    "BackupRetentionResult",
     "OnlineBackupResult",
     "SQLiteDatabaseState",
     "SQLiteSafetyError",
@@ -625,6 +742,7 @@ __all__ = [
     "database_watermark_lock",
     "inspect_database",
     "inspect_database_connection",
+    "prune_immutable_online_backups",
     "restore_verified_backup",
     "reject_recovery_only_database",
     "verify_backup_manifest",

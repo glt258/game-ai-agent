@@ -252,6 +252,17 @@ def _validate_partial_numeric_merge(
     audits = list(context.get("numeric_audits", run.audits))
     merged_catalog = build_authoring_numeric_catalog(merged, audits)
     resolved, merged_errors = merged_catalog.resolve(merged.numeric)
+    if selection["mode"] == "FULL" and not merged_errors:
+        # Standard growth is implicit during generation. Only expand omitted levels:
+        # an explicit provider curve may have different intermediate levels.
+        implicit = [entry for entry in resolved.values if not entry.level_values]
+        expanded = merged_catalog.expand(
+            resolved.model_copy(update={"values": implicit}), merged.standard_growth_curve,
+        )
+        by_id = {entry.authoring_id: entry for entry in expanded.values}
+        resolved = resolved.model_copy(update={
+            "values": [by_id.get(entry.authoring_id, entry) for entry in resolved.values],
+        })
     if current is None or current.numeric is None:
         baseline_errors: list[dict[str, Any]] = []
         baseline_catalog = build_authoring_numeric_catalog(current or merged, audits)
@@ -808,7 +819,7 @@ def plan_v6_candidate_selection(
         },
         "selection": selection,
         "replaces": (
-            ["完整技能组", "核心玩法构思", "资源与 Typed State", "全部初始数值/所选 Stage C 校准", "C1–C6"]
+            ["完整技能组", "创作要求", "核心玩法构思", "资源与 Typed State", "全部初始数值/所选 Stage C 校准", "C1–C6"]
             if mode == "FULL" else [
                 *[f"技能 {slot}" for slot in slots],
                 *(["核心玩法构思"] if include_core else []),
@@ -818,7 +829,7 @@ def plan_v6_candidate_selection(
             ]
         ),
         "preserves": (
-            ["草稿 ID", "创作 brief", "现有成长设置", "Runtime/Canon 状态"]
+            ["草稿 ID", "现有成长设置", "Runtime/Canon 状态"]
             if mode == "FULL" else [
                 *[f"未选技能 {slot}" for slot in ALL_SKILL_SLOTS if slot not in slots],
                 *[f"未选命座 {f'C{index}'}" for index in range(1, 7) if f"C{index}" not in constellation_ids],
@@ -1113,6 +1124,8 @@ def merge_v6_candidate_selection(
             merged.skills[slot] = candidate.skills[slot]
         if slot == "r":
             merged.r_status = candidate.r_status
+            if candidate.r_status == "NO_SKILL":
+                merged.skills.pop("r", None)
 
     if selection["include_states"]:
         merged.states = copy.deepcopy(candidate.states)
@@ -1120,10 +1133,11 @@ def merge_v6_candidate_selection(
         merged.typed_states_binding_fingerprint = candidate.typed_states_binding_fingerprint
 
     if full:
+        merged.creative_brief = candidate.creative_brief
         merged.typed_mechanic_program = copy.deepcopy(candidate.typed_mechanic_program)
         merged.typed_mechanic_source_fingerprint = candidate.typed_mechanic_source_fingerprint
         merged.standard_growth_curve = copy.deepcopy(
-            current.standard_growth_curve if current is not None else candidate.standard_growth_curve
+            current.standard_growth_curve if current and current.standard_growth_curve else candidate.standard_growth_curve
         )
         merged.skill_growth_curves = {}
         merged.stage_c_proposal = None

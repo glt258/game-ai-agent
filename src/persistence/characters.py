@@ -64,8 +64,9 @@ class PersistedCharacter:
 @dataclass(frozen=True)
 class SavedCharacterSummary:
     character_id: str
-    display_name: str
+    display_name: str | None
     current_revision_id: str
+    revision_count: int
     revision_kind: RevisionKind
     created_at: str
     updated_at: str
@@ -254,6 +255,8 @@ class CharacterRepository:
             """
             SELECT c.character_id, c.current_revision_id, c.created_at, c.updated_at,
                    r.revision_kind, json_extract(r.character_payload_json, '$.name') AS display_name,
+                   (SELECT COUNT(*) FROM character_revisions AS history
+                    WHERE history.character_id = c.character_id) AS revision_count,
                    (cc.current_assignment_id IS NOT NULL) AS has_kit,
                    COUNT(a.association_id) AS skill_count
             FROM characters AS c
@@ -273,6 +276,7 @@ class CharacterRepository:
                 character_id=row["character_id"],
                 display_name=row["display_name"],
                 current_revision_id=row["current_revision_id"],
+                revision_count=int(row["revision_count"]),
                 revision_kind=row["revision_kind"],
                 created_at=row["created_at"],
                 updated_at=row["updated_at"],

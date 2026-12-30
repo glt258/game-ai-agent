@@ -5,6 +5,7 @@ import logging
 import os
 import traceback
 from collections.abc import Sequence
+from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -22,20 +23,39 @@ from persistence.sqlite_safety import (
     reject_recovery_only_database,
     verify_database_watermark,
 )
-from persistence.sqlite_store import inspect_sqlite_database
-from runtime_paths import resolve_database_path
+from persistence.sqlite_store import inspect_sqlite_database, sqlite_main_database_binding
+from runtime_paths import (
+    RuntimePathError,
+    fingerprint_path,
+    resolve_database_path,
+    resolve_database_source_mode,
+)
 
+from .diagnostic_log import (
+    DIAGNOSTIC_LOG_BACKUPS as _DIAGNOSTIC_LOG_BACKUPS,
+)
+from .diagnostic_log import (
+    DIAGNOSTIC_LOG_MAX_BYTES as _DIAGNOSTIC_LOG_MAX_BYTES,
+)
+from .diagnostic_log import (
+    diagnostic_log_path,
+    persist_diagnostic_record,
+    rotate_diagnostic_log,
+)
 from .errors import WebApplicationError, map_persistence_exception
 from .mappers.character_generation import to_error_response
 from .routes.art_assets import router as art_assets_router
 from .routes.canon import router as canon_router
 from .routes.characters import router as characters_router
 from .routes.combat_designer import router as combat_designer_router
+from .routes.damage_calculator import router as damage_calculator_router
 from .routes.live_acceptance import router as live_acceptance_router
 from .routes.llm_provider_settings import router as llm_provider_settings_router
 from .routes.pdf_exports import router as pdf_export_router
 from .routes.reference_characters import router as reference_characters_router
 from .routes.saved_characters import router as saved_characters_router
+from .routes.story_drafts import router as story_drafts_router
+from .routes.story_generation import router as story_generation_router
 from .routes.system import router as system_router
 from .routes.validation import router as validation_router
 from .schemas.common import ErrorBodyDTO, ErrorResponseDTO
@@ -52,13 +72,48 @@ from .services.combat_designer import CombatSkillKitDesignerApplication
 from .services.combat_world import LocalCombatWorldAdapter
 from .services.live_acceptance import LiveAcceptanceApplication
 from .services.live_jobs import LiveJobRegistry
-from .services.llm_provider_settings import LLMProviderSettingsService
+from .services.llm_provider_settings import (
+    LLMProviderSettingsError,
+    LLMProviderSettingsService,
+)
 from .services.pdf_exports import PDFExportApplication
 from .services.reference_characters import ReferenceCharacterReadApplication
 from .services.saved_characters import StudioSaveService
 from .services.stage_response_artifacts import StageResponseArtifactStore
+from .services.story_generation import StoryGenerationWebApplication
 
 LOGGER = logging.getLogger(__name__)
+
+def _diagnostic_log_path() -> Path:
+    return diagnostic_log_path()
+
+
+def _rotate_diagnostic_log(path: Path) -> None:
+    rotate_diagnostic_log(path, backups=_DIAGNOSTIC_LOG_BACKUPS)
+
+
+def _persist_diagnostic(record: dict[str, object]) -> None:
+    """Append one diagnostic record so an internal error stays traceable later.
+
+    WHY: the same record is also logged to stdout, but a Studio launched from a
+    terminal keeps that output out of reach once the window closes. Persisting it
+    lets a later investigator resolve a diagnostic reference from disk alone.
+
+    IMPORTANT: this never raises. A failed diagnostic write must not turn one
+    internal error into a second one; the failure is logged instead of swallowed.
+    """
+
+    try:
+        path = _diagnostic_log_path()
+    except (OSError, RuntimePathError):
+        LOGGER.warning("web_diagnostic_persist_failed reason=path_unavailable")
+        return
+    persist_diagnostic_record(
+        record,
+        path=path,
+        max_bytes=_DIAGNOSTIC_LOG_MAX_BYTES,
+        backups=_DIAGNOSTIC_LOG_BACKUPS,
+    )
 
 
 def _internal_error_response(
@@ -85,22 +140,21 @@ def _internal_error_response(
         if reason_code == "ERROR_ENVELOPE_SERIALIZATION_FAILED"
         else "web_unhandled_exception"
     )
+    record: dict[str, object] = {
+        "diagnostic_reference": diagnostic_reference,
+        "occurred_at": datetime.now().astimezone().isoformat(),
+        "method": request.method,
+        "route": route_path,
+        "exception_type": type(error).__name__,
+        "reason_code": reason_code,
+        "traceback_frames": frames,
+    }
     LOGGER.error(
         "%s %s",
         event_name,
-        json.dumps(
-            {
-                "diagnostic_reference": diagnostic_reference,
-                "method": request.method,
-                "route": route_path,
-                "exception_type": type(error).__name__,
-                "reason_code": reason_code,
-                "traceback_frames": frames,
-            },
-            ensure_ascii=True,
-            separators=(",", ":"),
-        ),
+        json.dumps(record, ensure_ascii=True, separators=(",", ":")),
     )
+    _persist_diagnostic(record)
     payload = ErrorResponseDTO(
         error=ErrorBodyDTO(
             code="INTERNAL_ERROR",
@@ -183,11 +237,21 @@ def create_app(
     else:
         raise TypeError("live_acceptance_enabled must be a boolean")
     if generation_service is None:
-        live_configuration = (
-            provider_settings.resolve_for_live()
-            if generation_mode == "live"
-            else None
-        )
+        live_configuration = None
+        if generation_mode == "live":
+            try:
+                live_configuration = provider_settings.resolve_for_live()
+            except LLMProviderSettingsError as error:
+                # WHY: 装配阶段解析失败不能阻止 Studio 启动。Provider 设置页面就在
+                # 这个 app 里，若此处抛出，用户连修复配置的入口都打不开。模式仍然
+                # 保持 live，生成请求会得到明确的配置错误，绝不会退回离线演示模型。
+                # 异步作业路径（prepare_live_job）在提交时重新解析，因此用户在设置
+                # 页面保存配置后无需重启即可生效。
+                LOGGER.warning(
+                    "live 模式下 Provider 配置尚不可用（%s）；Studio 继续启动，"
+                    "生成请求将返回配置错误而不会退回离线模型。",
+                    getattr(error, "code", "unknown"),
+                )
         service = build_character_generation_v2_application(
             generation_mode=generation_mode,
             live_provider_route=(
@@ -197,6 +261,42 @@ def create_app(
                 live_configuration.api_key if live_configuration is not None else None
             ),
             live_provider_resolver=provider_settings.resolve_for_live,
+            reasoning_mode=(
+                live_configuration.generation_mode
+                if live_configuration is not None
+                else "balanced"
+            ),
+            live_fallback_route=(
+                getattr(live_configuration, "fallback_route", None)
+                if live_configuration is not None
+                else None
+            ),
+            live_fallback_api_key=(
+                getattr(live_configuration, "fallback_api_key", None)
+                if live_configuration is not None
+                else None
+            ),
+            live_fallback_generation_mode=(
+                getattr(live_configuration, "fallback_generation_mode", "balanced")
+                if live_configuration is not None
+                else "balanced"
+            ),
+            failover_mode=(
+                getattr(live_configuration, "failover_mode", "off")
+                if live_configuration is not None
+                else "off"
+            ),
+            failover_triggers=(
+                getattr(live_configuration, "failover_triggers", None)
+                if live_configuration is not None
+                else None
+            ),
+            generation_timeout=(
+                getattr(live_configuration, "generation_timeout", None)
+                if live_configuration is not None
+                else None
+            ),
+            cooldown_registry=provider_settings.cooldown_registry,
         )
     elif isinstance(generation_service, CharacterGenerationApplication):
         service = generation_service
@@ -235,7 +335,18 @@ def create_app(
         # live 模式才注入真实 resolver。offline 模式下传 None，让服务层的
         # LLM_PROVIDER_UNCONFIGURED 守卫与模式守卫形成双重保险。
         live_provider_resolver=(
-            provider_settings.resolve_for_live if generation_mode == "live" else None
+            (
+                lambda: provider_settings.resolve_for_live(
+                    operation="skill_generation"
+                )
+            )
+            if generation_mode == "live"
+            else None
+        ),
+        stage_b_experiment_provider_resolver=(
+            provider_settings.resolve_for_skill_generation_experiment
+            if generation_mode == "live"
+            else None
         ),
         response_artifact_store=response_artifact_store,
         generation_mode=generation_mode,
@@ -246,6 +357,7 @@ def create_app(
         canon,
         canon_updates,
     )
+    service.recent_concept_batches = character_draft_proposals.recent_concept_batches
     live_acceptance = LiveAcceptanceApplication(saved_characters.database_path)
     app = FastAPI(
         title="Game AI Agent Studio Web API",
@@ -258,6 +370,9 @@ def create_app(
     app.state.canon = canon
     app.state.canon_character_updates = canon_updates
     app.state.combat_designer = combat_designer
+    app.state.story_generation = StoryGenerationWebApplication(
+        provider_settings=provider_settings,
+    )
     app.state.live_jobs = live_jobs
     app.state.llm_provider_settings = provider_settings
     app.state.saved_characters = saved_characters
@@ -266,6 +381,13 @@ def create_app(
     app.state.pdf_export = PDFExportApplication(canon, character_draft_proposals, combat_designer)
     app.state.live_acceptance = live_acceptance
     app.state.live_acceptance_enabled = acceptance_enabled
+    app.state.database_path = saved_characters.database_path.resolve(strict=False)
+    app.state.database_configured_path = str(_database_path(database_path).absolute())
+    app.state.database_source_mode = resolve_database_source_mode(database_path)
+    app.state.studio_instance_id = os.environ.get("GAME_AI_AGENT_STUDIO_INSTANCE_ID") or uuid4().hex
+    app.state.studio_project_fingerprint = os.environ.get(
+        "GAME_AI_AGENT_STUDIO_PROJECT_FINGERPRINT"
+    ) or fingerprint_path(Path(__file__).resolve().parents[2])
     app.include_router(system_router, prefix="/api")
     app.include_router(characters_router, prefix="/api")
     app.include_router(live_acceptance_router, prefix="/api")
@@ -275,14 +397,19 @@ def create_app(
     app.include_router(reference_characters_router, prefix="/api")
     app.include_router(canon_router, prefix="/api")
     app.include_router(combat_designer_router, prefix="/api")
+    app.include_router(damage_calculator_router, prefix="/api")
     app.include_router(saved_characters_router, prefix="/api")
+    app.include_router(story_drafts_router, prefix="/api")
+    app.include_router(story_generation_router, prefix="/api")
     app.include_router(art_assets_router, prefix="/api")
 
     # Opening a UoW here applies schema creation/migration before serving requests.
     from persistence import PersistenceUnitOfWork
 
-    with PersistenceUnitOfWork(saved_characters.database_path):
-        pass
+    with PersistenceUnitOfWork(saved_characters.database_path) as unit:
+        opened_path, file_identity = sqlite_main_database_binding(unit.connection)
+    app.state.database_opened_path = str(opened_path)
+    app.state.database_file_identity = file_identity
     if acceptance_enabled:
         app.router.add_event_handler("startup", live_acceptance.recover_after_restart)
     app.router.add_event_handler("startup", combat_designer.recover_after_restart)
@@ -340,8 +467,62 @@ def create_app(
     return app
 
 
+def _log_provider_configuration_source(provider_settings: LLMProviderSettingsService) -> None:
+    """Log which source decides the route, never the credential itself.
+
+    WHY this exists: a settings screen can show a route chosen from
+    ``NPC_LLM_PROVIDER`` when no saved settings file exists. Without one explicit
+    log line, "saved settings" and "environment fallback" are indistinguishable
+    during a support session.
+    """
+    environment_provider = (os.environ.get("NPC_LLM_PROVIDER", "") or "").strip().lower()
+    try:
+        stored = provider_settings.store.load()
+    except LLMProviderSettingsError as error:
+        LOGGER.warning(
+            "本机 Provider 设置不可读取（%s）；将回退到环境变量路由。",
+            getattr(error, "code", "unknown"),
+        )
+        return
+    if stored is None:
+        LOGGER.info(
+            "Provider 路由来源=环境变量（本机没有已保存设置）。provider=%s",
+            environment_provider or "<unset>",
+        )
+        return
+    if environment_provider and stored.provider != environment_provider:
+        LOGGER.info(
+            "Provider 路由来源=本机保存设置，已覆盖环境变量。saved=%s environment=%s",
+            stored.provider,
+            environment_provider,
+        )
+        return
+    LOGGER.info("Provider 路由来源=本机保存设置。provider=%s", stored.provider)
+
+
+def _production_generation_mode() -> str:
+    """Return the mode the operator asked for; never downgrade live to offline.
+
+    WHY: an earlier version fell back to ``offline`` whenever the provider
+    configuration could not be resolved. That is a silent downgrade — the caller
+    asked for live, the Studio quietly ran the deterministic offline model, and
+    generation could look successful while nothing was ever sent to a provider.
+    The mode now simply follows ``NPC_AGENT_MODEL``. A missing credential is
+    reported when generation actually runs, and the settings page stays reachable
+    because ``create_app`` no longer aborts on an unresolvable configuration.
+    """
+    requested = (os.environ.get("NPC_AGENT_MODEL", "offline") or "offline").strip().lower()
+    return requested or "offline"
+
+
 def create_production_app(database_path: str | Path | None = None) -> FastAPI:
-    """Build the production Studio only against an identified, eligible database."""
+    """Build the Studio app with an explicit local Canon write target.
+
+    The generation mode follows ``NPC_AGENT_MODEL`` (default offline) instead of
+    being hard-wired to offline, so a saved provider configuration can actually
+    drive the generator. A live mode without usable credentials still builds: the
+    Studio must stay reachable so the user can fix the configuration.
+    """
 
     selected_database_path = resolve_database_path(database_path)
     try:
@@ -350,20 +531,18 @@ def create_production_app(database_path: str | Path | None = None) -> FastAPI:
         raise RuntimeError(
             "The configured Studio database is a protected recovery baseline."
         ) from error
-
     explicit_database_path = (
         database_path is not None
         or bool(os.environ.get("GAME_AI_AGENT_DB_PATH"))
         or bool(os.environ.get("GAME_AI_AGENT_DB_FILE_IDENTITY"))
     )
     expected_file_identity = os.environ.get("GAME_AI_AGENT_DB_FILE_IDENTITY")
-    watermark_path = os.environ.get("GAME_AI_AGENT_DB_WATERMARK_PATH")
-    backup_directory = os.environ.get("GAME_AI_AGENT_DB_BACKUP_DIRECTORY")
-    if bool(watermark_path) != bool(backup_directory):
+    watermark_value = os.environ.get("GAME_AI_AGENT_DB_WATERMARK_PATH")
+    backup_directory_value = os.environ.get("GAME_AI_AGENT_DB_BACKUP_DIRECTORY")
+    if bool(watermark_value) != bool(backup_directory_value):
         raise RuntimeError(
             "Studio database safety requires both a recovery watermark and an automatic backup directory."
         )
-
     if explicit_database_path:
         try:
             binding = inspect_sqlite_database(selected_database_path)
@@ -375,19 +554,15 @@ def create_production_app(database_path: str | Path | None = None) -> FastAPI:
             raise RuntimeError(
                 "The explicitly configured Studio database has an unsupported schema; startup did not migrate it."
             )
-        if (
-            expected_file_identity
-            and binding.physical_file_identity != expected_file_identity
-        ):
+        if expected_file_identity and binding.physical_file_identity != expected_file_identity:
             raise RuntimeError(
                 "The explicitly configured Studio database resolved to a different physical file than the launcher verified."
             )
-
-    if watermark_path:
+    if watermark_value:
         try:
             verify_database_watermark(
                 selected_database_path,
-                watermark_path,
+                watermark_value,
                 require_production_eligible=True,
             )
         except SQLiteSafetyError as error:
@@ -396,10 +571,14 @@ def create_production_app(database_path: str | Path | None = None) -> FastAPI:
             ) from error
 
     canon_root = Path(str(data_root()))
+    provider_settings = LLMProviderSettingsService()
+    _log_provider_configuration_source(provider_settings)
     return create_app(
         database_path=database_path,
-        combat_world_adapter=LocalCombatWorldAdapter(root=canon_root),
+        combat_world_adapter=LocalCombatWorldAdapter(root=canon_root, use_default_design_catalog=True),
         canon_write_root=canon_root,
+        llm_provider_settings=provider_settings,
+        generation_mode=_production_generation_mode(),
     )
 
 

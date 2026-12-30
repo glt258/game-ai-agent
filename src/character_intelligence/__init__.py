@@ -47,6 +47,18 @@ from .semantic_ir import (
     parse_semantic_ir,
     validate_skill_semantic_ir,
 )
+from .taste_guard import (
+    TASTE_GUARD_VERSION,
+    TasteGuardFinding,
+    TasteGuardReport,
+    UrbanTasteGuardValidator,
+    build_anti_slop_concept_search_guidance,
+    build_anti_slop_concept_selection_guidance,
+    evaluate_character_draft_taste,
+    evaluate_character_name_taste,
+    evaluate_concept_seed_set_taste,
+    evaluate_concept_seed_taste,
+)
 
 __all__ = [
     "CharacterDesignIntent",
@@ -86,4 +98,14 @@ __all__ = [
     "run_fake_pipeline",
     "validate_reference_integrity",
     "validate_skill_semantic_ir",
+    "TASTE_GUARD_VERSION",
+    "TasteGuardFinding",
+    "TasteGuardReport",
+    "UrbanTasteGuardValidator",
+    "build_anti_slop_concept_search_guidance",
+    "build_anti_slop_concept_selection_guidance",
+    "evaluate_character_draft_taste",
+    "evaluate_character_name_taste",
+    "evaluate_concept_seed_set_taste",
+    "evaluate_concept_seed_taste",
 ]

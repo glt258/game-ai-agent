@@ -35,6 +35,12 @@ class CharacterDraftProposalRejectRequestDTO(WebModel):
     confirmation: Literal["I_CONFIRM_PROPOSAL_REJECTION"]
 
 
+class CharacterDraftProposalCanonCreateRequestDTO(WebModel):
+    expected_revision: int = Field(ge=1)
+    confirmation: Literal["CONFIRM_NEW_CHARACTER_CANON_CREATION"]
+    combat_reason: str | None = Field(default=None, max_length=1200)
+
+
 class CharacterDraftProposalCanonUpdateRequestDTO(WebModel):
     expected_revision: int = Field(ge=1)
     confirmation: Literal["CONFIRM_EXISTING_CHARACTER_CANON_UPDATE"]
@@ -43,6 +49,11 @@ class CharacterDraftProposalCanonUpdateRequestDTO(WebModel):
 class CharacterEditSuggestionJobRequestDTO(WebModel):
     expected_revision: int = Field(ge=1)
     naming_intent: Literal["REDESIGN", "POLISH"] = "REDESIGN"
+    request_id: str | None = Field(
+        default=None,
+        pattern=r"[A-Za-z][A-Za-z0-9_.-]*",
+        max_length=128,
+    )
     request: str = Field(min_length=1, max_length=12000)
     fields: list[
         Literal[
@@ -98,6 +109,8 @@ class CharacterDraftProposalRecordDTO(WebModel):
     generation: CharacterGenerationProposalResponseDTO | None = None
     proposal: CharacterDraftProposalDTO
     validation: CharacterDraftProposalValidationResponseDTO | None = None
+    sibling_proposals_by_concept_id: dict[str, str] = Field(default_factory=dict)
+    published_character_id: str | None = None
 
 
 class CharacterDraftProposalListResponseDTO(WebModel):
@@ -107,6 +120,7 @@ class CharacterDraftProposalListResponseDTO(WebModel):
 
 
 __all__ = [
+    "CharacterDraftProposalCanonCreateRequestDTO",
     "CharacterDraftProposalListResponseDTO",
     "CharacterDraftProposalCanonUpdateRequestDTO",
     "CharacterDraftProposalRecordDTO",

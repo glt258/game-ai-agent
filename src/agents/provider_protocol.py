@@ -8,6 +8,12 @@ from typing import Any, Literal, Mapping, Protocol, Sequence
 from .errors import ModelCapabilityError
 from .models import ModelUsage, safe_provider_metadata
 from .provider_profiles import ProviderCapabilities
+from .rate_limits import (
+    classify_rate_limit_category,
+    is_non_retryable_rate_limit_category,
+    normalize_rate_limit_category,
+    parse_retry_after,
+)
 from .response_contracts import ResponseContract
 
 ProviderErrorKind = Literal[
@@ -84,6 +90,9 @@ class ProviderClientError(Exception):
         upstream_error_code: str | None = None,
         upstream_error_param: str | None = None,
         provider_request_id: str | None = None,
+        retry_after_seconds: Any = None,
+        rate_limit_category: str | None = None,
+        timeout_kind: str | None = None,
     ) -> None:
         super().__init__(f"Provider request failed ({kind})")
         self.kind = kind
@@ -101,6 +110,49 @@ class ProviderClientError(Exception):
         self.upstream_error_code = safe_provider_metadata(upstream_error_code)
         self.upstream_error_param = safe_provider_metadata(upstream_error_param)
         self.provider_request_id = safe_provider_metadata(provider_request_id)
+        self.retry_after_seconds = parse_retry_after(retry_after_seconds)
+        normalized_timeout = (
+            timeout_kind.strip().upper() if isinstance(timeout_kind, str) else None
+        )
+        allowed_timeout_kinds = {
+            "CONNECT_TIMEOUT",
+            "READ_TIMEOUT",
+            "WRITE_TIMEOUT",
+            "POOL_TIMEOUT",
+            "PROVIDER_TIMEOUT",
+            "OPERATION_DEADLINE_EXCEEDED",
+            "UNKNOWN_TIMEOUT",
+        }
+        self.timeout_kind = (
+            normalized_timeout
+            if kind == "timeout" and normalized_timeout in allowed_timeout_kinds
+            else None
+        )
+        normalized_category = normalize_rate_limit_category(rate_limit_category)
+        if kind == "rate_limit":
+            if normalized_category is None:
+                normalized_category = classify_rate_limit_category(
+                    error_code=self.upstream_error_code,
+                    error_type=self.upstream_error_type,
+                    error_param=self.upstream_error_param,
+                )
+            self.rate_limit_category = normalized_category
+            if is_non_retryable_rate_limit_category(normalized_category):
+                self.retryable = False
+        else:
+            self.rate_limit_category = normalized_category
+
+    @property
+    def provider_error_code(self) -> str | None:
+        return self.upstream_error_code
+
+    @property
+    def provider_error_type(self) -> str | None:
+        return self.upstream_error_type
+
+    @property
+    def provider_status_code(self) -> int | None:
+        return self.status_code
 
 
 @dataclass(frozen=True)
@@ -134,4 +186,6 @@ class ProviderChatClient(Protocol):
         max_output_tokens: int | None = None,
         tool_choice: str | None = None,
         thinking: str | None = None,
+        temperature: float | None = None,
+        reasoning_effort: str | None = None,
     ) -> ProviderCompletion: ...

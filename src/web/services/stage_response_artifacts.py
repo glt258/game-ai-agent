@@ -13,9 +13,15 @@ from pathlib import Path
 from typing import Any, Protocol
 from uuid import uuid4
 
+from agents.response_contracts import (
+    COMBAT_AUTHORING_CONSTELLATIONS_V1,
+    COMBAT_SKILLKIT_DESIGN_FIRST_MARKDOWN_V1,
+)
 from character_intelligence.combat_skillkit_creative_ir import (
-    COMBAT_AUTHORING_SKILL_INTENT_IR_V1,
+    COMBAT_AUTHORING_CREATIVE_KIT_V1,
+    COMBAT_AUTHORING_CREATIVE_NUMERIC_V1,
     COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2,
+    COMBAT_AUTHORING_SKILL_INTENT_IR_V1,
     COMBAT_SKILLKIT_AUTHORING_IR_V1,
     COMBAT_SKILLKIT_CONCEPT_IR_V2,
     COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1,
@@ -23,25 +29,35 @@ from character_intelligence.combat_skillkit_creative_ir import (
     COMBAT_SKILLKIT_NUMERIC_IR_V2,
     COMBAT_SKILLKIT_SKILL_IR_V2,
 )
+from character_intelligence.combat_skillkit_mechanism_intent import (
+    COMBAT_SKILLKIT_MECHANISM_INTENT_V1,
+    COMBAT_SKILLKIT_MECHANISM_INTENT_V2,
+)
 from runtime_paths import resolve_app_data_directory
 
 _ARTIFACT_ID = re.compile(r"^[0-9a-f]{32}$")
 _SAFE_IDENTIFIER = re.compile(r"^[A-Za-z0-9_.:/-]{1,160}$")
 _MAX_ARTIFACT_BYTES = 1_000_000
-_STAGE_CONTRACTS = {
-    "core_concept": COMBAT_SKILLKIT_CONCEPT_IR_V2,
-    "skill_mechanics": COMBAT_SKILLKIT_SKILL_IR_V2,
-    "numeric_constellations": COMBAT_SKILLKIT_NUMERIC_IR_V2,
+_CONTRACT_STAGES = {
+    COMBAT_SKILLKIT_CONCEPT_IR_V2: ("core_concept",),
+    COMBAT_SKILLKIT_SKILL_IR_V2: ("skill_mechanics",),
+    COMBAT_SKILLKIT_AUTHORING_IR_V1: ("skill_mechanics",),
+    COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1: ("skill_mechanics",),
+    COMBAT_SKILLKIT_MECHANISM_INTENT_V1: ("skill_mechanics",),
+    COMBAT_SKILLKIT_MECHANISM_INTENT_V2: ("skill_mechanics",),
+    COMBAT_AUTHORING_SKILL_INTENT_IR_V1: ("skill_mechanics",),
+    "combat_authoring_skill_ir_v1": ("skill_mechanics",),
+    "combat_authoring_name_ir_v1": ("skill_mechanics",),
+    COMBAT_SKILLKIT_DESIGN_FIRST_MARKDOWN_V1: ("skill_mechanics",),
+    COMBAT_AUTHORING_CREATIVE_KIT_V1: ("core_concept", "skill_mechanics"),
+    COMBAT_AUTHORING_CREATIVE_NUMERIC_V1: ("numeric_constellations",),
+    COMBAT_SKILLKIT_NUMERIC_IR_V1: ("numeric_constellations",),
+    COMBAT_SKILLKIT_NUMERIC_IR_V2: ("numeric_constellations",),
+    "combat_authoring_numeric_ir_v1": ("numeric_constellations",),
+    COMBAT_AUTHORING_CONSTELLATIONS_V1: ("numeric_constellations",),
+    # The two passes share a schema. Keep the actual stage in the encrypted record.
+    COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2: ("initial_numeric_design", "numeric_constellations"),
 }
-_CONTRACT_STAGES = {value: key for key, value in _STAGE_CONTRACTS.items()}
-_CONTRACT_STAGES[COMBAT_SKILLKIT_NUMERIC_IR_V1] = "numeric_constellations"
-_CONTRACT_STAGES[COMBAT_SKILLKIT_AUTHORING_IR_V1] = "skill_mechanics"
-_CONTRACT_STAGES[COMBAT_SKILLKIT_MECHANIC_INTENT_IR_V1] = "skill_mechanics"
-_CONTRACT_STAGES[COMBAT_AUTHORING_SKILL_INTENT_IR_V1] = "skill_mechanics"
-_CONTRACT_STAGES["combat_authoring_skill_ir_v1"] = "skill_mechanics"
-_CONTRACT_STAGES["combat_authoring_numeric_ir_v1"] = "numeric_constellations"
-_CONTRACT_STAGES[COMBAT_AUTHORING_NUMERIC_PROPOSAL_IR_V2] = "numeric_constellations"
-_CONTRACT_STAGES["combat_authoring_name_ir_v1"] = "skill_mechanics"
 
 
 class ArtifactProtector(Protocol):
@@ -104,8 +120,7 @@ class StageResponseArtifactStore:
             raise StageResponseArtifactError("ARTIFACT_RUN_ID_INVALID")
         if response_contract not in _CONTRACT_STAGES:
             raise StageResponseArtifactError("ARTIFACT_CONTRACT_UNSUPPORTED")
-        expected_stage = _CONTRACT_STAGES[response_contract]
-        if stage != expected_stage:
+        if stage not in _CONTRACT_STAGES[response_contract]:
             raise StageResponseArtifactError("ARTIFACT_STAGE_CONTRACT_MISMATCH")
         if structured_output is not None and not isinstance(structured_output, Mapping):
             raise StageResponseArtifactError("ARTIFACT_STRUCTURED_RESPONSE_INVALID")
@@ -201,8 +216,8 @@ class StageResponseArtifactStore:
             not isinstance(payload, dict)
             or payload.get("schema_version") != "combat-stage-response-artifact/2.0"
             or payload.get("run_id") != expected_run_id
-            or payload.get("response_contract") not in _CONTRACT_STAGES
-            or payload.get("stage") != _CONTRACT_STAGES.get(payload.get("response_contract"))
+            or not isinstance(payload.get("response_contract"), str)
+            or payload.get("stage") not in _CONTRACT_STAGES.get(payload["response_contract"], ())
             or not isinstance(payload.get("truncated"), bool)
             or (payload.get("structured_output") is None and payload.get("raw_response") is None)
             or (payload.get("structured_output") is not None and not isinstance(payload.get("structured_output"), dict))

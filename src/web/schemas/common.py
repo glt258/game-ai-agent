@@ -18,6 +18,21 @@ class HealthResponseDTO(WebModel):
     character_generation_available: bool
 
 
+class ReadinessResponseDTO(WebModel):
+    status: Literal["ready", "not_ready"]
+    ready: bool
+    service_instance_id: str
+    project_fingerprint: str
+    database_fingerprint: str
+    database_configured_path: str
+    database_opened_path: str | None
+    database_file_identity: str | None
+    database_schema_version: int | None
+    database_readable: bool
+    database_source_mode: Literal["explicit", "environment", "default", "scheduled_snapshot"]
+    diagnostic_id: str | None = None
+
+
 class PipelineStepDTO(WebModel):
     id: str
     label: str
@@ -40,6 +55,10 @@ class ModelUsageDTO(WebModel):
     input_tokens: int | None = None
     output_tokens: int | None = None
     total_tokens: int | None = None
+    cached_input_tokens: int | None = None
+    cache_miss_input_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    visible_output_tokens: int | None = None
 
 
 class ModelAttemptDTO(WebModel):
@@ -58,6 +77,15 @@ class ModelAttemptDTO(WebModel):
     remaining_budget_at_start_ms: float | None = None
     effective_attempt_timeout_ms: float | None = None
     retry_reason: str | None = None
+    attempt_latency_ms: float | None = None
+    retry_wait_ms: float | None = None
+    time_to_first_token_ms: float | None = None
+    provider_queue_ms: float | None = None
+    effective_thinking_mode: str | None = None
+    effective_reasoning_effort: str | None = None
+    effective_max_output_tokens: int | None = None
+    timeout_classification: str | None = None
+    retry_stop_reason: str | None = None
 
 
 class ModelInvocationDTO(WebModel):
@@ -75,6 +103,9 @@ class ModelInvocationDTO(WebModel):
     provider_status_code: int | None = None
     provider_retryable: bool | None = None
     provider_request_id: str | None = None
+    retry_after_seconds: float | None = None
+    suggested_wait_seconds: float | None = None
+    rate_limit_category: str | None = None
     attempts: list[ModelAttemptDTO] = Field(default_factory=list)
     upstream_status: int | None = None
     upstream_error_type: str | None = None
@@ -86,6 +117,24 @@ class ModelInvocationDTO(WebModel):
     remaining_budget_at_start_ms: float | None = None
     attempts_started: int = 0
     attempts_completed: int = 0
+    effective_thinking_mode: str | None = None
+    effective_reasoning_effort: str | None = None
+    effective_max_output_tokens: int | None = None
+    attempt_latency_ms: float | None = None
+    retry_wait_ms: float | None = None
+    time_to_first_token_ms: float | None = None
+    provider_queue_ms: float | None = None
+    timeout_classification: str | None = None
+    retry_stop_reason: str | None = None
+    logical_stage: str | None = None
+    route_role: str | None = None
+    failover_trigger: str | None = None
+    failover_count: int | None = None
+    original_provider: str | None = None
+    original_model: str | None = None
+    attempt_index: int | None = None
+    resumed_from_checkpoint: bool | None = None
+    contract_diagnostics: dict[str, Any] | None = None
 
 
 class ModelUsageSummaryDTO(WebModel):
@@ -95,6 +144,10 @@ class ModelUsageSummaryDTO(WebModel):
     known_output_tokens: int | None = None
     known_total_tokens: int | None = None
     complete: bool
+    cached_input_tokens: int | None = None
+    cache_miss_input_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    visible_output_tokens: int | None = None
 
 
 class ErrorAuditDTO(WebModel):

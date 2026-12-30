@@ -11,6 +11,8 @@ from difflib import SequenceMatcher
 from enum import Enum
 from typing import Any
 
+from .taste_guard import evaluate_character_name_taste
+
 
 class NamingDesignError(ValueError):
     """Raised when a Planner naming proposal cannot be used safely."""
@@ -102,6 +104,8 @@ def naming_candidate_diagnostics(
     similar = [item for item in other_names if _names_need_creative_review(key, _name_key(item))]
     if similar:
         report("DESIGN_WARNING", "NAME_POOL_SIMILARITY", "与其他候选或已确定名称共享词片段/形式，请审阅构思差异：" + "、".join(similar[:5]))
+    for finding in evaluate_character_name_taste(name, field_path=field_path):
+        report("DESIGN_WARNING", finding.rule_id, finding.message)
     return issues
 
 
@@ -390,13 +394,13 @@ _NAME_TERMINATORS = re.compile(
 # prose after the prefix stays visible for human review; unknown labels remain
 # unclassified instead of being guessed into a family.
 _NAMING_STYLE_FAMILY_ALIASES = (
-    ("中文意象名", ("中文意象名", "中文意象式", "Chinese imagery name")),
-    ("自然中文姓名", ("自然中文姓名", "自然中文名", "natural Chinese personal name")),
-    ("外语姓名", ("外语姓名", "foreign-language name")),
-    ("音译姓名", ("音译姓名", "外语音译姓名", "外语音译式", "transliterated name")),
-    ("原创幻想构词", ("原创幻想构词", "原创幻想式", "original fantasy coinage")),
-    ("代号式命名", ("代号式命名", "代号式", "codename")),
-    ("象征性称号", ("象征性称号", "symbolic title")),
+    ("中文意象名", ("中文意象名", "中文意象式", "概念名", "概念代称", "概念称呼", "双关名", "Chinese imagery name")),
+    ("自然中文姓名", ("自然中文姓名", "自然中文名", "风格化本名", "风格本名", "纯风格本名", "无姓单名", "单名", "natural Chinese personal name", "stylized personal name", "mononym")),
+    ("外语姓名", ("外语姓名", "外文名", "外语名", "外语词", "foreign-language name")),
+    ("音译姓名", ("音译姓名", "外语音译姓名", "外语音译式", "外语音译", "音译", "独立音译名", "独立音译", "跨语种音译", "transliterated name", "transliteration")),
+    ("原创幻想构词", ("原创幻想构词", "原创幻想式", "纯音韵创作", "音韵创作", "音韵", "original fantasy coinage", "phonetic")),
+    ("代号式命名", ("代号式命名", "代号式", "代号", "行动代号", "圈内别称", "别称", "昵称", "codename", "alias")),
+    ("象征性称号", ("象征性称号", "艺名", "舞台艺名", "称号", "symbolic title", "stage name", "honorific")),
     ("特定文化命名", ("特定文化命名", "culture-specific name")),
 )
 _STYLE_LABEL_SEPARATORS = " ：:，,-—（(["
@@ -579,7 +583,7 @@ def validate_character_naming_design(
             validation_rule_id="NAMING.SELECTED_NAME_MATCH",
         )
     observations = (
-        *_quality_observations(valid, selected_valid_candidate),
+        *_quality_observations(valid, selected_valid_candidate, occupation_text=occupation_text),
         *_explanation_warnings(valid, reasons, rejected),
     )
     return CharacterNamingDesignV1(
@@ -772,6 +776,10 @@ def _naming_style_form_description(style: str) -> str | None:
 def _one_character_or_affix_variant(left: str, right: str) -> bool:
     if left == right:
         return True
+    shorter, longer = sorted((left, right), key=len)
+    if len(shorter) >= 2 and len(longer) == len(shorter) + 1:
+        if longer.endswith(shorter) and all("\u4e00" <= ch <= "\u9fff" for ch in longer):
+            return True
     if len(left) == len(right) and len(left) >= 2:
         if left[:-1] == right[:-1] or left[1:] == right[1:]:
             return True
@@ -801,7 +809,10 @@ def _levenshtein_at_most_one(left: str, right: str) -> bool:
 
 
 def _quality_observations(
-    candidates: Sequence[NamingCandidateV1], selected: NamingCandidateV1 | None
+    candidates: Sequence[NamingCandidateV1],
+    selected: NamingCandidateV1 | None,
+    *,
+    occupation_text: str = "",
 ) -> tuple[NamingQualityObservationV1, ...]:
     near_pairs = [
         f"{left.name} / {right.name}"
@@ -857,7 +868,16 @@ def _quality_observations(
         + family_summary
         + "家族标签不能证明名称形式确有差异，也不替代文化适配审阅。",
     )
-    return (
+    taste_hits = [
+        f"{candidate.name}（{finding.rule_id}：{finding.message}）"
+        for candidate in candidates
+        for finding in evaluate_character_name_taste(
+            candidate.name,
+            context_text=f"{occupation_text} {candidate.identity_rationale} {candidate.naming_style}",
+            field_path=f"character_naming.{candidate.candidate_id}",
+        )
+    ]
+    base_observations: tuple[NamingQualityObservationV1, ...] = (
         NamingQualityObservationV1(
             "character_alignment",
             "RATIONALE_PROVIDED"
@@ -887,6 +907,16 @@ def _quality_observations(
             "文化灵感以 Planner 的简短说明呈现，系统不验证或补造姓名出处。",
         ),
     )
+    if taste_hits:
+        return (
+            *base_observations,
+            NamingQualityObservationV1(
+                "urban_taste_naming",
+                "DESIGN_WARNING",
+                "反土味命名探针发现需人工复核的串台或词根拼字风险：" + "；".join(taste_hits),
+            ),
+        )
+    return base_observations
 
 
 def _explanation_warnings(

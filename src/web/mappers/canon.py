@@ -202,6 +202,7 @@ def _character(data: Mapping[str, Any]) -> CanonCharacterSectionDTO:
             "narrative": _pick(
                 _mapping(data.get("narrative")),
                 "core_theme",
+                "background",
                 "personal_conflict",
                 "relationship_to_main_conflict",
                 "story_entry_points",

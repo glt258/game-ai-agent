@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
-from combat_semantics import CombatRoleProfile
+from combat_semantics import CANONICAL_COMBAT_ROLES, CombatRoleProfile
 
 from ..planner.character_plan import CharacterDesignPlan
 from ..planner.character_plan_v2 import CharacterDesignPlanV2, project_character_plan_v2
@@ -108,17 +110,224 @@ def _source(source_id: str, source_type: str, authority: ContextAuthority, reaso
     return ContextSource(source_id, source_type, authority, reason)
 
 
+def _faction_importance_key(record: Any) -> tuple[int, int]:
+    importance = _value(record, "importance")
+    tier_map = {"high": 0, "medium": 1, "low": 2}
+    tier = (_first_text(_value(importance, "tier")) or "").lower()
+    tier_rank = tier_map.get(tier, 3)
+    raw_rank = _value(importance, "priority_rank")
+    if isinstance(raw_rank, (int, float)) and not isinstance(raw_rank, bool):
+        priority_rank = int(raw_rank)
+    else:
+        priority_rank = 999
+    return tier_rank, priority_rank
+
+
+def _named_unit_labels(items: Any, *, include_teams: bool = False) -> list[str]:
+    if isinstance(items, (str, bytes)) or not isinstance(items, Sequence):
+        return []
+    labels: list[str] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        name = _first_text(_value(item, "name"), _value(item, "organization_id"), _value(item, "id"))
+        if name is None:
+            continue
+        short_name = _first_text(_value(item, "short_name"))
+        if short_name and short_name != name:
+            name = f"{name}/{short_name}"
+        if include_teams:
+            team_names: list[str] = []
+            for key in ("teams", "mobile_teams", "departments", "support_departments"):
+                teams = _value(item, key)
+                if isinstance(teams, Sequence) and not isinstance(teams, (str, bytes)):
+                    for team in teams:
+                        if isinstance(team, Mapping):
+                            tname = _first_text(_value(team, "name"))
+                            if tname is not None and tname not in team_names:
+                                team_names.append(tname)
+            if team_names:
+                name = f"{name}({'/'.join(team_names[:12])})"
+        lore_refs = _text_list(_value(item, "lore_refs"))
+        if lore_refs:
+            name = f"{name}[lore:{','.join(lore_refs)}]"
+        labels.append(name)
+    return labels
+
+
+def _faction_summary(record: Any) -> str | None:
+    parts: list[str] = []
+    importance = _value(record, "importance")
+    if isinstance(importance, Mapping):
+        tier = (_first_text(_value(importance, "tier")) or "unset").upper()
+        rank = _value(importance, "priority_rank")
+        role = _first_text(_value(importance, "roster_role"))
+        header = f"重要级:{tier}"
+        if isinstance(rank, (int, float)) and not isinstance(rank, bool):
+            header = f"{header}(rank={int(rank)})"
+        if role:
+            header = f"{header}/{role}"
+        parts.append(header)
+        recommended = _text_list(_value(importance, "recommended_units"))
+        if recommended:
+            parts.append(f"推荐卖点:{'; '.join(recommended[:4])}")
+        note = _first_text(_value(importance, "generation_note"))
+        if note:
+            parts.append(f"生成原则:{note}")
+        avoid = _text_list(_value(importance, "avoid_default_roles"))
+        if avoid:
+            parts.append(f"避坑:{'; '.join(avoid[:2])}")
+
+    internal = _value(record, "internal_structure")
+    unit_parts: list[str] = []
+    for label, seq, teams in (
+        ("隐蔽体系", _value(internal, "internal_systems") or _value(record, "internal_systems"), False),
+        ("直属单位", _value(internal, "direct_units") or _value(record, "direct_units"), True),
+        ("业务板块", _value(internal, "business_units") or _value(record, "business_units"), False),
+        ("部门", _value(internal, "divisions"), False),
+    ):
+        names = _named_unit_labels(seq, include_teams=teams)
+        if names:
+            unit_parts.append(f"{label}:{'、'.join(names[:9])}")
+    if unit_parts:
+        parts.append(" | ".join(unit_parts))
+
+    core = _first_text(
+        _nested(record, "core_function", "description"),
+        _nested(record, "public_identity", "description"),
+        _value(record, "narrative_positioning"),
+        _nested(record, "actual_goal", "description"),
+    )
+    if core:
+        parts.append(core)
+    return " | ".join(parts) if parts else None
+
+
+def _canon_summary(record: Any) -> str | None:
+    if _canon_entity_type(record, "record") == "faction":
+        faction_text = _faction_summary(record)
+        if faction_text is not None:
+            return faction_text
+    direct = _first_text(
+        _value(record, "summary"),
+        _value(record, "premise"),
+        _value(record, "description"),
+        _value(record, "statement"),
+    )
+    if direct is not None:
+        return direct
+    parts = _text_list(
+        _nested(record, "headquarters", "description"),
+        _nested(record, "public_identity", "description"),
+        _nested(record, "public_reputation", "description"),
+        _nested(record, "stance_on_main_conflict", "summary"),
+        _nested(record, "character_hook", "first_impression"),
+        _nested(record, "ability", "rule"),
+        _value(record, "content"),
+        _value(record, "rule"),
+        _value(record, "principle"),
+    )
+    return " | ".join(parts[:3]) if parts else None
+
+
+def _canon_entity_type(record: Any, fallback: str) -> str:
+    if (
+        _value(record, "public_identity") is not None
+        or _value(record, "core_function") is not None
+        or _value(record, "importance") is not None
+    ):
+        return "faction"
+    if _value(record, "basic_profile") is not None or _value(record, "personality") is not None:
+        return "character"
+    if _value(record, "statement") is not None and _value(record, "sensitivity") is not None:
+        return "lore"
+    return fallback
+
+
+def _nested_text(value: Any) -> tuple[str, ...]:
+    """Collect textual identifiers from nested, provider-independent references."""
+    if isinstance(value, Mapping):
+        return tuple(text for item in value.values() for text in _nested_text(item))
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        return tuple(text for item in value for text in _nested_text(item))
+    return _text_list(value)
+
+
+def _ordered_canon_records(
+    canon_records: Mapping[str, Any],
+    *,
+    requested_affiliation_id: str | None = None,
+) -> list[tuple[str, Any]]:
+    records = _sorted_records(canon_records)
+    high_faction_ids: set[str] = set()
+    referenced_lore_ids: set[str] = set()
+    internal_system_identifiers: set[str] = set()
+    for key, record in records:
+        if _canon_entity_type(record, "record") != "faction":
+            continue
+        if _faction_importance_key(record)[0] == 0:
+            high_faction_ids.add(key)
+        internal_systems = (
+            _nested(record, "internal_structure", "internal_systems")
+            or _value(record, "internal_systems")
+        )
+        if isinstance(internal_systems, Sequence) and not isinstance(internal_systems, (str, bytes)):
+            for system in internal_systems:
+                if isinstance(system, Mapping):
+                    referenced_lore_ids.update(_text_list(_value(system, "lore_refs")))
+                    internal_system_identifiers.update(
+                        text.casefold() for text in _text_list(
+                            _value(system, "id"), _value(system, "name"), _value(system, "aliases")
+                        ) if len(text.strip()) >= 2
+                    )
+
+    def sort_key(item: tuple[str, Any]) -> tuple[int, int, int, str]:
+        key, record = item
+        etype = _canon_entity_type(record, "record")
+        if requested_affiliation_id and key == requested_affiliation_id:
+            return (0, 0, 0, key)
+        if etype == "faction":
+            tier_rank, priority_rank = _faction_importance_key(record)
+            return (1, tier_rank, priority_rank, key)
+        if etype == "lore":
+            tags = set(_text_list(_value(record, "tags")))
+            rel_factions = set(_text_list(_nested(record, "related_entities", "factions")))
+            sensitivity = (_first_text(_value(record, "sensitivity")) or "").lower()
+            lore_text = " ".join(_nested_text((
+                _value(record, "tags"), _value(record, "entity_refs"),
+                _value(record, "title"), _value(record, "statement"),
+            ))).casefold()
+            category = (_first_text(_value(record, "category")) or "").casefold()
+            internal_category = category in {
+                "internal_system", "organizational_mechanism", "internal systems",
+                "内部体系", "组织机制", "内部系统",
+            }
+            is_priority_lore = (
+                key in referenced_lore_ids
+                or internal_category
+                or "internal_system" in {tag.casefold() for tag in tags}
+                or any(identifier in lore_text for identifier in internal_system_identifiers)
+                or (bool(rel_factions & high_faction_ids) and sensitivity == "secret")
+            )
+            if is_priority_lore:
+                return (2, 0, 0, key)
+        return (3, 0, 0, key)
+
+    return sorted(records, key=sort_key)
+
+
 def _canon_item(entity_id: str, record: Any, entity_type: str, reason: str) -> CanonContextItem:
+    resolved_type = _canon_entity_type(record, entity_type) if entity_type == "record" else entity_type
     return CanonContextItem(
         entity_id=entity_id,
-        entity_type=entity_type,
+        entity_type=resolved_type,
         display_name=_first_text(
             _nested(record, "name", "display_name"),
             _value(record, "name"),
             _value(record, "title"),
         ),
-        summary=_first_text(_value(record, "summary"), _value(record, "premise"), _value(record, "description")),
-        source=_source(entity_id, f"canon_{entity_type}", ContextAuthority.PROJECT_CANON, reason),
+        summary=_canon_summary(record),
+        source=_source(entity_id, f"canon_{resolved_type}", ContextAuthority.PROJECT_CANON, reason),
     )
 
 
@@ -128,6 +337,11 @@ def _role_profile(record: Any) -> CombatRoleProfile | None:
         return profile
     if isinstance(profile, Mapping):
         return CombatRoleProfile.from_mapping(profile)
+    tentative = _first_text(_nested(record, "combat", "tentative_role"), _value(record, "tentative_role"))
+    if tentative is not None:
+        normalized = tentative.strip().casefold()
+        if normalized in CANONICAL_COMBAT_ROLES:
+            return CombatRoleProfile(primary_role=normalized)  # type: ignore[arg-type]
     return None
 
 
@@ -241,6 +455,54 @@ def _allowed_project_roster_record(record: Any) -> bool:
     }
 
 
+_ORIGIN_CATEGORIES = {
+    "体系培养": r"体系内?培养|组织培养|内部培养|定向培养|系统培养",
+    "院校专业": r"院校|科班|大学毕业|学院毕业|职校|研究生|专业教育",
+    "军旅特勤": r"军旅|退役|转业|特勤出身",
+    "行业世家": r"行业世家|世代从事|世家出身",
+    "家族传承": r"家族传承|家学|祖传|家传|承袭家业",
+    "企业背景": r"(?:企业|财团)(?:出身|背景|培养|家庭)",
+    "外派调任": r"外派|跨区调任|跨区调动|派驻",
+    "宗教或技艺传承": r"师承|师门|学徒|技艺传承|宗教传承",
+    "街区草根": r"(?:草根|草莽|街区|街头|零工)出身|(?:街头|街区)长大|街区草根",
+}
+
+
+def _roster_origin_labels(record: Any) -> tuple[str, ...]:
+    """Project only explicit formative evidence, never current jobs or daily scenes."""
+    evidence = _text_list(
+        _nested(record, "geography", "origin_context"),
+        _nested(record, "social_identity", "family_context"),
+        _value(record, "origin_context"),
+        _value(record, "background"),
+        _nested(record, "narrative", "background"),
+        _value(record, "summary"),
+    )
+    education = _text_list(_nested(record, "social_identity", "education_background"))
+    labels: set[str] = set()
+    for text in (*evidence, *education):
+        for clause in re.split(r"[，。；,;！？\n]", text):
+            if re.search(r"并非|不是|未曾|未受|没有|不曾|而非|从未", clause):
+                continue
+            labels.update(name for name, pattern in _ORIGIN_CATEGORIES.items() if re.search(pattern, clause))
+            if text in education:
+                if re.search(r"大学|学院|高校", clause):
+                    labels.add("院校专业")
+                if "训练" in clause:
+                    labels.add("专业训练")
+    return tuple(sorted(labels))
+
+
+def summarize_roster_origins(roster: Sequence[RosterCharacterContext]) -> dict[str, int]:
+    """Count each character once per supported category within the bounded roster."""
+    by_id: dict[str, set[str]] = {}
+    for item in roster:
+        labels = by_id.setdefault(item.character_id, set())
+        labels.update(label for label in item.narrative if label in _ORIGIN_CATEGORIES or label == "专业训练")
+    counts = Counter(label for labels in by_id.values() for label in labels or {"未明确"})
+    return dict(sorted(counts.items()))
+
+
 def _roster_item(
     character_id: str,
     record: Any,
@@ -253,10 +515,24 @@ def _roster_item(
     profile = _role_profile(record) or combat_profile
     personality = _nested(record, "personality")
     narrative = _nested(record, "basic_profile")
+    narrative_section = _nested(record, "narrative")
     visual = _nested(record, "phenotype")
     product = _nested(record, "product")
     release = _nested(record, "release")
     story = _nested(record, "story")
+    weapon = _nested(record, "weapon_design")
+    ability = _nested(record, "ability")
+    hook = _nested(record, "character_hook")
+    life = _nested(record, "life")
+    agent_profile = _nested(record, "agent_profile")
+    connections = _nested(life, "social_connections")
+    if not isinstance(connections, (list, tuple)):
+        connections = ()
+    relationship = next((
+        description for link in connections if isinstance(link, Mapping)
+        if (description := _first_text(link.get("description")))
+    ), None)
+    name_methods = _text_list(_nested(record, "name_design", "strategy"))
     source_class = _value(record, "source_class")
     try:
         source_class = RosterSourceClass(source_class) if source_class is not None else RosterSourceClass.CANON_PROJECT_CHARACTER
@@ -297,14 +573,64 @@ def _roster_item(
         combat_role_profile=profile,
         combat_source=combat_source or (_source(character_id, "explicit_combat_evidence", ContextAuthority.DETERMINISTIC_SEMANTICS, "explicit combat profile evidence") if profile is not None else None),
         personality=_text_list(_nested(personality, "surface_traits"), _nested(personality, "underlying_traits"), _nested(personality, "values")),
-        narrative=_text_list(_value(narrative, "occupation"), _value(record, "summary"), _value(record, "narrative")),
+        narrative=_text_list(
+            _value(narrative, "occupation"),
+            _value(record, "summary"),
+            _value(record, "narrative") if isinstance(_value(record, "narrative"), (str, Sequence)) else None,
+            _nested(narrative_section, "core_theme"),
+        ),
         visual=_text_list(_nested(visual, "visible_traits"), _value(record, "visual_tags")),
-        product=_text_list(_value(product, "roster_role"), _value(product, "availability")),
-        release=_text_list(_value(release, "version"), _value(release, "date")),
+        product=_text_list(
+            _value(product, "roster_role"),
+            _value(product, "availability"),
+            _nested(record, "gameplay", "rarity"),
+            _nested(record, "combat", "tentative_role"),
+        ),
+        release=_text_list(
+            _value(release, "version"),
+            _value(release, "date"),
+            _nested(record, "gameplay", "release_status"),
+        ),
         story_status=_text_list(_value(story, "status"), _value(record, "story_status")),
+        # WHY: first_impression carries the character's presence and silhouette.
+        # memorable_contrast is an "A, yet B" formula; leading with it taught the
+        # model to imitate the formula instead of the roster's design language.
+        lived_scenes=_text_list(
+            _nested(hook, "first_impression"),
+            _nested(hook, "memorable_contrast"),
+            _nested(hook, "visual_or_behavioral_motif"),
+            (_nested(personality, "habits") or ())[:3],
+            _nested(agent_profile, "speech_style"),
+            (_nested(life, "current_concerns") or ())[:2],
+        ),
+        personal_conflict=_first_text(
+            _nested(narrative_section, "personal_conflict"), *_text_list(_nested(personality, "contradictions")),
+        ),
+        private_interest=_first_text(*_text_list(_nested(life, "hobbies"))),
+        relationship_moment=relationship,
+        name_methods=name_methods,
+        # A display-only record can have migration notes in the review.
+        # These are not evidence of a creative naming decision.
+        name_transformation=_first_text(
+            _nested(record, "naming_review", "transformation"),
+            _nested(record, "name_design", "thematic_connection"),
+        ) if name_methods else None,
+        name_usage=_first_text(_nested(record, "name_design", "public_identity_connection")),
+        common_address=_first_text(_nested(record, "name", "common_address")),
+        signature_medium=_text_list(
+            (
+                f"武器《{_first_text(_nested(weapon, 'name'))}》（{_first_text(_nested(weapon, 'category')) or '媒介'}）："
+                f"{_first_text(_nested(weapon, 'form'), _nested(weapon, 'character_connection')) or ''}"
+            )
+            if isinstance(weapon, Mapping) and _first_text(_nested(weapon, "name"))
+            else None,
+            _nested(ability, "rule") if isinstance(ability, Mapping) and _value(ability, "status") != "none" else None,
+        ),
     )
     return replace(
         item,
+        # Keep inferred categories out of explicit signature overlap comparisons.
+        narrative=(*item.narrative, *_roster_origin_labels(record)),
         signature=RosterDesignSignatureV2(
             character_id=character_id,
             source_class=item.source_class,
@@ -348,7 +674,8 @@ def _coverage(items: Sequence[RosterCharacterContext]) -> RosterMetadataCoverage
         combat=level([item.combat_role_profile for item in items]),
         relationships=CoverageLevel.ABSENT,
         personality=level([item.personality for item in items]),
-        narrative=level([item.narrative for item in items]),
+        # Derived origin categories do not fill gaps in source narrative coverage.
+        narrative=level([(item.signature or item).narrative for item in items]),
         visual=level([item.visual for item in items]),
         product=level([item.product for item in items]),
         release=level([item.release for item in items]),
@@ -367,19 +694,39 @@ def _references(
         narrative = _value(facts, "narrative", facts)
         presentation = _value(facts, "presentation", facts)
         analysis = _value(record, "analysis")
+        combat_design = _value(analysis, "combat_design")
+        product_design = _value(analysis, "product_design")
+        differentiation = _value(analysis, "differentiation")
         provenance = _value(record, "provenance")
         source_ids = tuple(
             source_id
             for source_id, _ in _sorted_records(_value(provenance, "sources", ()))
+        )
+        raw_roles = (
+            _value(analysis, "combat_roles"),
+            _value(analysis, "normalized_roles"),
+            _value(combat_design, "combat_roles"),
+            [getattr(item, "value", item) for item in (_value(combat_design, "normalized_roles") or ())],
         )
         result.append(
             ReferencePrecedentContext(
                 reference_id=reference_id,
                 display_name=_first_text(_value(names, "canonical"), _value(identity, "name")),
                 game_id=_first_text(_value(identity, "game_id")),
-                roles=_text_list(_value(analysis, "combat_roles"), _value(analysis, "normalized_roles")),
-                narrative=_text_list(_value(narrative, "faction"), _value(narrative, "occupation"), _value(narrative, "affiliations")),
-                visual=_text_list(_value(presentation, "official_visual_tags"), _value(presentation, "official_character_keywords")),
+                roles=_text_list(*raw_roles),
+                narrative=_text_list(
+                    _value(narrative, "faction"),
+                    _value(narrative, "occupation"),
+                    _value(narrative, "affiliations"),
+                    _value(product_design, "narrative_hooks"),
+                ),
+                visual=_text_list(
+                    _value(presentation, "official_visual_tags"),
+                    _value(presentation, "official_character_keywords"),
+                    _value(product_design, "visual_hooks"),
+                    _value(product_design, "primary_selling_points"),
+                    (_value(differentiation, "strongest_differentiators") or ())[:2],
+                ),
                 source=_source(reference_id, "reference_corpus_character", ContextAuthority.REFERENCE_PRECEDENT, "precedent-only selector output"),
                 source_ids=source_ids,
                 selector_metadata=tuple(selector_metadata),
@@ -402,6 +749,170 @@ def _story_items(records: Mapping[str, Any] | Sequence[Any], limit: int) -> tupl
     return tuple(result)
 
 
+def summarize_naming_rules(rules: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """Project known methodology fields to public, fixed text; never copy examples."""
+    standalone_name = (
+        "A stylized personal name, transliteration, mononym, or chosen social name can stand alone. "
+        "Leave legal names and surnames unspecified unless the character's established identity needs them."
+    )
+    fallback = (
+        standalone_name,
+        "Use sound, social context and visual identity to compare display names across forms.",
+        "Optional cultural, literary, scientific, foreign-language, phonetic, and sound-design approaches may be used when they fit the character.",
+        "Do not invent etymology, copy roster/reference identities, or infer nationality from a name's language.",
+    )
+    if not isinstance(rules, Mapping):
+        return fallback
+    guidance: list[str] = []
+    strategy = rules.get("naming_strategy")
+    allowed = strategy.get("allowed", ()) if isinstance(strategy, Mapping) else ()
+    strategy_labels = {
+        "natural_naming": "日常姓名",
+        "family_background": "家庭与成长背景",
+        "classical_reference": "古典文化",
+        "literary_reference": "文学",
+        "mythological_reference": "神话",
+        "film_reference": "影视",
+        "theater_reference": "戏剧",
+        "music_reference": "音乐",
+        "visual_art_reference": "视觉艺术",
+        "historical_reference": "历史",
+        "religious_or_folklore_reference": "宗教与民俗",
+        "professional_metaphor": "职业隐喻",
+        "scientific_term": "科学术语",
+        "foreign_language_wordplay": "外语词源与双关",
+        "phonetic_reference": "音韵参照",
+        "transliteration": "音译",
+        "translation": "意译",
+        "sound_design": "纯音韵创作",
+        "stage_identity": "艺名",
+        "online_identity": "网络身份名",
+        "nickname_evolution": "口语昵称演化",
+    }
+    if isinstance(strategy, Mapping) and isinstance(allowed, Sequence) and not isinstance(allowed, (str, bytes)):
+        allowed_values = {item for item in allowed if isinstance(item, str)}
+        enabled_methods = [label for method, label in strategy_labels.items() if method in allowed_values]
+        if enabled_methods:
+            guidance.append(
+                "可用命名方法族：" + "、".join(enabled_methods) + "；按人物概念和语境选择，不设语言或文化来源配额。"
+            )
+        if strategy.get("references_optional") is True or strategy.get("no_forced_allusion") is True:
+            guidance.append("典故与文化引用是可选项；不为显得特别而强加来源。")
+
+    if isinstance(rules.get("principle"), str) and rules["principle"].strip():
+        guidance.append("姓名应服务于人物身份与生活语境；典故可选，音韵和日常来历同样成立。")
+
+    forbidden_defaults = rules.get("forbidden_defaults")
+    if isinstance(forbidden_defaults, Mapping) and (
+        (isinstance(forbidden_defaults.get("rule"), str) and forbidden_defaults["rule"].strip())
+        or forbidden_defaults.get("values")
+    ):
+        guidance.append("不要套用固定默认名或样板名；依据人物身份与语境提出姓名。")
+
+    identity = rules.get("identity_rules")
+    if isinstance(identity, Mapping):
+        alias_requires_origin = any(
+            isinstance(identity.get(key), Mapping)
+            and identity[key].get("must_have_social_origin") is True
+            for key in ("aliases", "codename")
+        )
+        if alias_requires_origin:
+            guidance.append("选择昵称或代号时，给出可信的社交来历；这些身份形式不是必选项。")
+        use_requires_origin = any(
+            isinstance(identity.get(key), Mapping)
+            and identity[key].get("must_have_origin_and_current_use") is True
+            for key in ("stage_name", "online_handle")
+        )
+        if use_requires_origin:
+            guidance.append("艺名或网络称呼应有当前使用场景与来历，但不要求每个角色使用这类身份。")
+
+        optional_identity_forms = [
+            label
+            for key, label in (
+                ("legal_name", "法定姓名"),
+                ("native_name", "原生姓名"),
+                ("localized_name", "本地化姓名"),
+                ("aliases", "别名"),
+                ("codename", "代号"),
+                ("stage_name", "艺名"),
+                ("online_handle", "网络称呼"),
+            )
+            if isinstance(identity.get(key), Mapping)
+            and identity[key].get("required") is False
+        ]
+        if optional_identity_forms:
+            guidance.append("姓名形态按人物需要选择；以下形式均非必填：" + "、".join(optional_identity_forms) + "。")
+
+    origins = rules.get("allowed_codename_origins")
+    if isinstance(origins, Sequence) and not isinstance(origins, (str, bytes)):
+        origin_labels = {
+            "professional_alias": "职业圈",
+            "stage_identity": "演出",
+            "online_identity": "网络社群",
+            "team_or_band_name": "团队",
+            "creator_signature": "创作署名",
+            "competition_nickname": "竞赛",
+            "project_call_sign": "项目呼号",
+            "industry_name": "行业圈层",
+            "work_alias": "工作关系",
+        }
+        enabled_origins = [
+            label for origin, label in origin_labels.items() if origin in origins
+        ]
+        if enabled_origins:
+            guidance.append("可选代号来历包括：" + "、".join(enabled_origins) + "。")
+
+    reference_rules = rules.get("reference_rules")
+    if isinstance(reference_rules, Mapping):
+        if reference_rules.get("direct_famous_myth_name_as_ordinary_surname"):
+            guidance.append("不要把知名神话人物名直接套作普通姓氏。")
+        if reference_rules.get("direct_song_title_as_name"):
+            guidance.append("不要直接搬用歌曲标题作为人物姓名。")
+        if reference_rules.get("must_not_copy"):
+            guidance.append("参考材料仅用于比较，不照搬其姓名或标志性身份。")
+
+    background = rules.get("background_rules")
+    if isinstance(background, Mapping):
+        if background.get("name_language_does_not_determine_nationality") is True:
+            guidance.append("Do not infer nationality from the language of a name.")
+        if background.get("international_background_allowed") is True:
+            guidance.append("International or localized name backgrounds are allowed when supported by character context.")
+        if background.get("non_chinese_name_does_not_require_foreigner_exposition") is True:
+            guidance.append("A non-Chinese name does not require foreign nationality or explanatory exposition.")
+        if background.get("local_born_non_chinese_name_allowed") is True:
+            guidance.append("A locally born person may use a non-Chinese name.")
+        if background.get("localized_identity_may_be_primary_display_name") is True:
+            guidance.append("A localized identity may be the primary display name when it fits the person.")
+
+    review = rules.get("review")
+    if isinstance(review, Mapping):
+        checks = review.get("required_checks")
+        review_labels = {
+            "searchability": "检索辨识度",
+            "pronounceability": "口语易读",
+            "distinctiveness": "差异度",
+            "ui_length": "界面显示长度",
+            "nickname_potential": "昵称延展性",
+            "character_fit": "人物适配度",
+            "social_origin": "社会来历",
+            "spoiler_safety": "剧透安全",
+        }
+        if isinstance(checks, Sequence) and not isinstance(checks, (str, bytes)):
+            enabled_checks = [
+                label for check, label in review_labels.items() if check in checks
+            ]
+            if enabled_checks:
+                guidance.append("人工审阅：" + "、".join(enabled_checks) + "；这些是检查维度，不是命名配额。")
+
+    first_roster = rules.get("first_seven_roster")
+    if isinstance(first_roster, Mapping):
+        if first_roster.get("enforce_nationality_quota") is False:
+            guidance.append("不设置国籍或姓名语言配额。")
+        if first_roster.get("public_alias_identity_recommended") is True:
+            guidance.append("可按社交语境考虑公开别名，但不要求每个角色都有别名。")
+    return (standalone_name, *dict.fromkeys(guidance)) if guidance else fallback
+
+
 def assemble_character_planning_context_v2(
     plan: CharacterDesignPlan,
     *,
@@ -422,6 +933,8 @@ def assemble_character_planning_context_v2(
     story_records: Mapping[str, Any] | Sequence[Any] = (),
     story_repository: Any | None = None,
     drafts: Sequence[Mapping[str, Any]] = (),
+    naming_rules: Mapping[str, Any] | None = None,
+    world_ability_canon: Sequence[str] = (),
     limits: ContextAssemblyLimits | None = None,
     snapshot_id: str | None = None,
 ) -> CharacterPlanningContextV2:
@@ -439,9 +952,13 @@ def assemble_character_planning_context_v2(
             if isinstance(registry, Mapping):
                 canon_records.update({str(key): value for key, value in registry.items()})
     canon_records = canon_records or {}
+    ordered_canon = _ordered_canon_records(
+        canon_records,
+        requested_affiliation_id=plan.parsed_intent.requested_affiliation_id,
+    )
     canon = tuple(
         _canon_item(key, record, "record", "existing resolver/adapter evidence")
-        for key, record in _sorted_records(canon_records)[: limits.max_canon_items]
+        for key, record in ordered_canon[: limits.max_canon_items]
     )
 
     roster_records: list[tuple[str, Any]] = []
@@ -602,5 +1119,7 @@ def assemble_character_planning_context_v2(
         roster_coverage=coverage,
         roster_signatures=tuple(item.signature for item in roster if item.signature is not None),
         overlap_evidence=_overlap(tuple(item.signature for item in roster if item.signature is not None)),
+        naming_craft_principles=summarize_naming_rules(naming_rules),
+        world_ability_canon=tuple(world_ability_canon),
         limits=limits,
     )

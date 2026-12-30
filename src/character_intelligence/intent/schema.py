@@ -173,6 +173,10 @@ class CharacterDesignIntent:
     gender_requirement: ExplicitGenderRequirement | None = None
     combat_role_profile: CombatRoleProfile | None = None
     requested_affiliation_id: str | None = None
+    requested_sub_unit: str | None = None
+    playable: bool | None = None
+    rarity_tier: str | None = None
+    legal_age_status: str | None = None
 
     def __post_init__(self) -> None:
         for field_name in ("role_type", "target_audience"):
@@ -201,6 +205,20 @@ class CharacterDesignIntent:
             if not self.requested_affiliation_id.startswith("faction_"):
                 raise ValueError("requested_affiliation_id must be a Canon faction ID")
             object.__setattr__(self, "requested_affiliation_id", self.requested_affiliation_id.strip())
+        if self.requested_sub_unit is not None:
+            if not isinstance(self.requested_sub_unit, str) or not self.requested_sub_unit.strip():
+                raise ValueError("requested_sub_unit must be a non-empty string or None")
+            object.__setattr__(self, "requested_sub_unit", self.requested_sub_unit.strip())
+        if self.playable is not None and not isinstance(self.playable, bool):
+            raise TypeError("playable must be a bool or None")
+        if self.rarity_tier is not None and self.rarity_tier not in {"A", "S"}:
+            raise ValueError("rarity_tier must be 'A', 'S', or None")
+        if self.legal_age_status is not None and self.legal_age_status not in {
+            "adult",
+            "minor",
+            "unknown",
+        }:
+            raise ValueError("legal_age_status must be 'adult', 'minor', 'unknown', or None")
         profile = self.combat_role_profile
         if profile is None:
             profile = CombatRoleProfile()
@@ -237,6 +255,14 @@ class CharacterDesignIntent:
         }
         if self.gender_requirement is not None:
             result["gender_requirement"] = self.gender_requirement.to_dict()
+        if self.requested_sub_unit is not None:
+            result["requested_sub_unit"] = self.requested_sub_unit
+        if self.playable is not None:
+            result["playable"] = self.playable
+        if self.rarity_tier is not None:
+            result["rarity_tier"] = self.rarity_tier
+        if self.legal_age_status is not None:
+            result["legal_age_status"] = self.legal_age_status
         return result
 
     @classmethod
@@ -276,4 +302,8 @@ class CharacterDesignIntent:
             ),
             combat_role_profile=profile,
             requested_affiliation_id=payload.get("requested_affiliation_id"),
+            requested_sub_unit=payload.get("requested_sub_unit"),
+            playable=payload.get("playable"),
+            rarity_tier=payload.get("rarity_tier"),
+            legal_age_status=payload.get("legal_age_status"),
         )

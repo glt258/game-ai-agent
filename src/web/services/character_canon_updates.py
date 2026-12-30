@@ -1,14 +1,16 @@
-"""Explicit, allowlisted updates to an existing Character Canon record."""
+"""Explicit creation and allowlisted updates to the local Character Registry."""
 
 from __future__ import annotations
 
 import copy
+import hashlib
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
 import yaml
-from yaml.nodes import MappingNode, ScalarNode
+from yaml.nodes import MappingNode, ScalarNode, SequenceNode
 
 from agents.canon_checker import CanonChecker, CanonCheckStatus
 from agents.character_generation import CharacterDraft
@@ -19,10 +21,12 @@ from character_intelligence.weapon_design import (
 
 from ..errors import WebApplicationError
 from ..schemas.canon import CanonEntityDetailDTO
+from ..schemas.characters import CharacterDraftDTO, CharacterDraftProposalDTO
 from .canon import CanonEntityNotFoundError, CanonReadApplication, canon_record_fingerprint
 from .canon_storage import (
     CanonResourceWriteConflictError,
     atomic_write_canon_resource,
+    canon_resource_lock,
 )
 
 CHARACTER_CANON_EDIT_FIELDS: dict[str, str] = {
@@ -200,7 +204,7 @@ def validate_character_canon_patch(changes: Mapping[str, Any]) -> None:
 
 
 class CanonCharacterUpdateApplication:
-    """Write a human-approved allowlist patch into the existing Canon Registry."""
+    """Write human-confirmed character profiles into the configured Canon Registry."""
 
     def __init__(
         self,
@@ -236,6 +240,61 @@ class CanonCharacterUpdateApplication:
                 "The selected Canon character no longer exists.",
                 404,
             ) from error
+
+    def publication_id(self, proposal_id: str) -> str | None:
+        character_id = _publication_character_id(proposal_id)
+        record = self.canon_service.resolver.characters.get(character_id)
+        if record is not None and _mapping(record.get("studio_origin")).get("proposal_id") == proposal_id:
+            return character_id
+        return None
+
+    def create_from_review(
+        self,
+        proposal_id: str,
+        revision: int,
+        draft: CharacterDraftDTO,
+        proposal: CharacterDraftProposalDTO,
+        combat_reason: str | None,
+    ) -> str:
+        """Append exactly one record after the caller verifies the saved review."""
+        character_id = _publication_character_id(proposal_id)
+        path = self._registry_path()
+        with canon_resource_lock(path):
+            try:
+                original = path.read_bytes()
+                document = self._load_document(original)
+                characters = document["characters"]
+                siblings = [row for row in characters if isinstance(row, dict) and row.get("id") == character_id]
+                if siblings:
+                    if len(siblings) != 1 or _mapping(siblings[0].get("studio_origin")).get("proposal_id") != proposal_id:
+                        raise _write_error("CANON_CHARACTER_ID_CONFLICT", "正式角色 ID 已被占用。", 409)
+                    self._refresh_resolver_records(character_id, siblings[0])
+                    return character_id
+                if character_id in self.canon_service.resolver.characters:
+                    raise _write_error("CANON_SOURCE_CHANGED", "角色目录已变化，请重新载入后再试。", 409)
+                name_key = _name_key(draft.name)
+                if any(
+                    _name_key(_text(_mapping(row.get("name")).get("display_name")) or "") == name_key
+                    for row in characters if isinstance(row, Mapping)
+                ):
+                    raise _write_error("CANON_CHARACTER_NAME_CONFLICT", "正式世界观中已有同名角色，请修改草稿姓名后重试。", 409)
+                city_id = _publication_city(path.parent.parent)
+                record = _new_character_record(
+                    character_id, proposal_id, revision, draft, proposal, city_id, combat_reason,
+                )
+                # Validate the read projection before publishing it to the shared index.
+                self._detail_for_candidate(character_id, record)
+                serialized = _append_character_record(original.decode("utf-8"), record)
+                expected = {**document, "characters": [*characters, record]}
+                if yaml.safe_load(serialized) != expected:
+                    raise _write_error("CANON_CREATE_PRESERVATION_FAILED", "无法安全加入正式世界观，草稿已保留。", 500)
+                atomic_write_canon_resource(path, serialized.encode("utf-8"), expected_original=original)
+            except CanonResourceWriteConflictError as error:
+                raise _write_error("CANON_SOURCE_CHANGED", "角色目录已变化，请重新载入后再试。", 409) from error
+            except (OSError, yaml.YAMLError) as error:
+                raise _write_error("CANON_WRITE_FAILED", "正式角色未能写入，草稿已保留。", 500) from error
+            self._refresh_resolver_records(character_id, record)
+            return character_id
 
     def preview(
         self,
@@ -472,7 +531,10 @@ class CanonCharacterUpdateApplication:
         return candidate_reader.get(character_id)
 
     def _refresh_resolver_records(self, character_id: str, record: Mapping[str, Any]) -> None:
-        self.canon_service.replace_character_record(character_id, record)
+        if character_id in self.canon_service.resolver.characters:
+            self.canon_service.replace_character_record(character_id, record)
+        else:
+            self.canon_service.add_character_record(character_id, record)
         if self.checker.context.resolver is not self.canon_service.resolver:
             self.checker.context.resolver.characters[character_id] = copy.deepcopy(dict(record))
 
@@ -493,7 +555,7 @@ class CanonCharacterUpdateApplication:
         return path
 
     @staticmethod
-    def _load_record(source: bytes, character_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    def _load_document(source: bytes) -> dict[str, Any]:
         try:
             document = yaml.safe_load(source.decode("utf-8"))
         except (UnicodeDecodeError, yaml.YAMLError) as error:
@@ -508,6 +570,11 @@ class CanonCharacterUpdateApplication:
                 "The configured Character Registry has an invalid structure.",
                 500,
             )
+        return document
+
+    @staticmethod
+    def _load_record(source: bytes, character_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        document = CanonCharacterUpdateApplication._load_document(source)
         try:
             record = _find_character_record(document, character_id)
         except LookupError as error:
@@ -517,6 +584,134 @@ class CanonCharacterUpdateApplication:
                 404,
             ) from error
         return document, record
+
+
+def _publication_character_id(proposal_id: str) -> str:
+    # The same saved draft has one identity across clicks, restarts and retries.
+    return "char_studio_" + hashlib.sha256(proposal_id.encode("utf-8")).hexdigest()[:24]
+
+
+def _name_key(name: str) -> str:
+    return unicodedata.normalize("NFKC", name).strip().casefold()
+
+
+def _publication_city(root: Path) -> str:
+    # Use the configured world's established city. A multi-city world needs
+    # an explicit city choice rather than borrowing another character's location.
+    path = root / "locations" / "cities.yaml"
+    try:
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError) as error:
+        raise _write_error("CANON_PUBLICATION_CITY_REQUIRED", "无法读取项目的正式城市资料。", 422) from error
+    rows = _mapping(document).get("cities")
+    cities = {
+        row["id"] for row in rows
+        if isinstance(row, Mapping) and row.get("canon_status") == "established" and _text(row.get("id"))
+    } if isinstance(rows, list) else set()
+    if len(cities) != 1:
+        raise _write_error("CANON_PUBLICATION_CITY_REQUIRED", "请先确认新角色所在的正式城市。", 422)
+    return next(iter(cities))
+
+
+def _new_character_record(
+    character_id: str,
+    proposal_id: str,
+    revision: int,
+    draft: CharacterDraftDTO,
+    proposal: CharacterDraftProposalDTO,
+    city_id: str,
+    combat_reason: str | None,
+) -> dict[str, Any]:
+    if proposal.playable is None or (proposal.playable and proposal.rarity is None):
+        raise _write_error("CANON_PUBLICATION_PLAYABILITY_REQUIRED", "请在角色概览确认角色用途，并为可玩角色选择 A 或 S 稀有度。", 422)
+    if proposal.playable and not combat_reason:
+        raise _write_error("CANON_PUBLICATION_COMBAT_REASON_REQUIRED", "请填写角色为什么参与危险行动。", 422)
+    if not proposal.playable and proposal.rarity is not None:
+        raise _write_error("CANON_PUBLICATION_NPC_RARITY", "请在角色概览将 NPC 的稀有度设为未确定。", 422)
+    # Empty arrays preserve unestablished facts. Relationship ideas, permissions
+    # and unconfirmed equipment remain in the proposal. Deployment is unreleased.
+    return {
+        "id": character_id,
+        "name": {
+            "mode": "fixed", "display_name": draft.name, "common_address": draft.name,
+            "legal_name": None, "native_name": None, "localized_name": None,
+            "aliases": [], "codename": None, "stage_name": None, "online_handle": None,
+        },
+        "name_design": {
+            "strategy": [], "references": [], "linguistic_notes": "", "thematic_connection": "",
+            "public_identity_connection": "", "design_notes": "",
+        },
+        "naming_review": {
+            "display_name": draft.name, "legal_or_native_name": "未设定",
+            "codename_or_stage_name": "未单独设定", "naming_strategy": "使用用户确认的主称呼",
+            "reference": "未引用", "transformation": "按草稿确认的主称呼录入",
+            "character_fit": "以本次人工定稿为准", "player_memory_fit": "以本次人工定稿为准",
+            "naturalness_check": "保留人工确认的称呼",
+        },
+        "basic_profile": {
+            "legal_age_status": draft.legal_age_status, "gender": draft.gender, "occupation": draft.occupation,
+        },
+        "geography": {
+            "current_city_id": city_id, "home_district_id": None, "primary_activity_areas": [], "origin_context": None,
+        },
+        "phenotype": {"category": "baseline_humanoid", "visible_traits": [], "design_notes": proposal.visual_direction or ""},
+        "identity": {
+            "faction_id": draft.faction_id, "division_ids": [], "roles": [draft.social_role],
+            "responsibilities": [], "assignments": [], "explicit_grants": [],
+        },
+        "character_hook": {"first_impression": draft.design_pitch, "visual_or_behavioral_motif": "", "memorable_contrast": ""},
+        "personality": {
+            "surface_traits": draft.personality, "underlying_traits": [], "values": [],
+            "contradictions": [], "dislikes": [], "habits": [],
+        },
+        "life": {"current_concerns": [], "routine": [], "hobbies": [], "social_connections": []},
+        "narrative": {
+            "background": draft.background, "core_theme": "", "personal_conflict": "",
+            "story_entry_points": [draft.story_hook], "growth_direction": "", "relationship_to_main_conflict": "currently_none",
+        },
+        "ability": {
+            "status": "stable", "rule": draft.ability_concept, "trigger": None, "limitation": None,
+            "everyday_uses": [], "professional_uses": [], "risks": [],
+        },
+        "gameplay": {
+            "playable": proposal.playable, "rarity": proposal.rarity,
+            "release_status": "unreleased" if proposal.playable else "npc_only",
+        },
+        "combat": {
+            "combat_participation_reason": combat_reason or "", "tentative_role": "none", "notes": "",
+        },
+        "agent_profile": {
+            "knowledge_style": draft.knowledge_scope, "speech_style": "", "communication_habits": [],
+            "default_information_behavior": "", "sensitive_topics": [],
+        },
+        "canon_constraints": [],
+        "tags": [],
+        "studio_origin": {"proposal_id": proposal_id, "revision": revision},
+    }
+
+
+def _append_character_record(source: str, record: dict[str, Any]) -> str:
+    """Insert a YAML item while preserving existing bytes, comments and order."""
+    root = yaml.compose(source)
+    items = _yaml_mapping_value(root, "characters") if isinstance(root, MappingNode) else None
+    if not isinstance(items, SequenceNode) or (items.flow_style and items.value):
+        raise _write_error("CANON_REGISTRY_INVALID", "正式角色目录的格式无法安全追加。", 422)
+    block = yaml.safe_dump([record], allow_unicode=True, sort_keys=False)
+    eol = "\r\n" if "\r\n" in source else "\n"
+    if items.flow_style:  # An empty inline list has no item indentation.
+        block = _indent_yaml_block(block, '  ').replace("\n", eol)
+        return source[:items.start_mark.index].rstrip(" \t") + eol + block + source[items.end_mark.index:]
+    indent = items.start_mark.column
+    lines = source.splitlines(keepends=True)
+    offset = (
+        len(source) if items.end_mark.index == len(source)
+        else sum(len(line) for line in lines[:items.end_mark.line])
+    )
+    before, after = source[:offset], source[offset:]
+    if before and not before.endswith(("\n", "\r")):
+        before += eol
+    block = _indent_yaml_block(block, ' ' * indent).replace("\n", eol)
+    return before + block + after
 
 
 def _write_error(
@@ -653,6 +848,7 @@ def _project_draft_fields(record: Mapping[str, Any]) -> dict[str, Any]:
         _text(narrative.get("core_theme")),
         _text(narrative.get("personal_conflict")),
         _text(narrative.get("growth_direction")),
+        _text(narrative.get("background")),
         *_strings(life.get("current_concerns")),
         *_strings(life.get("routine")),
         *_strings(life.get("hobbies")),
