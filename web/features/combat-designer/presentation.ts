@@ -17,6 +17,7 @@ export type NumericPresentationEntry = {
   label: string;
   value: string;
   unit: string;
+  target_id?: string | null;
   level_12: string | null;
   level_15: string | null;
   level_values: string[];
@@ -55,6 +56,8 @@ const ACTION_KIND_LABELS: Record<string, string> = {
 };
 
 const EVENT_LABELS: Record<string, string> = {
+  combat_start: "进入战斗时",
+  second_hit: "E 二段实际命中时",
   direct_hit: "直接命中时",
   skill_hit: "技能命中时",
   on_use: "施放时",
@@ -733,20 +736,30 @@ export function diffNumericLevels(before: unknown, after: unknown): NumericLevel
     : [{level: index + 1, before: String(before[index]), after: String(value)}]);
 }
 
-export function numericGroupId(authoringId: string): NumericGroupId {
-  const constellation = /^c([1-6])_/i.exec(authoringId);
-  if (constellation) return `C${constellation[1]}` as NumericGroupId;
-  const slot = /^(basic_attack|passive|support|e|q|r)_/i.exec(authoringId);
-  if (slot) return slot[1].toLowerCase() as NumericGroupId;
-  const typedSlot = /^(?:damage|heal|shield|resource|skill|mode)_(basic_attack|normal_attack|passive|support|e|q|r)_/i.exec(authoringId);
-  return typedSlot ? typedSlot[1].replace("normal_attack", "basic_attack").toLowerCase() as NumericGroupId : "other";
+export function numericGroupId(authoringId: string, targetId?: string | null): NumericGroupId {
+  for (const candidate of [authoringId, targetId ?? ""]) {
+    if (!candidate) continue;
+    const constellation = /^c([1-6])_/i.exec(candidate);
+    if (constellation) return `C${constellation[1]}` as NumericGroupId;
+    const slot = /^(basic_attack|normal_attack|ba|passive|support|e|q|r)_/i.exec(candidate);
+    if (slot) {
+      const normalized = slot[1].toLowerCase();
+      return (normalized === "ba" || normalized === "normal_attack" ? "basic_attack" : normalized) as NumericGroupId;
+    }
+    const typedSlot = /^(?:damage|heal|shield|resource|skill|mode)_(basic_attack|normal_attack|ba|passive|support|e|q|r)_/i.exec(candidate);
+    if (typedSlot) {
+      const normalized = typedSlot[1].toLowerCase();
+      return (normalized === "ba" || normalized === "normal_attack" ? "basic_attack" : normalized) as NumericGroupId;
+    }
+  }
+  return "other";
 }
 
 export function groupAuthoringNumbers(values: NumericPresentationEntry[]): NumericPresentationGroup[] {
   const grouped = new Map<NumericGroupId, NumericPresentationEntry[]>(
     SLOT_GROUPS.map((group) => [group.id, []]),
   );
-  for (const value of values) grouped.get(numericGroupId(value.authoring_id))?.push(value);
+  for (const value of values) grouped.get(numericGroupId(value.authoring_id, value.target_id))?.push(value);
   return SLOT_GROUPS
     .map((group) => ({...group, values: grouped.get(group.id) ?? []}))
     .filter((group) => group.values.length > 0);

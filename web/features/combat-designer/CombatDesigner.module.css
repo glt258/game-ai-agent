@@ -293,6 +293,92 @@
 .combatDesignerRoot :global(.combat-design-first-actions) { display: grid; grid-template-columns: minmax(180px, 1fr) minmax(240px, 1.25fr) auto; align-items: end; gap: 12px; min-width: 0; }
 .combatDesignerRoot :global(.combat-design-first-actions > div) { display: grid; gap: 6px; min-width: 0; }
 .combatDesignerRoot :global(.combat-design-first-save-state) { margin: 0; color: var(--muted); font-size: 12px; }
+.combatDesignerRoot :global(.full-kit-actions),
+.combatDesignerRoot :global(.full-kit-progress) {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  min-width: 0; gap: 12px; padding: 14px; border: 1px solid var(--accent-border);
+  border-radius: 10px; background: var(--accent-soft); overflow-wrap: anywhere;
+}
+.combatDesignerRoot :global(.full-kit-actions > div) { display: grid; gap: 6px; justify-items: start; flex: 1 1 260px; }
+.combatDesignerRoot :global(.full-kit-actions p) { margin: 0; line-height: 1.6; color: var(--muted); font-size: 13px; }
+.combatDesignerRoot :global(.full-kit-actions > button) { min-height: 44px; min-width: 168px; }
+.combatDesignerRoot :global(.full-kit-progress progress) { flex: 1; min-width: 90px; max-width: 100%; accent-color: var(--accent); }
+.combatDesignerRoot :global(.full-kit-recovery) { flex: 1 1 100%; min-width: 0; }
+.combatDesignerRoot :global(.full-kit-recovery-actions),
+.combatDesignerRoot :global(.full-kit-restart-dialog footer) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.combatDesignerRoot :global(.full-kit-recovery-actions button) {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px 10px;
+  min-height: 42px;
+}
+.combatDesignerRoot :global(.full-kit-recovery-actions button span) {
+  padding-left: 10px;
+  border-left: 1px solid currentColor;
+  font-size: 12px;
+  font-weight: 500;
+}
+.combatDesignerRoot :global(.full-kit-recovery > p) { margin: 8px 0 0; color: var(--muted); font-size: 13px; }
+.combatDesignerRoot :global(.full-kit-restart-dialog) {
+  width: min(460px, calc(100% - 32px));
+  max-height: calc(100dvh - 40px);
+  margin: auto;
+  padding: 22px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  color: var(--text);
+  background: var(--panel);
+  box-shadow: 0 16px 54px rgb(0 0 0 / 22%);
+  overflow-wrap: anywhere;
+}
+.combatDesignerRoot :global(.full-kit-restart-dialog::backdrop) { background: rgb(12 19 30 / 52%); }
+.combatDesignerRoot :global(.full-kit-restart-dialog h3) { margin: 0; font-size: 19px; line-height: 1.45; }
+.combatDesignerRoot :global(.full-kit-restart-dialog p) { margin: 14px 0; font-size: 14px; line-height: 1.6; }
+.combatDesignerRoot :global(.full-kit-restart-dialog p[role="alert"]) { color: var(--danger); }
+.combatDesignerRoot :global(.full-kit-restart-dialog footer) { justify-content: flex-end; margin-top: 20px; }
+.combatDesignerRoot :global(.full-kit-budget-comparison) {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.combatDesignerRoot :global(.full-kit-budget-comparison > div) {
+  display: grid;
+  gap: 4px;
+  padding: 12px;
+  border-radius: 9px;
+  background: var(--panel-raised);
+}
+.combatDesignerRoot :global(.full-kit-budget-comparison > div:first-child) { background: var(--accent-soft); color: var(--accent-strong); }
+.combatDesignerRoot :global(.full-kit-budget-comparison span) { font-size: 12px; }
+.combatDesignerRoot :global(.full-kit-budget-comparison strong) { font-size: 14px; }
+@media (max-width: 600px) {
+  .combatDesignerRoot :global(.full-kit-recovery-actions button) { width: 100%; }
+  .combatDesignerRoot :global(.full-kit-restart-dialog) { padding: 18px; }
+}
+.combatDesignerRoot :global(.full-kit-plan-source) { display: flex; align-items: center; gap: 8px; font-size: 13px; line-height: 1.6; }
+.combatDesignerRoot :global(.full-kit-plan-source input) { flex-shrink: 0; accent-color: var(--accent); }
+.combatDesignerRoot :global(.saved-kit-numbers h2) { font-size: 17px; margin: 0 0 12px; }
+.combatDesignerRoot :global(.saved-kit-numbers > div) {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(250px, 100%), 1fr)); gap: 8px;
+}
+.combatDesignerRoot :global(.saved-kit-numbers article) {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-content: start; gap: 8px;
+  padding: 12px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+  font-size: 13px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums;
+}
+.combatDesignerRoot :global(.saved-kit-numbers article > span) { color: var(--accent); font-weight: 650; }
+.combatDesignerRoot :global(.saved-kit-numbers details) { grid-column: 1 / -1; color: var(--muted); font-size: 12px; }
+.combatDesignerRoot :global(.saved-kit-numbers summary) { cursor: pointer; line-height: 1.6; }
+.combatDesignerRoot :global(.saved-kit-numbers ol) { padding: 0; list-style: none; line-height: 1.8; }
+.combatDesignerRoot :global(.combat-design-first-advanced .combat-design-first-actions) {
+  margin-block: 14px; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+}
 .combatDesignerRoot :global(.combat-design-first-history select),
 .combatDesignerRoot :global(.combat-authoring-draft-manager select),
 .combatDesignerRoot :global(.combat-authoring-draft-rename input) { width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box; }
@@ -336,13 +422,15 @@
 }
 
 .combatDesignerRoot :global(.combat-workspace-unified .combat-designer-header) {
+  position: relative;
+  z-index: 25;
   flex: 0 0 48px;
   min-height: 48px;
   align-items: center;
   gap: 10px;
   margin: 0;
   padding: 0 2px 5px;
-  overflow: hidden;
+  overflow: visible;
 }
 
 .combatDesignerRoot :global(.combat-workspace-unified .combat-header-identity) {
@@ -412,8 +500,7 @@
   gap: 4px;
   margin: 0;
   padding: 0 0 4px;
-  overflow-x: auto;
-  overflow-y: hidden;
+  overflow: visible;
   border-bottom: 1px solid var(--border);
   background: var(--background);
   scrollbar-width: thin;
@@ -469,7 +556,7 @@
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 10px 4px 58px 0;
+  padding: 10px 4px 64px 0;
   scrollbar-width: thin;
 }
 
@@ -477,21 +564,22 @@
 .combatDesignerRoot :global(.combat-workspace-unified .combat-authoring-draft[data-workspace-panel="skills"] .combat-authoring-saved-states) { display: none; }
 .combatDesignerRoot :global(.combat-workspace-unified .combat-authoring-draft[data-workspace-panel="skills"] .combat-creative-runtime-status) { gap: 5px; padding: 8px 10px; }
 .combatDesignerRoot :global(.combat-workspace-unified .combat-authoring-draft[data-workspace-panel="skills"] .combat-creative-runtime-status > p),
-.combatDesignerRoot :global(.combat-workspace-unified .combat-authoring-draft[data-workspace-panel="skills"] .combat-creative-runtime-status > label) { display: none; }
+.combatDesignerRoot :global(.combat-workspace-unified .combat-authoring-draft[data-workspace-panel="skills"] .combat-creative-runtime-status > label:not(.combat-runtime-gap-acknowledgement)) { display: none; }
 .combatDesignerRoot :global(.combat-workspace-unified .combat-authoring-draft[data-workspace-panel="skills"] .combat-authoring-header > span) { display: none; }
 .combatDesignerRoot :global(.combat-workspace-unified .combat-authoring-skill-editor) { display: grid; align-content: start; gap: 10px; min-width: 0; margin: 0; padding: 14px; }
 .combatDesignerRoot :global(.combat-workspace-unified .combat-authoring-skill-editor legend) { padding: 0 5px; font-weight: 700; }
 .combatDesignerRoot :global(.combat-workspace-unified .combat-authoring-skill-editor > label) { display: grid; gap: 5px; }
-.combatDesignerRoot :global(.combat-workspace-unified .combat-authoring-skill-editor input),
+.combatDesignerRoot :global(.combat-workspace-unified .combat-authoring-skill-editor input:not([type="checkbox"]):not([type="radio"])),
 .combatDesignerRoot :global(.combat-workspace-unified .combat-authoring-skill-editor textarea) { width: 100%; box-sizing: border-box; }
 .combatDesignerRoot :global(.combat-workspace-unified .combat-authoring-footer) {
   position: sticky;
   bottom: 0;
-  z-index: 5;
-  margin: 0 -4px 0 0;
-  padding: 9px 4px 8px 0;
-  background: var(--background);
-  box-shadow: 0 -8px 18px color-mix(in srgb, var(--background), transparent 12%);
+  z-index: 10;
+  margin: 4px 0 0;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+  box-shadow: 0 -6px 16px color-mix(in srgb, var(--panel), transparent 15%);
 }
 
 .combatDesignerRoot :global(.combat-workspace-unified .combat-skill-editor-layout) { grid-template-columns: minmax(160px, 200px) minmax(0, 1fr); gap: 12px; align-items: start; }
@@ -516,14 +604,12 @@
 .combatDesignerRoot :global(.combat-workspace-unified .combat-markdown-preview ol) { display: grid; gap: 5px; margin: 0; padding-left: 24px; }
 .combatDesignerRoot :global(.combat-workspace-unified .combat-markdown-preview code) { border-radius: 3px; padding: 1px 4px; background: var(--panel-raised); font-family: ui-monospace, monospace; }
 .combatDesignerRoot :global(.combat-workspace-unified .combat-design-first-review .combat-ai-actions) {
-  position: sticky;
-  bottom: 0;
-  z-index: 4;
-  margin: 0 -14px -14px;
-  padding: 10px 14px 12px;
-  border-top: 1px solid var(--border);
-  background: var(--panel);
-  box-shadow: 0 -8px 18px color-mix(in srgb, var(--panel), transparent 10%);
+  position: static;
+  margin: 0;
+  padding: 0;
+  border-top: 0;
+  background: transparent;
+  box-shadow: none;
 }
 
 .combatDesignerRoot :global(.combat-product-dialog-backdrop) { position: fixed; inset: 0; z-index: 2000; display: grid; place-items: center; padding: 18px; background: rgb(10 14 24 / 55%); }
@@ -537,3 +623,351 @@
   .combatDesignerRoot :global(.combat-workspace-unified > .combat-designer-layout) { grid-template-columns: minmax(205px, 235px) minmax(0, 1fr); gap: 8px; }
   .combatDesignerRoot :global(.combat-workspace-unified .combat-designer-header-actions > .combat-context-chip) { display: none; }
   .combatDesignerRoot :global(.combat-workspace-unified .combat-skill-editor-layout) { grid-template-columns: minmax(130px, 160px) minmax(0, 1fr); } }
+
+/* Calm minimal workspace styles for saved Design-first drafts */
+.combatDesignerRoot :global(.combat-authoring-draft-minimal) {
+  gap: 12px;
+}
+.combatDesignerRoot :global(.combat-authoring-draft-minimal > .combat-authoring-heading) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+.combatDesignerRoot :global(.combat-authoring-draft-minimal > .combat-authoring-heading h3) {
+  margin: 0;
+  font-size: 18px;
+}
+.combatDesignerRoot :global(.combat-minimal-growth-switch) {
+  display: inline-flex;
+  gap: 6px;
+  padding: 4px;
+  width: fit-content;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+}
+.combatDesignerRoot :global(.combat-minimal-diagnostics),
+.combatDesignerRoot :global(.combat-minimal-subdrawer) {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  padding: 8px 12px;
+}
+.combatDesignerRoot :global(.combat-minimal-diagnostics > summary),
+.combatDesignerRoot :global(.combat-minimal-subdrawer > summary) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--muted);
+  list-style: none;
+}
+.combatDesignerRoot :global(.combat-minimal-diagnostics > summary strong),
+.combatDesignerRoot :global(.combat-minimal-subdrawer > summary strong) {
+  color: var(--text);
+}
+.combatDesignerRoot :global(.combat-minimal-diagnostics[open] > summary),
+.combatDesignerRoot :global(.combat-minimal-subdrawer[open] > summary) {
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+.combatDesignerRoot :global(.combat-minimal-prereq-bar) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--accent-soft);
+  font-size: 13px;
+}
+.combatDesignerRoot :global(.combat-more-views) {
+  position: relative;
+  display: inline-block;
+}
+.combatDesignerRoot :global(.combat-more-views > summary) {
+  list-style: none;
+  cursor: pointer;
+  padding: 6px 10px;
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 13px;
+  user-select: none;
+}
+.combatDesignerRoot :global(.combat-more-views > summary:hover),
+.combatDesignerRoot :global(.combat-more-views[open] > summary) {
+  color: var(--text);
+  background: var(--panel);
+}
+.combatDesignerRoot :global(.combat-more-views-menu) {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 30;
+  display: grid;
+  gap: 2px;
+  min-width: 150px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+}
+.combatDesignerRoot :global(.combat-more-views-menu button) {
+  justify-content: flex-start;
+  text-align: left;
+}
+.combatDesignerRoot :global(.combat-designer-header-minimal .combat-context-ai) {
+  display: none;
+}
+.combatDesignerRoot :global(.combat-workspace-unified > .combat-designer-layout-minimal-focused) {
+  grid-template-columns: minmax(0, 1fr);
+}
+.combatDesignerRoot :global(.combat-workspace-unified > .combat-designer-layout-minimal-focused > .combat-designer-sidebar) {
+  display: none;
+}
+.combatDesignerRoot :global(.combat-workspace-unified > .combat-designer-layout-minimal-focused > .combat-designer-main) {
+  padding: 8px 4px 0 0;
+}
+.combatDesignerRoot :global(.combat-authoring-draft-minimal) {
+  gap: 8px;
+}
+.combatDesignerRoot :global(.combat-authoring-draft-minimal > .combat-authoring-heading) {
+  padding: 2px 0 6px;
+}
+.combatDesignerRoot :global(.combat-authoring-draft-minimal > .combat-authoring-heading h3) {
+  font-size: 16px;
+}
+.combatDesignerRoot :global(.combat-authoring-draft-minimal .combat-minimal-diagnostics),
+.combatDesignerRoot :global(.combat-authoring-draft-minimal .combat-minimal-subdrawer) {
+  padding: 6px 12px;
+}
+.combatDesignerRoot :global(.combat-authoring-draft-minimal .combat-minimal-diagnostics > summary),
+.combatDesignerRoot :global(.combat-authoring-draft-minimal .combat-minimal-subdrawer > summary) {
+  font-size: 12.5px;
+}
+.combatDesignerRoot :global(.combat-authoring-draft-minimal .combat-authoring-skill-workspace) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+.combatDesignerRoot :global(.combat-authoring-draft-minimal .combat-authoring-skill-rail) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  position: static;
+  width: 100%;
+  height: auto;
+}
+.combatDesignerRoot :global(.combat-authoring-draft-minimal .combat-authoring-skill-rail > button) {
+  flex: 0 1 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  text-align: left;
+}
+.combatDesignerRoot :global(.combat-authoring-draft-minimal .combat-authoring-skill-rail > button span) {
+  font-size: 11px;
+  color: var(--muted);
+}
+.combatDesignerRoot :global(.combat-authoring-draft-minimal .combat-authoring-skill-rail > button strong) {
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.combatDesignerRoot :global(.combat-authoring-draft-minimal .combat-authoring-skill-card) {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+}
+.combatDesignerRoot :global(.combat-authoring-draft-minimal .combat-authoring-skill-card > .combat-authoring-section-heading) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+.combatDesignerRoot :global(.combat-authoring-draft-minimal .combat-authoring-skill-card > .combat-authoring-section-heading h4) {
+  margin: 0;
+  font-size: 16px;
+}
+.combatDesignerRoot :global(.combat-authoring-draft-minimal .combat-authoring-skill-card > .combat-authoring-section-heading .section-label) {
+  margin: 0 0 2px;
+}
+.combatDesignerRoot :global(.combat-authoring-draft-minimal .combat-readable-skill-edit) {
+  border: none;
+  padding: 0;
+  background: transparent;
+}
+.combatDesignerRoot :global(.combat-authoring-draft-minimal .combat-readable-skill-edit > summary) {
+  display: none;
+}
+.combatDesignerRoot :global(.combat-authoring-draft-minimal .combat-authoring-skill-fields) {
+  display: grid;
+  gap: 10px;
+}
+.combatDesignerRoot :global(.combat-authoring-draft-minimal .combat-authoring-name-field) {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+.combatDesignerRoot :global(.combat-authoring-draft-minimal .combat-authoring-name-field > label) {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.combatDesignerRoot :global(.combat-authoring-draft-minimal .combat-authoring-skill-fields textarea) {
+  line-height: 1.55;
+}
+.combatDesignerRoot :global(.combat-authoring-draft-minimal .combat-professional-skill-details) {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  padding: 6px 12px;
+  font-size: 12.5px;
+}
+.combatDesignerRoot :global(.combat-authoring-draft-minimal .combat-professional-skill-details > summary) {
+  cursor: pointer;
+  color: var(--muted);
+}
+.combatDesignerRoot :global(.combat-authoring-draft-minimal .combat-minimal-state-drawer > .combat-structured-state-editor) {
+  margin-top: 8px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+}
+.combatDesignerRoot :global(.combat-authoring-draft-minimal .combat-authoring-skill-actions:empty) {
+  display: none;
+}
+.combatDesignerRoot :global(.combat-workspace-unified .combat-authoring-draft-minimal > .combat-authoring-footer) {
+  position: sticky;
+  bottom: 0;
+  z-index: 10;
+  margin: 4px 0 0;
+  padding: 10px 14px;
+  border-top: 1px solid var(--border);
+  border-radius: 0 0 8px 8px;
+  background: var(--panel);
+  box-shadow: 0 -6px 16px color-mix(in srgb, var(--panel), transparent 15%);
+}
+.combatDesignerRoot :global(.combat-authoring-heading-actions) {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+.combatDesignerRoot :global(.combat-workspace-unified .combat-review-chapter-nav) {
+  position: static;
+  box-shadow: none;
+  margin: 0 0 10px;
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+.combatDesignerRoot :global(.combat-canon-finalized-actions) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.combatDesignerRoot :global(.combat-workspace-unified.combat-workspace-minimal-overview) {
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+}
+.combatDesignerRoot :global(.combat-workspace-unified.combat-workspace-minimal-overview > .combat-designer-layout) {
+  flex: 0 0 auto;
+  height: auto;
+  overflow: visible;
+}
+.combatDesignerRoot :global(.combat-workspace-unified.combat-workspace-minimal-overview .combat-designer-sidebar),
+.combatDesignerRoot :global(.combat-workspace-unified.combat-workspace-minimal-overview .combat-designer-main) {
+  height: auto;
+  max-height: none;
+  overflow: visible;
+  padding-bottom: 24px;
+}
+.combatDesignerRoot :global(.combat-workspace-unified.combat-workspace-minimal-overview .combat-review-actions) {
+  position: static;
+  box-shadow: none;
+  backdrop-filter: none;
+}
+.combatDesignerRoot :global(.combat-workspace-unified > .combat-current-task.combat-current-task-compact) {
+  gap: 6px;
+  margin: 6px 0 8px;
+  padding: 10px 14px;
+}
+.combatDesignerRoot :global(.combat-workspace-unified > .combat-current-task.combat-current-task-compact .combat-current-task-heading h2) {
+  font-size: 17px;
+  margin: 0;
+}
+.combatDesignerRoot :global(.combat-workspace-unified > .combat-current-task.combat-current-task-compact .combat-current-task-heading p:not(.section-label)),
+.combatDesignerRoot :global(.combat-workspace-unified > .combat-current-task.combat-current-task-compact .combat-current-task-guidance) {
+  font-size: 12px;
+  margin: 0;
+}
+.combatDesignerRoot :global(.combat-minimal-context-drawer > .combat-context-readiness) {
+  margin-top: 8px;
+}
+
+/* Keep the primary editor wide even when the character roster is open. */
+@media (max-width: 900px) {
+  /* Let the failure explanation use the full screen before the roster. */
+  .combatDesignerRoot :global(.combat-workspace-unified[data-module-view="repair"]) {
+    overflow-y: auto;
+  }
+  .combatDesignerRoot :global(.combat-workspace-unified[data-module-view="repair"] > .combat-designer-layout) {
+    flex: 0 0 auto;
+    grid-template-columns: minmax(0, 1fr);
+    height: auto;
+    overflow: visible;
+  }
+  .combatDesignerRoot :global(.combat-workspace-unified[data-module-view="repair"] .combat-designer-main) {
+    order: -1;
+    height: auto;
+    overflow: visible;
+  }
+  .combatDesignerRoot :global(.combat-workspace-unified[data-module-view="repair"] .combat-designer-sidebar) {
+    height: auto;
+  }
+  .combatDesignerRoot :global(.combat-workspace-unified[data-module-view="repair"] .combat-problem-workspace) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .combatDesignerRoot :global(.combat-workspace-unified.combat-workspace-minimal-overview > .combat-designer-layout) {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
+    height: auto;
+    overflow: visible;
+  }
+  .combatDesignerRoot :global(.combat-workspace-unified .combat-designer-layout[data-module-view="generation"] .combat-designer-sidebar) {
+    position: static;
+    height: auto;
+    border-top: 1px solid var(--border);
+    padding-top: 12px;
+  }
+  .combatDesignerRoot :global(.combat-workspace-unified .combat-designer-layout[data-module-view="generation"][data-has-role="true"] .combat-designer-main) { order: -1; }
+  .combatDesignerRoot :global(.combat-workspace-unified .combat-designer-header) {
+    display: grid; grid-template-columns: minmax(0, 1fr); height: auto; max-height: none;
+    align-items: start; flex-basis: auto; padding-block: 8px; gap: 8px;
+  }
+  .combatDesignerRoot :global(.combat-workspace-unified .combat-designer-header-actions) {
+    width: 100%; flex-direction: row; flex-wrap: wrap; justify-content: start; gap: 5px;
+  }
+  .combatDesignerRoot :global(.combat-workspace-unified .combat-module-tabs) {
+    height: auto; flex: 0 0 auto; flex-wrap: wrap; overflow: visible; padding-bottom: 6px;
+  }
+  .combatDesignerRoot :global(.full-kit-actions > button) { width: 100%; }
+  .combatDesignerRoot :global(.combat-workspace-unified .combat-design-first-brief textarea) { min-height: 130px; font-size: 16px; }
+}

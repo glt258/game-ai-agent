@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import Image from "next/image";
-import {useCallback, useEffect, useMemo, useRef, useState} from "react";
+import {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from "react";
 
 import {
   artAssetImageUrl,
@@ -90,6 +90,33 @@ function ArtImage({
   );
 }
 
+function AssetDialog({label, labelledBy, onClose, children}: {
+  label?: string;
+  labelledBy?: string;
+  onClose: () => void;
+  children: React.ReactNode;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    const dialog = ref.current!;
+    dialog.showModal();
+    dialog.querySelector("button")?.focus({preventScroll: true});
+    return () => dialog.close();
+  }, []);
+  return <dialog
+    ref={ref}
+    className={styles.overlay}
+    aria-label={label}
+    aria-labelledby={labelledBy}
+    onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}
+    onCancel={(event) => {
+      // All exit paths must respect pending saves and the unsaved-input confirmation.
+      event.preventDefault();
+      onClose();
+    }}
+  >{children}</dialog>;
+}
+
 function UploadDialog({
   characters,
   initialCharacter,
@@ -122,14 +149,22 @@ function UploadDialog({
   const selectedCharacter = characters.find((item) => roleKey(item) === characterKey) ?? initialCharacter;
   const selectedTypeLabel = types.find((item) => item.id === assetType)?.label ?? "美术资产";
   const effectiveAssetName = nameTouched ? assetName : `${selectedCharacter.display_name} · ${selectedTypeLabel}`;
+  const requestClose = () => {
+    if (busy) return;
+    const edited = file || source || authorOrModel || prompt || designNotes || nameTouched
+      || characterKey !== roleKey(initialCharacter) || assetType !== (series?.asset_type ?? "formal_illustration");
+    if (!edited || window.confirm("关闭后会丢失已选图片和填写的内容。确认放弃本次提交？")) onClose();
+  };
 
   useEffect(() => () => {
     if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
   }, []);
 
   const chooseFile = (candidate: File | null) => {
+    if (busy) return;
     setError(null);
     if (!candidate) {
+      if (inputRef.current) inputRef.current.value = "";
       if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
       previewUrlRef.current = null;
       setPreviewUrl(null);
@@ -151,7 +186,7 @@ function UploadDialog({
     setFile(candidate);
   };
 
-  const onPaste = (event: React.ClipboardEvent<HTMLDivElement>) => {
+  const onPaste = (event: React.ClipboardEvent<HTMLElement>) => {
     const imageItem = Array.from(event.clipboardData.items).find((item) => item.type.startsWith("image/"));
     if (!imageItem) return;
     const pasted = imageItem.getAsFile();
@@ -164,11 +199,13 @@ function UploadDialog({
 
   const onDrop = (event: React.DragEvent<HTMLDivElement>) => {
     event.preventDefault();
-    chooseFile(event.dataTransfer.files[0] ?? null);
+    const dropped = event.dataTransfer.files[0];
+    if (dropped) chooseFile(dropped);
   };
 
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (busy) return;
     if (!file) {
       setError("请先选择或粘贴图片，并确认预览后再提交。");
       return;
@@ -201,19 +238,19 @@ function UploadDialog({
   };
 
   return (
-    <div className={styles.overlay} onClick={(event) => event.target === event.currentTarget && onClose()} onPaste={onPaste}>
-      <section className={styles.uploadDialog} role="dialog" aria-modal="true" aria-labelledby="upload-title">
+    <AssetDialog labelledBy="upload-title" onClose={requestClose}>
+      <section className={styles.uploadDialog} onPaste={onPaste}>
         <div className={styles.dialogHeading}>
           <div>
             <p className={styles.eyebrow}>{series ? "版本管理" : "新建美术资产"}</p>
             <h2 id="upload-title">{series ? `为「${series.asset_name}」提交新版本` : "提交角色美术资产"}</h2>
             <p>保留原始图片文件，不裁切、不压缩。上传后会进入待审核列表。</p>
           </div>
-          <button className={styles.iconButton} type="button" onClick={onClose} aria-label="关闭上传窗口">×</button>
+          <button className={styles.iconButton} type="button" disabled={busy} onClick={requestClose} aria-label="关闭上传窗口">×</button>
         </div>
 
         <form className={styles.uploadForm} onSubmit={(event) => void submit(event)}>
-          <div className={styles.uploadFields}>
+          <div className={styles.uploadFields} inert={busy}>
             {series ? (
               <div className={styles.readonlyField}>
                 <span>关联角色</span>
@@ -272,6 +309,7 @@ function UploadDialog({
 
           <div
             className={styles.dropZone}
+            inert={busy}
             onDragOver={(event) => event.preventDefault()}
             onDrop={onDrop}
             tabIndex={0}
@@ -307,14 +345,14 @@ function UploadDialog({
           </div>
           {error && <p className={styles.errorMessage} role="alert">{error}</p>}
           <div className={styles.dialogActions}>
-            <button className={styles.quietButton} type="button" disabled={busy} onClick={onClose}>取消</button>
+            <button className={styles.quietButton} type="button" disabled={busy} onClick={requestClose}>取消</button>
             <button className={styles.primaryButton} type="submit" disabled={busy || characters.length === 0}>
               {busy ? "正在保存…" : series ? "提交新版本" : "提交待审核资产"}
             </button>
           </div>
         </form>
       </section>
-    </div>
+    </AssetDialog>
   );
 }
 
@@ -417,8 +455,8 @@ function CompareDialog({
 }) {
   if (versions.length !== 2) return null;
   return (
-    <div className={styles.overlay} onClick={(event) => event.target === event.currentTarget && onClose()}>
-      <section className={styles.compareDialog} role="dialog" aria-modal="true" aria-labelledby="compare-title">
+    <AssetDialog labelledBy="compare-title" onClose={onClose}>
+      <section className={styles.compareDialog}>
         <div className={styles.dialogHeading}>
           <div><p className={styles.eyebrow}>版本比较</p><h2 id="compare-title">并排查看两张设计图</h2></div>
           <button className={styles.iconButton} type="button" onClick={onClose} aria-label="关闭版本对比">×</button>
@@ -435,7 +473,7 @@ function CompareDialog({
           ))}
         </div>
       </section>
-    </div>
+    </AssetDialog>
   );
 }
 
@@ -788,8 +826,8 @@ export function ArtAssetsWorkspace() {
         />
       )}
       {viewer && (
-        <div className={styles.overlay} onClick={(event) => event.target === event.currentTarget && setViewer(null)}>
-          <section className={styles.viewerDialog} role="dialog" aria-modal="true" aria-label={`${viewer.assetName} V${viewer.version.version_number} 原图预览`}>
+        <AssetDialog label={`${viewer.assetName} V${viewer.version.version_number} 原图预览`} onClose={() => setViewer(null)}>
+          <section className={styles.viewerDialog}>
             <button className={styles.viewerClose} type="button" onClick={() => setViewer(null)} aria-label="关闭原图预览">×</button>
             <Image
               src={viewer.version.image_url}
@@ -801,7 +839,7 @@ export function ArtAssetsWorkspace() {
             />
             <div className={styles.viewerCaption}>{viewer.assetName} · V{viewer.version.version_number} · {viewer.version.width} × {viewer.version.height}</div>
           </section>
-        </div>
+        </AssetDialog>
       )}
       {notesEditor && (
         <NotesDialog
@@ -809,14 +847,10 @@ export function ArtAssetsWorkspace() {
           title={`${notesEditor.assetName} · V${notesEditor.version.version_number}`}
           onClose={() => setNotesEditor(null)}
           onSave={async (designNotes, reviewNotes) => {
-            try {
-              const response = await updateArtAssetNotes(notesEditor.version.version_id, {design_notes: designNotes, review_notes: reviewNotes});
-              setAssets(response.assets);
-              setNotesEditor(null);
-              setToast("版本备注已保存。");
-            } catch (caught) {
-              setError(caught instanceof Error ? caught.message : "备注保存失败。");
-            }
+            const response = await updateArtAssetNotes(notesEditor.version.version_id, {design_notes: designNotes, review_notes: reviewNotes});
+            setAssets(response.assets);
+            setNotesEditor(null);
+            setToast("版本备注已保存。");
           }}
         />
       )}
@@ -839,14 +873,35 @@ function NotesDialog({
   const [designNotes, setDesignNotes] = useState(value.design_notes);
   const [reviewNotes, setReviewNotes] = useState(value.review_notes);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const requestClose = () => {
+    if (busy) return;
+    const dirty = designNotes !== value.design_notes || reviewNotes !== value.review_notes;
+    if (!dirty || window.confirm("放弃尚未保存的备注和审核意见？")) onClose();
+  };
+  const save = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      await onSave(designNotes, reviewNotes);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "备注保存失败，请重试。");
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
-    <div className={styles.overlay} onClick={(event) => event.target === event.currentTarget && onClose()}>
-      <section className={styles.notesDialog} role="dialog" aria-modal="true" aria-labelledby="notes-title">
-        <div className={styles.dialogHeading}><div><p className={styles.eyebrow}>版本备注</p><h2 id="notes-title">{title}</h2></div><button className={styles.iconButton} type="button" onClick={onClose} aria-label="关闭备注编辑">×</button></div>
-        <label className={styles.field}><span>设计备注</span><textarea rows={5} maxLength={4000} value={designNotes} onChange={(event) => setDesignNotes(event.target.value)} /></label>
-        <label className={styles.field}><span>审核意见</span><textarea rows={4} maxLength={2000} value={reviewNotes} onChange={(event) => setReviewNotes(event.target.value)} /></label>
-        <div className={styles.dialogActions}><button className={styles.quietButton} type="button" onClick={onClose}>取消</button><button className={styles.primaryButton} type="button" disabled={busy} onClick={() => {setBusy(true); void onSave(designNotes, reviewNotes).finally(() => setBusy(false));}}>{busy ? "正在保存…" : "保存备注"}</button></div>
+    <AssetDialog labelledBy="notes-title" onClose={requestClose}>
+      <section className={styles.notesDialog}>
+        <div className={styles.dialogHeading}><div><p className={styles.eyebrow}>版本备注</p><h2 id="notes-title">{title}</h2></div><button className={styles.iconButton} type="button" disabled={busy} onClick={requestClose} aria-label="关闭备注编辑">×</button></div>
+        <label className={styles.field}><span>设计备注</span><textarea rows={5} maxLength={4000} disabled={busy} value={designNotes} onChange={(event) => setDesignNotes(event.target.value)} /></label>
+        <label className={styles.field}><span>审核意见</span><textarea rows={4} maxLength={2000} disabled={busy} value={reviewNotes} onChange={(event) => setReviewNotes(event.target.value)} /></label>
+        {error && <p className={styles.errorMessage} role="alert">{error}</p>}
+        <div className={styles.dialogActions}>
+          <button className={styles.quietButton} type="button" disabled={busy} onClick={requestClose}>取消</button>
+          <button className={styles.primaryButton} type="button" disabled={busy} onClick={() => void save()}>{busy ? "正在保存…" : "保存备注"}</button>
+        </div>
       </section>
-    </div>
+    </AssetDialog>
   );
 }

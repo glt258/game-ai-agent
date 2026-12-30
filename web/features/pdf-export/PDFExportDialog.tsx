@@ -1,9 +1,10 @@
 "use client";
 
-import {useEffect, useMemo, useState} from "react";
+import {useEffect, useLayoutEffect, useMemo, useRef, useState} from "react";
 
 import {ApiClientError, apiClient} from "../../lib/api/client";
 import type {PDFExportRequest, PDFExportSourcesResponse} from "../../lib/api/types";
+import styles from "./PDFExportDialog.module.css";
 
 type ExportOrigin = "character" | "combat";
 type CharacterSource = "CANON" | "DRAFT";
@@ -40,6 +41,15 @@ export function PDFExportDialog({
   const [combatDraftId, setCombatDraftId] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!open || !dialog) return;
+    dialog.showModal();
+    return () => dialog.close();
+  }, [open, characterId]);
 
   useEffect(() => {
     if (!open || !characterId) return;
@@ -83,7 +93,7 @@ export function PDFExportDialog({
       if (active) setError(caught instanceof ApiClientError ? caught.message : "无法读取可导出的资料版本。");
     });
     return () => { active = false; };
-  }, [open, characterId, origin, preferredCharacterDraftId, preferredCombatDraftId, preferredAuthoringRunId]);
+  }, [open, characterId, origin, preferredCharacterDraftId, preferredCombatDraftId, preferredAuthoringRunId, loadAttempt]);
 
   const availableCharacterDrafts = useMemo(
     () => sources?.character.drafts.filter((item) => item.available) ?? [],
@@ -149,8 +159,16 @@ export function PDFExportDialog({
     }
   };
 
-  return <div className="pdf-export-backdrop" role="presentation">
-    <section className="pdf-export-dialog" role="dialog" aria-modal="true" aria-labelledby="pdf-export-title">
+  return (
+    <dialog
+      ref={dialogRef}
+      className={`pdf-export-dialog ${styles.modal}`}
+      aria-labelledby="pdf-export-title"
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!exporting) onClose();
+      }}
+    >
       <header className="pdf-export-dialog-header">
         <div>
           <p className="section-label">只读导出</p>
@@ -160,10 +178,16 @@ export function PDFExportDialog({
         <button className="button-ghost" type="button" onClick={onClose} disabled={exporting}>关闭</button>
       </header>
 
+      <div className="pdf-export-body">
       {hasUnsavedEdits && <p className="pdf-export-notice" role="status">当前页面有未保存编辑。本次只读取已保存草稿或正式版本，未保存改动不会写入 PDF。</p>}
       {error && <p className="pdf-export-error" role="alert">{error}</p>}
+      {error && !sources && <button className="button-secondary" type="button" onClick={() => {
+        dialogRef.current?.querySelector("button")?.focus();
+        setError(null);
+        setLoadAttempt((previous) => previous + 1);
+      }}>重新读取版本</button>}
       {status && <p className="pdf-export-status" role="status">{status}</p>}
-      {loading ? <p className="pdf-export-loading" role="status">正在读取可导出的版本…</p> : sources && <div className="pdf-export-body">
+      {loading ? <p className="pdf-export-loading" role="status">正在读取可导出的版本…</p> : sources && <>
         <label className="pdf-export-choice"><input type="checkbox" checked={includeCharacter} onChange={(event) => setIncludeCharacter(event.target.checked)} /><span>人物设定</span></label>
         <fieldset className="pdf-export-source" disabled={!includeCharacter}>
           <legend>人物设定来源</legend>
@@ -171,7 +195,7 @@ export function PDFExportDialog({
           {!sources.character.formal.available && <small className="pdf-export-missing">{sources.character.formal.reason}</small>}
           <label><input type="radio" name="character-pdf-source" checked={characterSource === "DRAFT"} disabled={availableCharacterDrafts.length === 0} onChange={() => setCharacterSource("DRAFT")} />已保存人物草稿</label>
           {availableCharacterDrafts.length > 0
-            ? <select aria-label="选择人物设定草稿" value={characterDraftId} onChange={(event) => setCharacterDraftId(event.target.value)}>
+            ? <select aria-label="选择人物设定草稿" value={characterDraftId} onChange={(event) => {setCharacterSource("DRAFT"); setCharacterDraftId(event.target.value);}}>
               {availableCharacterDrafts.map((draft) => <option key={draft.draft_id} value={draft.draft_id}>{draft.name} · 修订 {draft.revision}</option>)}
             </select>
             : <small className="pdf-export-missing">{sources.character.drafts.find((item) => item.reason)?.reason ?? "没有关联的已保存人物草稿。"}</small>}
@@ -196,7 +220,8 @@ export function PDFExportDialog({
           {combatSource === "AUTHORING_DRAFT" && availableAuthoringDrafts.find((draft) => draft.draft_id === combatDraftId)?.canon_finalized && <small className="pdf-export-notice">此创作草稿已关联正式 Canon；本次仍按所选草稿修订导出。</small>}
           {combatSource === "AUTHORING_DRAFT" && availableAuthoringDrafts.find((draft) => draft.draft_id === combatDraftId)?.source_changed && <small className="pdf-export-notice">此创作草稿基于较早的人物版本；导出时只使用保存快照，不与当前 Canon 合并。</small>}
         </fieldset>
-      </div>}
+      </>}
+      </div>
 
       <footer className="pdf-export-dialog-footer">
         <button className="button-secondary" type="button" onClick={onClose} disabled={exporting}>取消</button>
@@ -204,6 +229,6 @@ export function PDFExportDialog({
           {exporting ? "正在生成…" : "生成并下载 PDF"}
         </button>
       </footer>
-    </section>
-  </div>;
+    </dialog>
+  );
 }

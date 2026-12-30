@@ -1,14 +1,17 @@
+import type {LLMProviderSettingsResponse} from "../../../lib/api/types";
+
 interface CharacterBriefPanelProps {
   brief: string;
   loading: boolean;
   executionMode: "offline" | "live";
+  providerSettings: LLMProviderSettingsResponse | null;
   exampleBrief: string;
   onBriefChange: (value: string) => void;
   onExecutionModeChange: (value: "offline" | "live") => void;
   onGenerate: () => void;
 }
 
-export function CharacterBriefPanel({brief, loading, executionMode, exampleBrief, onBriefChange, onExecutionModeChange, onGenerate}: CharacterBriefPanelProps) {
+export function CharacterBriefPanel({brief, loading, executionMode, providerSettings, exampleBrief, onBriefChange, onExecutionModeChange, onGenerate}: CharacterBriefPanelProps) {
   return (
     <section className="column column-left" aria-labelledby="brief-title">
       <h1 id="brief-title" className="column-title">角色设计需求</h1>
@@ -32,7 +35,9 @@ export function CharacterBriefPanel({brief, loading, executionMode, exampleBrief
       <div className="deferred-card">
         <p className="section-label">高级设置</p>
         <label className="skill-field"><span className="section-label">生成方式</span><select aria-label="生成方式" value={executionMode} onChange={(event) => onExecutionModeChange(event.target.value as "offline" | "live")}><option value="offline">离线示例</option><option value="live">AI 生成</option></select></label>
-        <p>{executionMode === "live" ? "AI 生成通过后台任务执行，凭据保留在 FastAPI 环境中。" : "当前使用离线示例，不会调用 live model。"}</p>
+        <p>{executionMode === "live" ? "AI 生成通过后台任务执行。" : "当前使用离线示例，不会调用 live model。"}</p>
+        {executionMode === "live" && <p>当前路由：{providerSettings?.provider ? `${providerSettings.provider} / ${providerSettings.model ?? "模型未设置"}` : "尚未配置可用服务商"} · {providerSettings?.configuration_source === "user_settings" ? "本机设置" : providerSettings?.configuration_source === "environment" ? "环境托管" : "未配置"}</p>}
+        {executionMode === "live" && providerSettings?.configuration_status !== "ready" && <p role="status">配置缺失或无凭据时，Live 请求会明确失败，不会回退到离线示例。</p>}
       </div>
     </section>
   );

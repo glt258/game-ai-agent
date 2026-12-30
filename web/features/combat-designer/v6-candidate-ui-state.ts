@@ -165,6 +165,21 @@ function candidateCoverage(run: CombatDesignerGenerationRun): {
     const targetId = row?.target_id ?? row?.authoring_id;
     return typeof targetId === "string" ? [targetId] : [];
   }));
+  const bridge = run.authoring_bridge;
+  if (bridge) {
+    // The server retains a full kit but accepts only authorized slots and
+    // offered, writable targets. Required state changes are checked when
+    // accepting the skill, so unchanged states need no separate acceptance.
+    const offeredTargets = bridge.allowed_numeric_target_ids.filter(id =>
+      numericTargetIds.has(id) && !bridge.preserved_numeric_target_ids.includes(id));
+    return {
+      skillSlots: new Set(bridge.allowed_skill_slots),
+      numericTargetIds: new Set(offeredTargets),
+      constellationIds: new Set<string>(),
+      requiresCoreConcept: false,
+      requiresStates: false,
+    };
+  }
   return {
     skillSlots,
     constellationIds,
@@ -227,7 +242,8 @@ export function summarizeV6CandidateAcceptance(
   result.includesCoreConcept = includesCoreConcept;
   result.includesStates = includesStates;
 
-  if (hasUnknownSelection) {
+  const bridge = run.authoring_bridge;
+  if (hasUnknownSelection || (bridge && (hasFullSelection || bridge.numeric_target_status !== "READY"))) {
     result.status = "UNKNOWN";
     return result;
   }

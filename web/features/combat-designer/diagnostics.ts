@@ -1,5 +1,6 @@
 import type {CombatSkillSlotV2} from "../../lib/api/types";
 import type {CombatDesignerGenerationRun} from "../../lib/api/combat-designer-types";
+import {skillOfflineRecovery, skillRunErrorText} from "../generation-tasks/generation-task-state";
 import {SKILL_SLOT_LABELS} from "./combat-labels";
 
 export type RepairCenterSection = "open" | "automatic" | "gaps" | "history";
@@ -201,6 +202,10 @@ const FIELD_LABELS: Record<string, string> = {
   skills: "技能组",
   ...SKILL_SLOT_LABELS,
   actions: "技能动作",
+  timing_intent: "触发时机",
+  runtime_gap: "暂不支持的机制",
+  activation_cost_mode: "释放消耗方式",
+  kind: "类型",
   conditions: "触发条件",
   resource_gain: "资源获取",
   resource_spend: "资源消耗",
@@ -233,6 +238,21 @@ const FIELD_LABELS: Record<string, string> = {
 };
 
 const RULE_EXPLANATIONS: Record<string, {title: string; explanation: string; cause: string}> = {
+  ACTION_TIMING_OR_RUNTIME_GAP_REQUIRED: {
+    title: "动作缺少可识别的触发时机",
+    explanation: "动作缺少有效的触发时机，也没有标明现有战斗系统无法表达的部分。",
+    cause: "校验需要明确动作在什么条件下发生。缺少触发时机并不代表系统不支持该动作。",
+  },
+  FREE_ACTIVATION_CONFLICT: {
+    title: "技能释放条件冲突",
+    explanation: "技能标为无消耗，却同时设置了冷却、充能或激活时的资源消耗。",
+    cause: "释放方式与实际消耗需要一致，系统不能直接删掉已有消耗。",
+  },
+  JSON_DUPLICATE_KEY: {
+    title: "重复字段的值冲突",
+    explanation: "同一字段出现了不同的值，系统无法安全合并。",
+    cause: "选择其中一个值可能改动技能设计，原草稿已保留。",
+  },
   MECHANIC_ID_NAMESPACE_COLLISION: {
     title: "Resource 与 State 标识冲突",
     explanation: "State ID 与 Stage A Resource ID 重名；namespace 标签不同也不能共用同一标识。",
@@ -342,6 +362,7 @@ export function normalizeGenerationFailureSummaryForDisplay<T>(summary: T): T {
 }
 
 const AUTOMATIC_REPAIR_REASONS: Record<string, string> = {
+  REPAIR_SCOPE_UNVERIFIABLE: "系统无法确认纠错范围，为避免改动其他有效内容，未发起自动纠错。",
   PROVIDER_OR_INTERNAL_FAILURE_NOT_REPAIRABLE: "这是 Provider 或系统运行故障，不属于可安全改写的模型结构错误，因此自动修复未启动。",
   LEGACY_RUN_NOT_AUTHORIZED: "该任务使用旧版流程，历史任务没有授权自动纠错，因此未发起额外调用。",
   AUTO_REPAIR_LIMIT_REACHED: "本阶段已达到自动纠错次数上限，没有继续调用模型。",
@@ -406,6 +427,9 @@ function targetForPath(path: string, run: CombatDesignerGenerationRun): {
       ? slotToken.value as CombatSkillSlotV2
       : undefined;
     const slotLabel = slot ? SLOT_LABELS[slot] : "技能组";
+    const modesIndex = firstField(tokens, "modes");
+    const mode = modesIndex >= 0 ? tokens[modesIndex + 1] : undefined;
+    const modeLabel = mode?.kind === "index" ? ` · 第 ${mode.value + 1} 个模式` : "";
     const actionsIndex = firstField(tokens, "actions");
     const conditionsIndex = firstField(tokens, "conditions");
     if (actionsIndex >= 0 && tokens[actionsIndex + 1]?.kind === "index") {
@@ -417,7 +441,7 @@ function targetForPath(path: string, run: CombatDesignerGenerationRun): {
       });
       return {
         target: {kind: "action", source, slot, index, fieldPath: path},
-        location: `${slotLabel} · 第 ${index + 1} 个动作${suffix.length ? ` · ${suffix.join(" · ")}` : ""}`,
+        location: `${slotLabel}${modeLabel} · 第 ${index + 1} 个动作${suffix.length ? ` · ${suffix.join(" · ")}` : ""}`,
       };
     }
     if (conditionsIndex >= 0 && tokens[conditionsIndex + 1]?.kind === "index") {
@@ -574,6 +598,103 @@ function asSafeObject(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+function gapText(value: unknown): string {
+  return typeof value === "string" ? decodeNumericHtmlEntities(value).trim() : "";
+}
+
+function savedMechanismGaps(run: CombatDesignerGenerationRun): Record<string, unknown>[] {
+  const program = asSafeObject(run.skill_proposal?.mechanic_program);
+  const saved = run.error?.details.capability_gaps;
+  return [program?.capability_gaps, saved]
+    .flatMap((items) => Array.isArray(items) ? items : [])
+    .map(asSafeObject)
+    .filter((item): item is Record<string, unknown> => item !== null);
+}
+
+// Both Stage B compilers store mechanism_notes as numbered, pathless gaps.
+// The same primitive with an action path is a real, unresolved trigger.
+function compilerNote(gap: Record<string, unknown>): string {
+  if (gap.missing_primitive !== "UNMAPPED_AUTHORING_INTENT"
+    || !/^authoring_intent_\d+$/.test(gapText(gap.gap_id))
+    || gap.field_path || gap.feature_id || gap.rule_id) return "";
+  return gapText(gap.intent) || gapText(gap.unrepresented_part);
+}
+
+/** Keep authored text available for review without counting it as a failed check. */
+export function mechanismNotesForRun(run: CombatDesignerGenerationRun | null | undefined): string[] {
+  if (!run) return [];
+  const notes = run.skill_proposal?.mechanism_notes;
+  const explicit = Array.isArray(notes) ? notes.map(gapText) : [];
+  return [...new Set([...explicit, ...savedMechanismGaps(run).map(compilerNote)].filter(Boolean))];
+}
+
+function mechanismGapIssues(
+  run: CombatDesignerGenerationRun, additional: Record<string, unknown>[],
+): RepairDiagnostic[] {
+  const grouped = new Map<string, Record<string, unknown>[]>();
+  const seen = new Set<string>();
+  for (const gap of [...savedMechanismGaps(run), ...additional]) {
+    if (!asSafeObject(gap)) continue;
+    const path = gapText(gap.field_path);
+    const slot = skillSlotFromDiagnosticPath(path);
+    const primitive = gapText(gap.missing_primitive);
+    const feature = gapText(gap.feature_id);
+    const text = gapText(gap.unrepresented_part) || gapText(gap.intent) || gapText(gap.description);
+    const id = gapText(gap.gap_id);
+    // The repair workspace can echo only IDs and paths. Prefer the full
+    // proposal above, including its classification as an authoring note.
+    const key = JSON.stringify([id || [text, primitive], path, feature]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (compilerNote(gap)) continue;
+    // A catch-all primitive cannot prove two different limitations share a cause.
+    const cause = primitive && primitive !== "UNMAPPED_AUTHORING_INTENT" ? primitive : text || id;
+    const groupKey = JSON.stringify([slot ?? (path || id || text), feature, cause]);
+    const items = grouped.get(groupKey) ?? [];
+    items.push(gap);
+    grouped.set(groupKey, items);
+  }
+
+  return [...grouped.values()].map((items, index) => {
+    const first = items[0];
+    const paths = [...new Set(items.map((item) => gapText(item.field_path)).filter(Boolean))];
+    const location = paths.length ? targetForPath(paths[0], run) : null;
+    const slot = location?.target.slot;
+    const reason = gapText(first.unrepresented_part) || gapText(first.intent) || gapText(first.description);
+    const label = reason.length > 32 ? reason.slice(0, 32) + "…" : reason;
+    const explanations = items.map((item) => {
+      const path = gapText(item.field_path);
+      const intent = gapText(item.intent);
+      const limitation = gapText(item.unrepresented_part) || gapText(item.description);
+      const detail = intent && limitation && !intent.startsWith(limitation)
+        ? `${intent}（${limitation}）` : intent || limitation;
+      const address = path && slot ? targetForPath(path, run).location : path;
+      return [address, detail].filter(Boolean).join(" · ");
+    });
+    const gapId = gapText(first.gap_id);
+    return {
+      id: `gap-${index}-${gapId}`,
+      title: [slot && SLOT_LABELS[slot], label || "当前工作台还无法验证这项机制"].filter(Boolean).join(" · "),
+      explanation: [...new Set(explanations)].filter(Boolean).join("；")
+        || "这项机制目前超出确定性推演的支持范围；系统保留它，不会删除，也不会标成已验证。",
+      possibleCause: "这是工作台的能力限制，不代表角色设计错误，也不代表技能应该被删除。",
+      draftImpact: "这项机制保持未验证状态；不会自动删除技能或机制，也不会伪装成通过。",
+      severity: "GAP",
+      scope: "MECHANISM_GAP",
+      target: location ? {...location.target, source: "task"} : {kind: "task", source: "task"},
+      suggestedActions: ["保留原设计，查看暂时无法模拟的条件。重新生成技能不会增加模拟能力。"],
+      repairEligibility: "NONE",
+      repairStatus: "尚未验证 · 能力限制",
+      autoRepairReason: "能力缺口不进入自动格式纠错。",
+      technicalDetails: {
+        gap_id: gapId, feature_id: first.feature_id ?? null, run_id: run.run_id,
+        gap_ids: items.map((item) => gapText(item.gap_id)).filter(Boolean),
+        field_path: paths[0] ?? null, field_paths: paths, missing_primitive: first.missing_primitive ?? null,
+      },
+    };
+  });
+}
+
 function countSchemaOutliers(issues: RepairDiagnostic[]): boolean {
   if (issues.length < 5) return false;
   const eligible = issues.filter((issue) =>
@@ -587,25 +708,73 @@ function countSchemaOutliers(issues: RepairDiagnostic[]): boolean {
   return roots.size >= 3 || eligible.length >= 8;
 }
 
+function draftDiagnostics(run: CombatDesignerGenerationRun, validation: CurrentDraftValidation | null): RepairDiagnostic[] {
+  if (!validation) return [];
+  const seenPaths = new Set<string>();
+  return validation.issues.map((issue, index) => {
+    const path = issue.field_path;
+    const mapped = targetForPath(path, run);
+    const target: DiagnosticTarget = {...mapped.target, source: "authoring"};
+    const location = path === "core_concept" ? "核心玩法"
+      : target.kind === "task" ? "草稿内容" : mapped.location;
+    const label = CURRENT_DRAFT_RULE_LABELS[issue.rule_code] ?? "校验未通过";
+    // Keep existing deep links for the first issue at a path. Additional
+    // rules on the same field must remain individually selectable.
+    const baseId = `current-draft-${validation.revision}-${path}`;
+    const id = seenPaths.has(path) ? `${baseId}:${issue.rule_code}:${index}` : baseId;
+    seenPaths.add(path);
+    return {
+      id, title: `${location} · ${label}`,
+      explanation: presentCombatDiagnosticMessage(issue.message, issue.rule_code),
+      possibleCause: "这项问题来自当前保存的草稿校验。生成任务的历史记录单独保留。",
+      draftImpact: `当前草稿修订 ${validation.revision} 仍有此项未通过。保存修改后会重新校验。`,
+      severity: "ERROR", scope: "CURRENT_DRAFT", target,
+      suggestedActions: [`检查${location}`, "保存后查看最新校验结果"],
+      repairEligibility: target.slot ? "MANUAL_AUTHORING" : "NONE",
+      repairStatus: "当前草稿校验未通过",
+      autoRepairReason: "查看问题和重新校验均不调用模型。",
+      technicalDetails: {
+        field_path: path, rule_code: issue.rule_code, response_contract: validation.contract,
+        draft_revision: validation.revision, run_id: run.run_id,
+      },
+    };
+  });
+}
+
 export function buildRepairCenterModel(
   run: CombatDesignerGenerationRun,
   capabilityGaps: Array<Record<string, unknown>> = [],
   currentDraftValidation: CurrentDraftValidation | null = null,
 ): RepairCenterModel {
   const error = run.error;
-  if (!error) return {issues: [], groups: [], history: [], hasSystemFailure: false};
+  const gaps = mechanismGapIssues(run, capabilityGaps);
+  const draftIssues = draftDiagnostics(run, currentDraftValidation);
+  if (!error) return {issues: [...draftIssues, ...gaps], groups: [], history: [], hasSystemFailure: false};
 
   const systemFailure = isSystemFailure(run);
   const details = error.details;
   const rawFieldErrors = Array.isArray(details.field_errors)
     ? details.field_errors.map(asSafeObject).filter((item): item is Record<string, unknown> => item !== null)
     : [];
-  const fieldErrors: Record<string, unknown>[] = rawFieldErrors.length > 0
-    ? rawFieldErrors
-    : Array.isArray(details.field_paths)
-      ? details.field_paths.filter((path): path is string => typeof path === "string").map((field_path) => ({field_path, error_type: "validation_error", rule_code: "SCHEMA_RULE_NOT_CLASSIFIED"}))
-      : [];
+  const summary = run.failure_summary;
+  // The server rechecks older artifacts without rewriting their original error.
+  // A legacy state-table failure can have spurious references in that raw error.
+  const recovery = skillOfflineRecovery(run);
+  const checkedIntent = run.current_stage === "skill_mechanics"
+    && details.response_contract === "combat_skillkit_mechanic_intent_ir_v1" && Boolean(summary);
+  const correctionFields = checkedIntent ? summary?.repair?.remaining_issues ?? [] : [];
+  const summaryFields = correctionFields.length ? correctionFields : summary?.affected_fields ?? [];
+  let fieldErrors = checkedIntent || recovery ? [] : rawFieldErrors;
+  if (!fieldErrors.length && summaryFields.length && !recovery) {
+    fieldErrors = summaryFields.map((field) => ({...field}));
+  }
+  if (!fieldErrors.length && !checkedIntent && !recovery && Array.isArray(details.field_paths)) {
+    fieldErrors = details.field_paths.filter((path): path is string => typeof path === "string")
+      .map((field_path) => ({field_path, error_type: "validation_error", rule_code: "SCHEMA_RULE_NOT_CLASSIFIED"}));
+  }
   const autoRepair = autoRepairStatus(run);
+  const repairReason = summary?.repair?.text || autoRepair.reason;
+  const nextAction = summary?.next_action?.text;
   const failedStageWasRevalidated = Boolean(error.stage && run.stage_status[error.stage] === "SUCCEEDED");
   const hasCurrentDraftValidation = currentDraftValidation?.contract === "combat_authoring_draft_v1"
     && Number.isInteger(currentDraftValidation.revision);
@@ -614,22 +783,37 @@ export function buildRepairCenterModel(
     const location = targetForPath(path, run);
     const ruleCode = typeof field.rule_code === "string" ? field.rule_code : null;
     const unsupportedStageBContract = run.current_stage === "skill_mechanics" && stageBRepairSource(run) === "task";
-    const explanation = unsupportedStageBContract
-      ? {
-          title: "当前响应契约没有可用的修复入口",
-          explanation: "此失败响应与现有离线修复工作区的契约不匹配。系统保留了原始响应和当前草稿，不要求你填写内部字段。",
-          cause: "当前阶段返回的响应契约没有对应的安全修复路径；需要检查生成契约与修复工作区的版本路由。",
-        }
-      : ruleExplanation(ruleCode, path, location.location);
+    const summaryField = summaryFields.find((item) => item.field_path === path && item.rule_code === ruleCode);
+    // A mechanism error can be explained even if the legacy Stage B editor cannot open it.
+    const readOnlyMechanic = !systemFailure && (
+      (checkedIntent && Boolean(summaryField)) || ruleCode === "JSON_DUPLICATE_KEY"
+      || (unsupportedStageBContract && (ruleCode === "ACTION_TIMING_OR_RUNTIME_GAP_REQUIRED"
+        || ruleCode === "FREE_ACTIVATION_CONFLICT"))
+    );
+    let explanation = ruleExplanation(ruleCode, path, location.location);
+    if (checkedIntent && summaryField && !systemFailure) {
+      explanation = {
+        title: (correctionFields.length ? "自动纠错稿 · " : "初稿 · ") + summaryField.label,
+        explanation: summaryField.reason,
+        cause: repairReason,
+      };
+    } else if (unsupportedStageBContract && !readOnlyMechanic) {
+      explanation = {
+        title: "当前响应契约没有可用的修复入口",
+        explanation: "此失败响应与现有离线修复工作区的契约不匹配。系统保留了原始响应和当前草稿，不要求你填写内部字段。",
+        cause: "当前阶段返回的响应契约没有对应的安全修复路径；需要检查生成契约与修复工作区的版本路由。",
+      };
+    }
     const repairStatus = typeof field.automatic_repair === "string"
       ? field.automatic_repair === "ATTEMPTED_FAILED" ? "自动纠错已尝试但未通过" : field.automatic_repair === "NOT_ATTEMPTED" ? "自动纠错未执行" : field.automatic_repair
       : autoRepair.status;
-    const isSystemTarget = systemFailure || unsupportedStageBContract || location.target.kind === "task" || location.target.source === "task";
+    const isSystemTarget = !readOnlyMechanic && (systemFailure || unsupportedStageBContract || location.target.kind === "task" || location.target.source === "task");
     const currentDraftIsCurrent = hasCurrentDraftValidation && !isSystemTarget;
     const isHistorical = failedStageWasRevalidated || currentDraftIsCurrent;
-    const canEditStageB = !isSystemTarget && location.target.source === "stage_b" && Boolean(location.target.slot);
-    const canEditAuthoring = !isSystemTarget && location.target.source === "authoring" && Boolean(location.target.slot);
-    const canEditStageC = !isSystemTarget && location.target.source === "stage_c" && ["number", "constellation"].includes(location.target.kind);
+    const editable = !readOnlyMechanic && !isSystemTarget;
+    const canEditStageB = editable && location.target.source === "stage_b" && Boolean(location.target.slot);
+    const canEditAuthoring = editable && location.target.source === "authoring" && Boolean(location.target.slot);
+    const canEditStageC = editable && location.target.source === "stage_c" && ["number", "constellation"].includes(location.target.kind);
     const isGrowthAnchorIssue = (
       typeof ruleCode === "string" && ruleCode.startsWith("GROWTH_ANCHOR")
     ) || path.startsWith("growth_curve_overrides[") && path.includes(".anchors");
@@ -639,7 +823,7 @@ export function buildRepairCenterModel(
     return {
       id: `field-${index}-${path || "unknown"}`,
       title: explanation.title,
-      explanation: explanation.explanation,
+      explanation: readOnlyMechanic && summaryField?.reason ? summaryField.reason : explanation.explanation,
       possibleCause: explanation.cause,
       draftImpact: currentDraftIsCurrent
         ? currentDraftValidation.status === "PASSED"
@@ -650,9 +834,11 @@ export function buildRepairCenterModel(
         : "这是最近一次生成提案的诊断，不代表当前已保存的技能草稿校验失败。失败提案未覆盖原有草稿。",
       severity: isHistorical ? "INFO" : "ERROR",
       scope: isSystemTarget ? "SYSTEM" : isHistorical ? "REPAIR_HISTORY" : "FAILED_PROPOSAL",
-      target: location.target,
+      target: readOnlyMechanic ? {...location.target, source: "task"} : location.target,
       suggestedActions: isHistorical
         ? ["查看当前草稿校验结果", "在任务历史中保留原生成失败记录"]
+        : readOnlyMechanic
+        ? [nextAction || "查看失败诊断中的处理建议，原草稿可继续编辑。"]
         : isSystemTarget
         ? ["打开任务技术诊断", "保留原有草稿并检查系统路由"]
         : canEditStageB
@@ -678,7 +864,7 @@ export function buildRepairCenterModel(
       repairStatus: currentDraftIsCurrent
         ? currentDraftValidation.status === "PASSED" ? "当前草稿已通过 · 原生成失败为历史" : "原生成失败为历史 · 当前草稿仍有问题"
         : failedStageWasRevalidated ? "已通过后续严格结构复核 · 原诊断保留历史" : repairStatus,
-      autoRepairReason: autoRepair.reason,
+      autoRepairReason: repairReason,
       technicalDetails: {
         field_path: path || null,
         error_type: field.error_type ?? null,
@@ -692,60 +878,33 @@ export function buildRepairCenterModel(
     };
   });
 
-  for (const [index, validationIssue] of (currentDraftValidation?.issues ?? []).entries()) {
-    const mapped = targetForPath(validationIssue.field_path, run);
-    const target: DiagnosticTarget = validationIssue.field_path.startsWith("skills.")
-      ? {...mapped.target, source: "authoring"}
-      : mapped.target;
-    const slotName = target.slot ? SLOT_LABELS[target.slot] : "角色创作";
-    const currentLocation = target.slot ? `${slotName} · ${mapped.location.split(" · ").slice(1).join(" · ")}`.replace(/ · $/, "") : mapped.location;
-    issues.push({
-      id: `current-draft-${currentDraftValidation?.revision ?? 0}-${validationIssue.field_path}`,
-      title: target.slot ? `${slotName}内容不完整` : "当前创作草稿内容不完整",
-      explanation: validationIssue.message,
-      possibleCause: "这是当前保存的 Authoring Draft 校验结果，不是历史生成阶段的错误。",
-      draftImpact: `当前草稿修订 ${currentDraftValidation?.revision ?? 0} 仍有此项未通过；保存的新内容不会被标成已通过。`,
-      severity: "ERROR",
-      scope: "CURRENT_DRAFT",
-      target,
-      suggestedActions: target.slot
-        ? [`检查${currentLocation}`, "保存后由系统重新校验当前草稿"]
-        : ["检查当前草稿字段", "保存后由系统重新校验当前草稿"],
-      repairEligibility: target.slot ? "MANUAL_AUTHORING" : "NONE",
-      repairStatus: "当前草稿校验未通过",
-      autoRepairReason: "这是本地契约校验；查看或重新校验不会发起 Provider 调用。",
-      technicalDetails: {
-        field_path: validationIssue.field_path,
-        rule_code: validationIssue.rule_code,
-        response_contract: currentDraftValidation?.contract ?? null,
-        draft_revision: currentDraftValidation?.revision ?? null,
-        run_id: run.run_id,
-      },
-    });
-  }
-
-  if (fieldErrors.length === 0) {
+  if (fieldErrors.length === 0 && !recovery) {
+    const isDuplicate = error.reason_code === "JSON_DUPLICATE_KEY" || details.reason_code === "JSON_DUPLICATE_KEY";
+    const diagnosis = !systemFailure && (summary?.reason || isDuplicate) ? skillRunErrorText(run) : null;
     const systemTitle = systemFailure ? "系统处理或校验路由发生故障" : "任务未能完成";
     const currentDraftIsHistorical = hasCurrentDraftValidation && !systemFailure;
     issues.push({
       id: `run-${run.run_id}`,
-      title: systemTitle,
+      title: isDuplicate && !systemFailure ? "模型返回了重复字段" : systemTitle,
       explanation: systemFailure
         ? "这条诊断指向系统运行或契约路由，不是某项技能内容缺失。请不要通过手工填写技术字段来绕过。"
-        : "任务没有保存可定位到业务字段的诊断。系统不会虚构具体技能原因。",
+        : diagnosis || "任务没有保存可定位到业务字段的诊断。系统不会虚构具体技能原因。",
       possibleCause: systemFailure
         ? "系统已记录内部运行或路由故障；具体根因需要开发者依据安全技术详情确认。"
-        : "现有信息不足以确认原因。",
+        : diagnosis ? repairReason : "现有信息不足以确认原因。",
       draftImpact: currentDraftIsHistorical
         ? `当前 Authoring Draft 修订 ${currentDraftValidation.revision} 具有独立校验结果；本次任务失败仍作为历史记录保留。`
         : "当前失败属于最近一次生成任务；现有已保存草稿没有因此被覆盖。",
       severity: currentDraftIsHistorical ? "INFO" : "ERROR",
       scope: systemFailure ? "SYSTEM" : currentDraftIsHistorical ? "REPAIR_HISTORY" : "FAILED_PROPOSAL",
       target: {kind: "task", source: "task"},
-      suggestedActions: currentDraftIsHistorical ? ["查看当前草稿校验结果", "保留历史任务审计"] : ["打开任务技术诊断", "保留当前草稿", "由系统侧检查路由和校验契约"],
+      suggestedActions: currentDraftIsHistorical
+        ? ["查看当前草稿校验结果", "保留历史任务审计"]
+        : diagnosis ? [nextAction || "查看失败诊断，保留当前草稿。"]
+        : ["打开任务技术诊断", "保留当前草稿", "由系统侧检查路由和校验契约"],
       repairEligibility: systemFailure ? "SYSTEM_ONLY" : currentDraftIsHistorical ? "NONE" : "SYSTEM_ONLY",
       repairStatus: "没有可安全执行的字段修复",
-      autoRepairReason: autoRepair.reason,
+      autoRepairReason: repairReason,
       technicalDetails: {
         error_code: error.code,
         reason_code: error.reason_code,
@@ -789,37 +948,9 @@ export function buildRepairCenterModel(
     }
   }
 
-  const gaps: RepairDiagnostic[] = [];
-  const proposal = asSafeObject(run.skill_proposal);
-  const mechanicProgram = asSafeObject(proposal?.mechanic_program);
-  const proposalGaps = Array.isArray(mechanicProgram?.capability_gaps) ? mechanicProgram.capability_gaps : [];
-  const savedGaps = Array.isArray(details.capability_gaps) ? details.capability_gaps : [];
-  const rawGaps = [...proposalGaps, ...savedGaps, ...capabilityGaps];
-  const seenGaps = new Set<string>();
-  for (const [index, rawGap] of rawGaps.entries()) {
-    const gap = asSafeObject(rawGap);
-    if (!gap) continue;
-    const gapId = typeof gap.gap_id === "string" ? gap.gap_id : "机制能力缺口";
-    const gapKey = `${gapId}:${String(gap.feature_id ?? "")}`;
-    if (seenGaps.has(gapKey)) continue;
-    seenGaps.add(gapKey);
-    gaps.push({
-      id: `gap-${index}-${gapId}`,
-      title: "当前工作台还无法验证这项机制",
-      explanation: typeof gap.description === "string" ? gap.description : "这项机制目前超出确定性推演的支持范围；系统保留它，不会删除，也不会标成已验证。",
-      possibleCause: "这是工作台的能力限制，不代表角色设计错误，也不代表技能应该被删除。",
-      draftImpact: "这项机制保持未验证状态；不会自动删除技能或机制，也不会伪装成通过。",
-      severity: "GAP",
-      scope: "MECHANISM_GAP",
-      target: {kind: "task", source: "task"},
-      suggestedActions: ["查看机制验证说明", "保留这项机制，并由系统评估能力支持范围"],
-      repairEligibility: "NONE",
-      repairStatus: "尚未验证 · 能力限制",
-      autoRepairReason: "能力缺口不进入自动格式纠错。",
-      technicalDetails: {gap_id: gapId, feature_id: gap.feature_id ?? null, run_id: run.run_id},
-    });
-  }
-  issues.push(...gaps);
+  // A missing field on the editable draft is not evidence of a malformed
+  // model response. Group only the generation diagnostics above.
+  issues.push(...draftIssues, ...gaps);
 
   const auditHistory = run.audits
     .filter((audit) => ["AI_REPAIR", "USER_SKILL_PROPOSAL", "USER_SKILL_REPAIR", "USER_NUMERIC_PROPOSAL"].includes(String(audit.attempt_kind)))

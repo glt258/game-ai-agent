@@ -125,3 +125,40 @@ export function readableCandidateSlotText(value: string): string {
     .replaceAll("passive", "被动")
     .replaceAll("support", "Support");
 }
+
+/**
+ * Mirror backend `expand_authoring_numeric_curve` (levels 1–15) for instant UI preview
+ * when editing base value or 12/15-level anchors. Server remains authoritative on save.
+ */
+export function expandNumericLevelsPreview(
+  baseRaw: string,
+  level12Raw: string | null,
+  level15Raw: string | null,
+): string[] {
+  const base = Number(baseRaw);
+  const lv12 = level12Raw !== null && level12Raw.trim() !== "" ? Number(level12Raw) : NaN;
+  const lv15 = level15Raw !== null && level15Raw.trim() !== "" ? Number(level15Raw) : NaN;
+  if (
+    !Number.isFinite(base) || base <= 0
+    || !Number.isFinite(lv12) || lv12 <= 0
+    || !Number.isFinite(lv15) || lv15 <= 0
+  ) {
+    return [];
+  }
+  const factor12 = lv12 / base;
+  const factor15 = lv15 / base;
+  const factor6 = 1 + ((factor12 - 1) * 5) / 11;
+  const points: Array<[number, number]> = [[1, 1], [6, factor6], [12, factor12], [15, factor15]];
+  return Array.from({length: 15}, (_, index) => {
+    const level = index + 1;
+    const pair = points
+      .slice(0, -1)
+      .map((left, pointIndex) => [left, points[pointIndex + 1]] as const)
+      .find(([left, right]) => level >= left[0] && level <= right[0]) ?? [points[0], points[1]];
+    const [left, right] = pair;
+    const ratio = (level - left[0]) / (right[0] - left[0]);
+    const factor = left[1] + (right[1] - left[1]) * ratio;
+    const rounded = Math.floor(base * factor * 10 + 0.5 + 1e-9) / 10;
+    return rounded.toFixed(1);
+  });
+}

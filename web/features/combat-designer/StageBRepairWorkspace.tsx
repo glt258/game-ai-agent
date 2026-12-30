@@ -8,7 +8,7 @@ import type {
 } from "../../lib/api/types";
 import type {CombatDesignerGenerationRun} from "../../lib/api/combat-designer-types";
 import {describeDiagnosticPath, type DiagnosticTarget, type RepairCenterStatus} from "./diagnostics";
-import {SKILL_SLOT_LABELS} from "./combat-labels";
+import {SKILL_SLOT_LABELS, STRUCTURED_EVENT_LABELS} from "./combat-labels";
 
 type JsonObject = Record<string, unknown>;
 
@@ -352,6 +352,7 @@ export function StageBRepairWorkspace({
             {actions.map((action, index) => {
               const actionPath = `skills.${selectedSlot}.actions[${index}]`;
               const actionKind = text(action.kind);
+              const currentEvent = text(action.machine_event);
               const resourceReference = text(action.reference_id);
               const stateReference = text(action.reference_id);
               return <article
@@ -364,7 +365,14 @@ export function StageBRepairWorkspace({
                 <h5>第 {index + 1} 个动作</h5>
                 <div className="combat-repair-grid">
                   <label className="skill-field"><span>动作效果</span><select data-diagnostic-path={`${actionPath}.kind`} value={actionKind} onChange={(event) => changeActionKind(index, event.target.value)}>{ACTION_KINDS.map((kind) => <option key={kind} value={kind}>{ACTION_LABELS[kind] ?? "其他动作"}</option>)}</select></label>
-                  <label className="skill-field"><span>触发时机</span><select data-diagnostic-path={`${actionPath}.machine_event`} value={text(action.machine_event)} onChange={(event) => updateAction(index, {machine_event: event.target.value || null})}><option value="">未指定</option>{MACHINE_EVENTS.map((kind) => <option key={kind} value={kind}>{MACHINE_EVENT_LABELS[kind] ?? "其他已支持时机"}</option>)}</select></label>
+                  <label className="skill-field"><span>触发时机</span>
+                    <select data-diagnostic-path={`${actionPath}.machine_event`} value={currentEvent} onChange={(event) => updateAction(index, {machine_event: event.target.value || null})}>
+                      <option value="">未指定</option>
+                      {(currentEvent === "combat_start" || currentEvent === "second_hit") &&
+                        <option value={currentEvent} disabled>{STRUCTURED_EVENT_LABELS[currentEvent]}</option>}
+                      {MACHINE_EVENTS.map((kind) => <option key={kind} value={kind}>{MACHINE_EVENT_LABELS[kind] ?? "其他已支持时机"}</option>)}
+                    </select>
+                  </label>
                   <label className="skill-field"><span>作用目标</span><select data-diagnostic-path={`${actionPath}.target`} value={text(action.target)} onChange={(event) => updateAction(index, {target: event.target.value})}>{ACTION_TARGETS.map((target) => <option key={target} value={target}>{TARGET_LABELS[target] ?? "目标"}</option>)}</select></label>
                   <label className="skill-field"><span>动作触发条件</span><input data-diagnostic-path={`${actionPath}.trigger_text`} maxLength={64} value={text(action.trigger_text)} onChange={(event) => updateAction(index, {trigger_text: event.target.value})} /></label>
                   <label className="skill-field"><span>效果说明</span><input data-diagnostic-path={`${actionPath}.detail`} maxLength={120} value={text(action.detail)} onChange={(event) => updateAction(index, {detail: event.target.value})} /></label>

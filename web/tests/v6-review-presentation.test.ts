@@ -24,6 +24,16 @@ test("V6 labels come from exact action, resource and field metadata", () => {
   assert.equal(v6NumericPresentation(run, {...values[0], target_id: "unknown_internal_target"}, 8).label, "关联机制 · 数值建议 9（名称待确认）");
 });
 
+test("constellation rules distinguish entry, first hits and second hits", () => {
+  const rules = ["combat_start", "direct_hit", "second_hit"].map((event_type) => ({rule_id: event_type, event_type}));
+  const eventRun = {...run, skill_proposal: {mechanic_program: {rules}}} as unknown as CombatSkillKitGenerationRunV2;
+  const relation = v6ConstellationRelation(eventRun, {
+    id: "C1", name: "回响", effect: "合成触发时机",
+    mechanic_modifiers: rules.map(({rule_id}) => ({rule_id})),
+  });
+  assert.deepEqual(relation.triggers, ["进入战斗时", "直接命中时", "E 二段实际命中时"]);
+});
+
 test("unbound constellation prose is an explicit gap and never becomes a guessed skill binding", () => {
   const relation = v6ConstellationRelation(run, {id: "C2", name: "采样", effect: "E 增强所有效果"});
   assert.equal(relation.links.length, 0);

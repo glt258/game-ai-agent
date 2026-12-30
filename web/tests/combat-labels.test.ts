@@ -1,7 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import {COMBAT_IDENTITY_LABELS, SKILL_SLOT_LABELS} from "../features/combat-designer/combat-labels";
+import {
+  COMBAT_IDENTITY_LABELS, SKILL_SLOT_LABELS, STATE_EXPIRY_EVENT_LABELS, STRUCTURED_EVENT_LABELS,
+} from "../features/combat-designer/combat-labels";
+
+test("opening and second-hit labels are visible without offering them as expiry events", () => {
+  assert.equal(STRUCTURED_EVENT_LABELS.combat_start, "进入战斗时");
+  assert.equal(STRUCTURED_EVENT_LABELS.second_hit, "E 二段实际命中时");
+  assert.equal(STATE_EXPIRY_EVENT_LABELS.combat_start, undefined);
+  assert.equal(STATE_EXPIRY_EVENT_LABELS.second_hit, undefined);
+});
 
 // Contract fixture copied from the reviewed combat terminology documents
 // (docs/along_street_combat_design_v1.0.md) and the canonical Python constants

@@ -3,6 +3,7 @@
 import {useMemo, useState} from "react";
 
 import type {CombatDesignerGenerationRun} from "../../lib/api/combat-designer-types";
+import {DraftAiFill, type DraftFillController} from "./DraftAiFill";
 import {
   buildRepairCenterModel,
   issueSection,
@@ -15,6 +16,14 @@ import {
 
 type RepairEvent = {status: RepairCenterStatus; message: string};
 
+const scopeLabels: Record<RepairDiagnostic["scope"], string> = {
+  CURRENT_DRAFT: "当前草稿校验",
+  FAILED_PROPOSAL: "生成提案诊断",
+  SYSTEM: "系统诊断",
+  MECHANISM_GAP: "机制能力状态",
+  REPAIR_HISTORY: "本任务历史记录",
+};
+
 export function DiagnosisRepairCenter({
   run,
   onClose,
@@ -23,6 +32,8 @@ export function DiagnosisRepairCenter({
   onLocate,
   onManualRepair,
   onAiRepair,
+  onOpenDraftRepair,
+  draftFill,
   repairEvents,
   capabilityGaps = [],
   gapReadMessage,
@@ -34,7 +45,9 @@ export function DiagnosisRepairCenter({
   onIssueSelected: (issueId: string) => void;
   onLocate: (issue: RepairDiagnostic) => void;
   onManualRepair: (issue: RepairDiagnostic) => void;
-  onAiRepair: (issue: RepairDiagnostic) => void;
+  onAiRepair?: (issue: RepairDiagnostic) => void;
+  onOpenDraftRepair?: (issue: RepairDiagnostic) => void;
+  draftFill: DraftFillController | null;
   repairEvents: Record<string, RepairEvent>;
   capabilityGaps?: Array<Record<string, unknown>>;
   gapReadMessage?: string | null;
@@ -85,12 +98,17 @@ export function DiagnosisRepairCenter({
   const currentIssue = [...model.issues, ...model.history].find((issue) => issue.id === selectedId)
     ?? (section === "history" ? model.history[0] : visibleIssues[0]);
   const groupedIds = new Set(model.groups.flatMap((group) => group.issueIds));
-  const canRequestAi = (issue: RepairDiagnostic) =>
-    ["FAILED_PROPOSAL", "CURRENT_DRAFT"].includes(issue.scope)
-    && ["stage_b", "authoring"].includes(issue.target.source)
-    && Boolean(issue.target.slot)
-    && issue.repairEligibility !== "SYSTEM_ONLY"
-    && issue.repairEligibility !== "NONE";
+  const draftRepair = currentIssue?.scope === "CURRENT_DRAFT" ? onOpenDraftRepair : undefined;
+  const fillIssue = currentIssue?.scope === "CURRENT_DRAFT" && draftFill
+    ? draftFill.issues.find(issue => issue.field_path === currentIssue.technicalDetails.field_path
+      && issue.rule_code === currentIssue.technicalDetails.rule_code)
+    : undefined;
+  const suggestSkill = !draftRepair && currentIssue
+    && ["FAILED_PROPOSAL", "CURRENT_DRAFT"].includes(currentIssue.scope)
+    && ["stage_b", "authoring"].includes(currentIssue.target.source)
+    && currentIssue.target.slot
+    && currentIssue.repairEligibility !== "SYSTEM_ONLY"
+    && currentIssue.repairEligibility !== "NONE" ? onAiRepair : undefined;
 
   function selectIssue(issue: RepairDiagnostic) {
     setSelectedGroupId(null);
@@ -100,6 +118,9 @@ export function DiagnosisRepairCenter({
   }
 
   function targetLabel(issue: RepairDiagnostic): string {
+    if (issue.scope === "CURRENT_DRAFT" && issue.target.kind === "task") {
+      return issue.target.fieldPath === "core_concept" ? "核心玩法" : "草稿内容";
+    }
     if (issue.target.source === "task") return "任务级问题";
     if (issue.target.slot) {
       const skill = skillLabel(issue.target.slot);
@@ -127,7 +148,7 @@ export function DiagnosisRepairCenter({
     <aside className="combat-diagnosis-center" aria-label="问题诊断与修复中心" data-testid="combat-diagnosis-center">
       <header className="combat-diagnosis-header">
         <div>
-          <p className="section-label">诊断来源 · 最近一次生成任务</p>
+          <p className="section-label">{currentDraftValidation ? "当前草稿与生成记录" : "诊断来源 · 最近一次生成任务"}</p>
           <h2>问题诊断与修复中心</h2>
           <p>{currentDraftValidation
             ? `当前草稿修订 ${currentDraftValidation.revision} 的校验与历史生成任务分开显示。`
@@ -202,7 +223,7 @@ export function DiagnosisRepairCenter({
             {visibleIssues.filter((issue) => !groupedIds.has(issue.id) || section !== "open").map((issue) => (
               <li key={issue.id}>
                 <button type="button" data-active={selectedId === issue.id} onClick={() => selectIssue(issue)}>
-                  <span>{issue.target.slot ? skillLabel(issue.target.slot) : issue.target.kind === "task" ? "任务诊断" : issue.title}</span>
+                  <span>{issue.scope === "CURRENT_DRAFT" ? targetLabel(issue) : issue.target.slot ? skillLabel(issue.target.slot) : issue.target.kind === "task" ? "任务诊断" : issue.title}</span>
                   <small>{issue.title}</small>
                 </button>
               </li>
@@ -212,6 +233,9 @@ export function DiagnosisRepairCenter({
         </nav>
 
         <section className="combat-diagnosis-detail" aria-label="当前问题详情">
+          {draftFill && (fillIssue || draftFill.outcome || draftFill.working) && <DraftAiFill
+            controller={draftFill} issues={fillIssue ? [fillIssue] : []}
+          />}
           {currentGroup && <section className="combat-diagnosis-root-cause" data-testid="diagnostic-root-cause-group">
             <p className="section-label">根因归组 · 疑似判断</p>
             <h3>{currentGroup.title}</h3>
@@ -224,7 +248,7 @@ export function DiagnosisRepairCenter({
           {currentIssue ? <>
             <div className="combat-diagnosis-title-row">
               <div>
-                <p className="section-label">{currentIssue.scope === "SYSTEM" ? "系统诊断" : currentIssue.scope === "MECHANISM_GAP" ? "机制能力状态" : currentIssue.scope === "REPAIR_HISTORY" ? "本任务历史记录" : "生成提案诊断"}</p>
+                <p className="section-label">{scopeLabels[currentIssue.scope]}</p>
                 <h3>{currentIssue.title}</h3>
                 <span className="combat-diagnosis-target">{targetLabel(currentIssue)}</span>
               </div>
@@ -246,7 +270,7 @@ export function DiagnosisRepairCenter({
               <p>{currentIssue.draftImpact}</p>
             </section>
             <section className="combat-diagnosis-copy" data-testid="diagnostic-auto-repair-status">
-              <h4>自动修复</h4>
+              <h4>{currentIssue.scope === "CURRENT_DRAFT" ? "校验状态" : "自动修复"}</h4>
               <p><strong>{currentIssue.repairStatus}</strong></p>
               <p>{currentIssue.autoRepairReason}</p>
             </section>
@@ -263,11 +287,14 @@ export function DiagnosisRepairCenter({
               {currentIssue.repairEligibility === "MANUAL_STAGE_B" && <button className="button-secondary" type="button" onClick={() => onManualRepair(currentIssue)}>打开可视化技能修复</button>}
               {currentIssue.repairEligibility === "MANUAL_AUTHORING" && <button className="button-secondary" type="button" onClick={() => onManualRepair(currentIssue)}>打开可视化创作草稿</button>}
               {currentIssue.repairEligibility === "MANUAL_STAGE_C" && <button className="button-secondary" type="button" onClick={() => onManualRepair(currentIssue)}>打开数值与命座修复</button>}
-              {canRequestAi(currentIssue) && <button className="button-primary" type="button" onClick={() => onAiRepair(currentIssue)}>
+              {draftRepair && <button className="button-secondary" type="button" onClick={() => draftRepair(currentIssue)}>
+                查看其他修复方式（可能计费）
+              </button>}
+              {suggestSkill && <button className="button-primary" type="button" onClick={() => suggestSkill(currentIssue)}>
                 AI 生成此技能的修复建议
               </button>}
             </div>
-            {canRequestAi(currentIssue) && <p className="combat-diagnosis-cost-note">只在点击后调用现有局部技能提案流程；本操作最多使用一次初始请求和一次有界自动纠错。打开诊断中心不会调用模型。提案需要你接受后才会保存。</p>}
+            {suggestSkill && <p className="combat-diagnosis-cost-note">确认后最多调用模型 2 次，包含一次初始请求和一次自动纠错。采纳前不会更改草稿。</p>}
 
             <details className="combat-diagnosis-technical">
               <summary>查看开发者技术详情</summary>
@@ -275,7 +302,9 @@ export function DiagnosisRepairCenter({
                 <dt>原始字段路径</dt><dd>{String(currentIssue.technicalDetails.field_path ?? "未记录；这是任务级诊断")}</dd>
                 <dt>错误类型 / 规则</dt><dd>{String(currentIssue.technicalDetails.error_type ?? "未记录")} · {String(currentIssue.technicalDetails.rule_code ?? "未分类")}</dd>
                 <dt>响应契约</dt><dd>{String(currentIssue.technicalDetails.response_contract ?? "未记录")}</dd>
-                <dt>任务阶段</dt><dd>{run.error?.stage ?? run.current_stage}</dd>
+                {currentIssue.scope === "CURRENT_DRAFT"
+                  ? <><dt>草稿修订</dt><dd>{currentDraftValidation?.revision}</dd></>
+                  : <><dt>任务阶段</dt><dd>{run.error?.stage ?? run.current_stage}</dd></>}
                 {typeof currentIssue.technicalDetails.expected_type === "string" && <><dt>期望</dt><dd>{currentIssue.technicalDetails.expected_type}</dd></>}
                 {typeof currentIssue.technicalDetails.actual_type === "string" && <><dt>实际</dt><dd>{currentIssue.technicalDetails.actual_type}</dd></>}
                 {typeof currentIssue.technicalDetails.error_code === "string" && <><dt>错误码</dt><dd>{currentIssue.technicalDetails.error_code}</dd></>}

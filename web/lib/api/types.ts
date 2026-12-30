@@ -26,10 +26,62 @@ export interface SkillArtifactVersions {
   character_context_projection_version: string | null;
 }
 
-export type LiveJobStatus = "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED";
+export type LiveJobStatus = "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED" | "CANCELLED";
 export type LiveJobKind = "character_generation" | "character_edit_suggestion";
 
-export type LLMProviderName = "deepseek" | "openai" | "opencode_go" | "openai_compatible";
+export type LLMProviderName = "deepseek" | "openai" | "openai_compatible" | "opencode_go";
+export type CharacterGenerationMode = "fast" | "balanced" | "deep";
+export type FailoverMode = "off" | "auto" | "confirm";
+export type GenerationTimeoutMode = "default" | "custom";
+export type GenerationTimeoutStageKey =
+  | "concept_search"
+  | "concept_selector"
+  | "planner"
+  | "generator";
+
+export interface GenerationTimeoutDefaults {
+  mode: GenerationTimeoutMode;
+  stage_seconds: Record<GenerationTimeoutStageKey, number>;
+  total_seconds: number | null;
+  initial_search_extension_seconds: number;
+  initial_search_extension_models: string[];
+}
+
+export interface GenerationTimeoutLimits {
+  stage_min_seconds: number;
+  stage_max_seconds: number;
+  total_min_seconds: number;
+  total_max_seconds: number;
+  transport_hard_cap_seconds: number;
+  generator_stage_budget_seconds: number;
+}
+
+export type FailoverTriggerKey =
+  | "reasoning_budget_exhausted"
+  | "full_attempt_timeout"
+  | "rate_limited"
+  | "server_error"
+  | "connection_failure"
+  | "quota_or_balance"
+  | "output_truncation"
+  | "context_length";
+
+export interface ProviderCooldown {
+  trigger: string;
+  label: string;
+  remaining_seconds: number;
+}
+
+export interface GenerationReasoningMode {
+  stage: "concept_search" | "concept_selector" | "planner" | "generator";
+  label: string;
+  requested_effort: string;
+  effective_thinking_mode: string;
+  effective_reasoning_effort: string | null;
+  effective_max_output_tokens: number | null;
+  fallback_reason: string | null;
+  note: string;
+}
 
 export interface LLMProviderOption {
   id: LLMProviderName;
@@ -43,7 +95,7 @@ export interface LLMProviderSettingsResponse {
   schema_version: "web-llm-provider-settings/0.1";
   configuration_source: "user_settings" | "environment" | "unconfigured";
   configuration_status: "ready" | "missing_credentials" | "needs_configuration" | "invalid";
-  provider: LLMProviderName | null;
+  provider: string | null;
   model: string | null;
   base_url: string | null;
   api_key_configured: boolean;
@@ -51,6 +103,51 @@ export interface LLMProviderSettingsResponse {
   credential_source: "user_settings" | "environment" | "missing" | "unavailable";
   error_code: string | null;
   providers: LLMProviderOption[];
+  generation_mode?: CharacterGenerationMode;
+  reasoning_modes?: GenerationReasoningMode[];
+  fallback_enabled?: boolean;
+  fallback_provider?: string | null;
+  fallback_model?: string | null;
+  fallback_base_url?: string | null;
+  fallback_api_key_configured?: boolean;
+  fallback_api_key_masked?: string | null;
+  fallback_credential_source?: "user_settings" | "environment" | "missing" | "unavailable";
+  fallback_error_code?: string | null;
+  fallback_generation_mode?: CharacterGenerationMode;
+  fallback_reasoning_modes?: GenerationReasoningMode[];
+  failover_mode?: FailoverMode;
+  failover_triggers?: Partial<Record<FailoverTriggerKey, boolean>>;
+  failover_cost_notice?: string;
+  generation_timeout_mode?: GenerationTimeoutMode;
+  generation_timeout_stage_seconds?: Partial<Record<GenerationTimeoutStageKey, number>>;
+  generation_timeout_total_seconds?: number | null;
+  generation_timeout_defaults?: GenerationTimeoutDefaults;
+  generation_timeout_limits?: GenerationTimeoutLimits;
+  generation_timeout_note?: string;
+  generation_timeout_overflow_note?: string;
+  generation_timeout_default_note?: string;
+  primary_cooldown?: ProviderCooldown | null;
+  fallback_cooldown?: ProviderCooldown | null;
+}
+
+export interface CombatProviderBudgetStatus {
+  schema_version: "combat-provider-budget-status/1.0";
+  guard_version: string;
+  guard_enabled: boolean;
+  ready: boolean;
+  provider: string;
+  model: string;
+  configuration_error: string | null;
+  max_transport_attempts: number;
+  max_attempts_per_logical_call: number;
+  stage_b_max_auto_repairs: number;
+  output_token_budgets: {
+    stage_a: number;
+    stage_b_mechanics: number;
+    stage_b_initial_values: number;
+    stage_c: number;
+  };
+  cost_estimate: "UNKNOWN";
 }
 
 export interface LLMProviderSettingsUpdate {
@@ -59,6 +156,19 @@ export interface LLMProviderSettingsUpdate {
   base_url?: string | null;
   api_key?: string;
   clear_api_key?: boolean;
+  generation_mode?: CharacterGenerationMode;
+  fallback_enabled?: boolean;
+  fallback_provider?: LLMProviderName | null;
+  fallback_model?: string | null;
+  fallback_base_url?: string | null;
+  fallback_api_key?: string;
+  fallback_clear_api_key?: boolean;
+  fallback_generation_mode?: CharacterGenerationMode;
+  failover_mode?: FailoverMode;
+  failover_triggers?: Partial<Record<FailoverTriggerKey, boolean>>;
+  generation_timeout_mode?: GenerationTimeoutMode;
+  generation_timeout_stage_seconds?: Partial<Record<GenerationTimeoutStageKey, number | null>>;
+  generation_timeout_total_seconds?: number | null;
 }
 
 export interface LLMProviderConnectionTestRequest {
@@ -66,6 +176,11 @@ export interface LLMProviderConnectionTestRequest {
   model: string;
   base_url?: string | null;
   api_key?: string;
+  target?: "primary" | "fallback";
+}
+
+export interface LLMCooldownResetRequest {
+  route: "all" | "primary" | "fallback";
 }
 
 export interface LLMProviderConnectionTestResponse {
@@ -91,6 +206,21 @@ export interface LiveJobAccepted {
   poll_after_ms: number;
 }
 
+export interface LiveJobFailover {
+  state: string | null;
+  stage: string | null;
+  trigger: string | null;
+  trigger_label: string | null;
+  primary_provider: string | null;
+  primary_model: string | null;
+  fallback_provider: string | null;
+  fallback_model: string | null;
+  reason: string | null;
+  primary_failure_code: string | null;
+  fallback_failure_code: string | null;
+  confirmation_required: boolean;
+}
+
 export interface LiveJobStatusResponse {
   schema_version: "web-live-job/0.2";
   job_id: string;
@@ -99,13 +229,20 @@ export interface LiveJobStatusResponse {
   provider: string;
   model: string;
   elapsed_ms: number;
+  current_phase?: string | null;
   result: CharacterGenerationApiResponse | SavedCharacterDraftProposalRecord | null;
   error: ApiErrorBody | null;
+  failed_stage?: string | null;
+  resume_available?: boolean;
+  resume_stage?: string | null;
+  failover?: LiveJobFailover | null;
+  fallback_confirmation_required?: boolean;
 }
 
 export interface CharacterEditSuggestionJobRequest {
   naming_intent?: "REDESIGN" | "POLISH";
   expected_revision: number;
+  request_id?: string;
   request: string;
   fields: ExistingCharacterEditField[];
 }
@@ -267,6 +404,36 @@ export interface CharacterGenerationRequest {
   desired_connections: string[];
   request_id?: string | null;
   combat_role_profile?: CombatRoleProfile | null;
+  concept_batch_id?: string | null;
+  selected_concept_seed?: ConceptCandidate | null;
+  concept_candidates?: ConceptCandidate[];
+  resolved_intent?: Record<string, unknown> | null;
+}
+
+export interface ConceptCandidate {
+  concept_id: string;
+  one_line_identity: string;
+  dramatic_axis: string;
+  character_contradiction: string;
+  player_hook: string;
+  relationship_axis: string;
+  gameplay_fantasy: string;
+  // Optional because proposals saved before the concept-level bias slot existed
+  // do not carry it.
+  bias_rule?: string;
+  visual_anchor: string;
+  differentiation_basis: string[];
+  major_risk: string;
+  status: "PROPOSED" | "SELECTED";
+  source: "PLANNER_PROPOSAL";
+}
+
+export interface ConceptSelection {
+  selected_concept_id: string;
+  selection_reasons: string[];
+  tradeoffs: string[];
+  preserve_elements: string[];
+  rejected_reasons: string[];
 }
 
 export interface CanonBasis {
@@ -383,6 +550,10 @@ export interface ModelUsage {
   input_tokens: number | null;
   output_tokens: number | null;
   total_tokens: number | null;
+  cached_input_tokens?: number | null;
+  cache_miss_input_tokens?: number | null;
+  reasoning_tokens?: number | null;
+  visible_output_tokens?: number | null;
 }
 
 export interface ModelAttempt {
@@ -394,6 +565,16 @@ export interface ModelAttempt {
   http_status: number | null;
   finish_reason: string | null;
   usage: ModelUsage | null;
+  effective_attempt_timeout_ms?: number | null;
+  attempt_latency_ms?: number | null;
+  retry_wait_ms?: number | null;
+  time_to_first_token_ms?: number | null;
+  provider_queue_ms?: number | null;
+  effective_thinking_mode?: string | null;
+  effective_reasoning_effort?: string | null;
+  effective_max_output_tokens?: number | null;
+  timeout_classification?: string | null;
+  retry_stop_reason?: string | null;
 }
 
 export interface ModelUsageSummary {
@@ -403,6 +584,10 @@ export interface ModelUsageSummary {
   known_output_tokens: number | null;
   known_total_tokens: number | null;
   complete: boolean;
+  cached_input_tokens?: number | null;
+  cache_miss_input_tokens?: number | null;
+  reasoning_tokens?: number | null;
+  visible_output_tokens?: number | null;
 }
 
 export interface ModelInvocation {
@@ -420,11 +605,31 @@ export interface ModelInvocation {
   provider_status_code: number | null;
   provider_retryable: boolean | null;
   provider_request_id: string | null;
+  retry_after_seconds?: number | null;
+  suggested_wait_seconds?: number | null;
+  rate_limit_category?: string | null;
   attempts: ModelAttempt[];
   upstream_status: number | null;
   upstream_error_type: string | null;
   upstream_error_code: string | null;
   upstream_error_param: string | null;
+  effective_thinking_mode?: string | null;
+  effective_reasoning_effort?: string | null;
+  effective_max_output_tokens?: number | null;
+  attempt_latency_ms?: number | null;
+  retry_wait_ms?: number | null;
+  time_to_first_token_ms?: number | null;
+  provider_queue_ms?: number | null;
+  timeout_classification?: string | null;
+  retry_stop_reason?: string | null;
+  logical_stage?: string | null;
+  route_role?: string | null;
+  failover_trigger?: string | null;
+  failover_count?: number | null;
+  original_provider?: string | null;
+  original_model?: string | null;
+  attempt_index?: number | null;
+  resumed_from_checkpoint?: boolean | null;
 }
 
 export interface ContractRecovery {
@@ -575,17 +780,41 @@ export interface CharacterDraftEditContext {
   formal_update?: CharacterEditFormalUpdate | null;
 }
 
+export interface ProposalNamingDesign {
+  owner: "PLANNER" | "USER_SPECIFIED";
+  selected_name: string;
+  selected_candidate_id: string;
+  selection_reasons: string[];
+  candidates: Array<{
+    candidate_id: string;
+    name: string;
+    identity_kind: string;
+    identity_rationale: string;
+    naming_style: string;
+    cultural_inspiration: string;
+    phonetic_rationale: string;
+    character_alignment: string;
+    tradeoffs: string;
+  }>;
+  rejected_candidates: Array<{candidate_id: string; name: string; reason: string}>;
+  quality_observations: Array<{dimension: string; status: string; observation: string}>;
+  hard_validation: string;
+}
+
 export interface CharacterGenerationProposalResponse {
   schema_version: "web-character-generation-proposal/0.1";
   status: "review_required" | "rejected";
   request: CharacterGenerationRequest;
   proposal: CharacterDraftProposal;
   plan: CharacterPlan | null;
+  concept_batch_id?: string | null;
+  concept_candidates?: ConceptCandidate[];
+  concept_selection?: ConceptSelection | null;
   validators: ValidatorResult[];
   model_invocations: ModelInvocation[];
   usage_summary: ModelUsageSummary;
   pipeline: PipelineStep[];
-  audit: Record<string, unknown>;
+  audit: Record<string, unknown> & {naming_design?: ProposalNamingDesign};
 }
 
 export type CharacterGenerationApiResponse =
@@ -636,6 +865,8 @@ export interface SavedCharacterDraftProposalRecord {
   generation: CharacterGenerationProposalResponse | null;
   proposal: CharacterDraftProposal;
   validation: CharacterDraftProposalValidationResponse | null;
+  sibling_proposals_by_concept_id?: Record<string, string>;
+  published_character_id?: string | null;
 }
 
 export interface SavedCharacterDraftProposalListResponse {
@@ -715,8 +946,9 @@ export interface SavedCharacterRevision {
 
 export interface SavedCharacterSummary {
   character_id: string;
-  display_name: string;
+  display_name: string | null;
   current_revision_id: string;
+  revision_count: number;
   revision_kind: "GENERATED" | "EDITED";
   created_at: string;
   updated_at: string;
@@ -781,6 +1013,21 @@ export interface HealthResponse {
   service: string;
   api_version: string;
   character_generation_available: boolean;
+}
+
+export interface ReadinessResponse {
+  status: "ready" | "not_ready";
+  ready: boolean;
+  service_instance_id: string;
+  project_fingerprint: string;
+  database_fingerprint: string;
+  database_configured_path: string;
+  database_opened_path: string | null;
+  database_file_identity: string | null;
+  database_schema_version: number | null;
+  database_readable: boolean;
+  database_source_mode: "explicit" | "environment" | "default" | "scheduled_snapshot";
+  diagnostic_id: string | null;
 }
 
 export type PDFExportSourceKind = "CANON" | "DRAFT" | "AUTHORING_DRAFT";
@@ -911,6 +1158,8 @@ export interface CombatDesignerCharacterResponse {
   display_name: string;
   source_status: "CANON";
   source_fingerprint: string;
+  skill_design_status?: CanonSkillDesignStatus;
+  published_design_draft_id?: string | null;
   kit: CombatSkillKitV2;
   character_context: Record<string, unknown>;
   creative_context_status?: CharacterCreativeContextStatus;
@@ -944,9 +1193,154 @@ export interface CharacterCreativeContextStatus {
   };
 }
 
+export type CanonSkillDesignStatus = "CANON_FINALIZED" | "REDESIGN_REQUIRED" | "NOT_FINALIZED";
+
 export interface CombatDesignerRosterResponse {
   schema_version: "combat-designer-roster/2.0";
-  characters: Array<{character_id: string; display_name: string; source_status: string; source_fingerprint: string; combat_identity: CombatSkillKitV2["combat_identity"]; design_version: string}>;
+  characters: Array<{
+    character_id: string;
+    display_name: string;
+    source_status: string;
+    source_fingerprint: string;
+    combat_identity: CombatSkillKitV2["combat_identity"];
+    design_version: string;
+    skill_design_status?: CanonSkillDesignStatus;
+    published_design_draft_id?: string | null;
+  }>;
+}
+
+export interface CombatDesignGuideReactionProposal {
+  name: string;
+  design_direction: string;
+  consumption: string;
+  candidate_effect: string;
+  boundaries: string;
+}
+
+export interface CombatDesignGuideResponse {
+  schema_version: "web-combat-design-guide/0.1";
+  catalog_schema_version: string;
+  reaction_summary: {
+    confirmed_rule_count: number;
+    experiment_record_count: number;
+    proposal_status: string;
+    experiment_status: string;
+    approval_status: string;
+    common_trigger_condition: string;
+    formal_numeric_status: string;
+  };
+  attributes: Array<{
+    id: string;
+    name: string;
+    design_status: string;
+    confirmed_scope: string | null;
+    mechanic_status: string | null;
+    mechanic_scope: string | null;
+  }>;
+  professions: Array<{
+    id: string;
+    name: string;
+    design_status: string;
+    confirmed_scope: string | null;
+    proposal_status: string | null;
+    proposal_review_status: string | null;
+    proposal_v1_1_status: string | null;
+    proposal_v1_1_review_status: string | null;
+    core_action_verbs: string[];
+    player_pursuit: string | null;
+    basic_mechanic_name: string | null;
+    basic_mechanic_definition: string | null;
+    complete_loop: string | null;
+    design_limits: string[];
+  }>;
+  reactions: Array<{
+    id: string;
+    name: string;
+    elements: string[];
+    design_status: string;
+    concept_status: string | null;
+    prototype_summary: string | null;
+    experiment_summary: string;
+    proposal: CombatDesignGuideReactionProposal | null;
+  }>;
+}
+
+export interface DamageCalculatorOptionsResponse {
+  schema_version: "web-damage-calculator-options/1.0";
+  calculation_status: "EXPERIMENTAL_SIMULATION";
+  formula_source: string;
+  formula_status: "EXPERIMENTAL_CANDIDATE";
+  formulas: Array<{id: string; name: string}>;
+  defense_models: Array<{id: string; name: string}>;
+  damage_kinds: Array<{
+    id: string;
+    name: string;
+    critical_allowed: boolean;
+    uses_defense: boolean;
+    uses_resistance: boolean;
+  }>;
+  attributes: Array<{id: string; name: string}>;
+  confirmed_skill_values: Array<{
+    character_id: string;
+    character_name: string;
+    skill_slot: string;
+    skill_name: string;
+    parameter_id: string;
+    parameter_label: string;
+    value: number;
+    level_values: number[];
+    unit: "%ATK";
+    design_status: "CANON_FINALIZED";
+    runtime_validation_status: string | null;
+  }>;
+}
+
+export interface DamageCalculatorScenarioInput {
+  attack_power: number;
+  skill_multiplier_percent: number;
+  damage_kind: string;
+  element_id: string;
+  crit_rate_percent: number;
+  crit_damage_percent: number;
+  general_bonus_percent: number;
+  element_bonus_percent: number;
+  skill_bonus_percent: number;
+  condition_bonus_percent: number;
+  timed_bonus_percent: number;
+  reaction_bonus_percent: number;
+  target_defense: number;
+  defense_down_percent: number;
+  flat_defense_reduction: number;
+  defense_penetration_percent: number;
+  target_resistance_percent: number;
+  resistance_modifier_percent: number;
+}
+
+export interface DamageCalculatorCompareRequest {
+  formula_id: string;
+  defense_model_id: string;
+  defense_reference: number;
+  minimum_damage_fraction_percent: number;
+  scenario_a: DamageCalculatorScenarioInput;
+  scenario_b: DamageCalculatorScenarioInput;
+}
+
+export interface DamageCalculatorScenarioResult {
+  non_critical_damage: number;
+  critical_damage: number;
+  expected_damage: number;
+  stages: Record<string, number | string | boolean>;
+}
+
+export interface DamageCalculatorCompareResponse {
+  schema_version: "web-damage-calculator-result/1.0";
+  calculation_status: "EXPERIMENTAL_SIMULATION";
+  formula_id: string;
+  defense_model_id: string;
+  scenario_a: DamageCalculatorScenarioResult;
+  scenario_b: DamageCalculatorScenarioResult;
+  expected_damage_difference: number;
+  expected_damage_change_percent: number | null;
 }
 
 export interface CombatSkillKitDraftRecord {
@@ -974,13 +1368,103 @@ export interface CombatAuthoringDraftListItem {
   schema_version: "combat-authoring-draft-list-item/1.0";
   draft_id: string;
   character_id: string;
+  source_fingerprint?: string;
   revision: number;
   created_at: string;
   updated_at: string;
   run_id: string | null;
   character_name: string;
+  display_name?: string;
   r_status: "DEFINED" | "NO_SKILL" | "UNKNOWN";
   skill_names: Record<string, string>;
+  creative_status?: "DRAFT" | "FINALIZED";
+  design_content_status?: "EMPTY" | "STRUCTURED" | "PLAN_SAVED";
+}
+
+export interface CombatAuthoringDraftCreateResponse {
+  draft_id: string;
+  character_id: string;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+  run_id: string | null;
+  draft: Record<string, unknown>;
+  linked_generation_run?: unknown;
+}
+
+export interface CombatDesignFirstHistoryRun {
+  run_id: string;
+  created_at: string;
+  status: string;
+  brief: string;
+  core_summary: string;
+  stage_a_ready: boolean;
+  source_fingerprint?: string;
+  provider?: string;
+  model?: string;
+  design_status?: "PENDING_REVIEW" | "CONFIRMED" | "REJECTED" | null;
+  source_draft_id?: string | null;
+  source_draft_revision?: number | null;
+  saved_draft_id?: string | null;
+  saved_draft_revision?: number | null;
+  saved_draft_exists?: boolean;
+}
+
+export interface CombatDesignFirstHistoryResponse {
+  schema_version: "combat-design-first-history/1.0";
+  character_id: string;
+  runs: CombatDesignFirstHistoryRun[];
+}
+
+export interface CombatMechanicRecoveryReviewItem {
+  source_id: string;
+  source_type: "skill" | "state";
+  source_index?: number;
+  slot?: string;
+  source_text: string | Record<string, unknown>;
+  projected_skill?: CombatAuthoringDraftSkill;
+  typed_mechanic?: Record<string, unknown>;
+  typed_state?: Record<string, unknown>;
+  readable_projection?: string;
+  required_state_ids?: string[];
+  required_numeric_parameters?: Array<{authoring_id: string; label: string; unit: string}>;
+  fields_requiring_confirmation?: string[];
+  schema_gap_reasons?: Array<{field_path: string; message: string}>;
+  runtime_gap_reasons?: Array<{action_index: number; kind: string; message: string}>;
+  field_origins: Record<string, string>;
+  runtime_check: {status: string; message: string};
+}
+
+export interface CombatMechanicRecoveryProposal {
+  recovery_mode?: "EXISTING_EVIDENCE";
+  history_review?: boolean;
+  numeric_evidence?: CombatAuthoringDraftNumeric | null;
+  attempt_id: string;
+  request_id: string;
+  expected_revision: number;
+  provider_call_count: number;
+  max_provider_calls: number;
+  source_count: number;
+  coverage: {
+    requested_source_ids: string[];
+    suggested_source_ids: string[];
+    unmatched_state_source_ids: string[];
+  };
+  historical_stage_b_source?: {
+    status: "AVAILABLE" | "NOT_AVAILABLE";
+    schema_version?: string | null;
+    unaccepted_reference_only: boolean;
+    skills: Record<string, unknown>;
+    states: unknown[];
+  };
+  current_numeric_target_catalog?: {
+    targets: Array<Record<string, unknown>>;
+    gaps: Array<Record<string, unknown>>;
+  };
+  skill_suggestions: CombatMechanicRecoveryReviewItem[];
+  state_suggestions: CombatMechanicRecoveryReviewItem[];
+  source_errors?: Array<{source_id: string; field_errors: Array<{field_path?: string; rule_code?: string; message?: string}>}>;
+  warnings: string[];
 }
 
 export interface CombatSkillKitWritebackResponse {
@@ -998,7 +1482,7 @@ export interface CombatSkillKitEvaluation {
   schema_version: "combat-skillkit-evaluation/2.0";
   status: "PASS" | "REVIEW_REQUIRED";
   review_state: "REVIEW_REQUIRED" | "VALIDATED" | "REJECTED";
-  findings: Array<{code: string; field_path: string; blocking: boolean; message: string; suggestion: string}>;
+  findings: Array<{code: string; field_path: string; blocking: boolean; message: string; suggestion: string; approval_only?: boolean}>;
   summary: string;
   kit?: CombatSkillKitV2;
   draft?: CombatSkillKitDraftRecord;
@@ -1041,6 +1525,32 @@ export type CombatSkillKitGenerationStatusV1 =
   | "CANCELLED"
   | "SUCCEEDED"
   | "INTERRUPTED_UNKNOWN";
+
+export interface CombatGenerationRunStatusEvidenceV1 {
+  schema_version: "combat-generation-status-evidence/1";
+  run_id: string;
+  source: "DATABASE" | "TERMINAL_WRITE_DIAGNOSTIC";
+  confidence: "AUTHORITATIVE" | "PERSISTED_ONLY" | "VERIFIED" | "UNCONFIRMED";
+  diagnostic_status: "MISSING" | "UNREADABLE" | "INVALID" | "STALE" | "MATCHED" | "SUPERSEDED_BY_DATABASE_TERMINAL";
+  persisted_status: CombatSkillKitGenerationStatusV1;
+  effective_status: CombatSkillKitGenerationStatusV1;
+  persisted_revision: number;
+  database_updated_at: string;
+  database_terminal_state_exists: boolean;
+  terminal_state_persisted: boolean;
+  terminal_failure_diagnostic?: {
+    diagnostic_reference: string;
+    terminal_write_attempt_id: string;
+    provider_attempt_id: string | null;
+    stage: string;
+    reason_code: string;
+    persisted_status: "QUEUED" | "RUNNING";
+    persisted_revision: number;
+    terminal_write_exception_type: string | null;
+    terminal_state_persisted: false;
+    terminalization_outcome: "TERMINAL_WRITE_FAILED";
+  };
+}
 
 export type CombatMechanicDecision = {
   id: string; title: string; status: "PENDING" | "APPLIED" | "REJECTED";
@@ -1100,7 +1610,6 @@ export type CombatNumericOverallAssessment = {
   mechanism_gaps: string[];
 };
 
-
 export interface CombatAuthoringDraftNumericValue {
   authoring_id: string;
   target_id?: string | null;
@@ -1112,6 +1621,7 @@ export interface CombatAuthoringDraftNumericValue {
   level_15: string | null;
   level_values: string[];
 }
+
 export interface CombatAuthoringDraftConstellation {
   id: string;
   name: string;
@@ -1123,12 +1633,40 @@ export interface CombatAuthoringDraftConstellation {
   mechanic_modifiers?: unknown[];
   mechanic_binding_fingerprint?: string | null;
 }
+
 export interface CombatAuthoringDraftNumeric {
   schema_version: string;
   values: CombatAuthoringDraftNumericValue[];
   constellations: CombatAuthoringDraftConstellation[];
   rotations: string[];
 }
+
+export interface CombatAuthoringStructuredMechanicContract {
+  combinations: Array<{
+    kind: string[];
+    machine_event: string[];
+    slots: string[];
+    mode: string;
+    state_operations: string[];
+  }>;
+  resource_bindings: Array<{
+    resource_id: string;
+    gained_by_slots: string[];
+    spent_by_slots: string[];
+  }>;
+}
+
+export interface CombatDesignFirstPlan {
+  schema_version: string;
+  source_run_id: string;
+  source_fingerprint: string;
+  original_markdown: string;
+  reviewed_markdown: string;
+  saved_at: string;
+  engineering_status: "NOT_ENGINEERED";
+  draft_revision?: number | null;
+}
+
 export interface CombatAuthoringDraftSkill {
   name: string;
   description: string;
@@ -1138,6 +1676,7 @@ export interface CombatAuthoringDraftSkill {
   typed_mechanic?: Record<string, unknown> | null;
   mechanic_binding_fingerprint?: string | null;
 }
+
 export interface CombatAuthoringNumericTarget {
   key: string;
   field_path: string;
@@ -1161,12 +1700,163 @@ export interface CombatAuthoringNumericTarget {
   resource_id?: string | null;
   state_id?: string | null;
 }
+
 export interface CombatAuthoringDraftNumericTargetCatalog {
   catalog_digest: string;
   targets: CombatAuthoringNumericTarget[];
   unresolved_targets: CombatAuthoringNumericTarget[];
   gaps: Array<{field_path: string; target_id?: string; rule_code: string; message: string; blocking_numeric?: boolean}>;
 }
+
+export interface CombatAuthoringDraftValidationIssue {
+  field_path: string;
+  rule_code: string;
+  message: string;
+  authoring_id?: string;
+  target_id?: string;
+  source_path?: string;
+  unit?: string;
+  parameter_label?: string;
+  decision_id?: string;
+  decision_status?: string;
+  decision_skill_slot?: string;
+  decision_constellation_id?: string;
+}
+
+export interface CombatAuthoringDraftValidation {
+  contract: "combat_authoring_draft_v1";
+  status: "PASSED" | "INCOMPLETE";
+  revision: number;
+  issues: CombatAuthoringDraftValidationIssue[];
+}
+
+export interface CombatAuthoringDraftRuntimeCapabilityGap {
+  field_path: string;
+  rule_code: string;
+  message: string;
+  [key: string]: unknown;
+}
+
+export interface CombatAuthoringDraftValue {
+  schema_version: string;
+  run_id: string;
+  source_artifact_id: string | null;
+  character_name: string;
+  display_name?: string;
+  creative_brief?: string;
+  design_first_plan?: CombatDesignFirstPlan | null;
+  design_first_plan_history?: CombatDesignFirstPlan[];
+  combat_identity: Record<string, unknown>;
+  core_concept: Record<string, unknown> | null;
+  skills: Record<string, CombatAuthoringDraftSkill>;
+  mechanism_notes: string[];
+  states: string[];
+  typed_states?: unknown[] | null;
+  typed_states_binding_fingerprint?: string | null;
+  typed_mechanic_program?: Record<string, unknown> | null;
+  typed_mechanic_source_fingerprint?: string | null;
+  approved_mechanic_decisions?: Record<string, Record<string, unknown>>;
+  mechanism_gap: boolean;
+  r_status: string;
+  numeric: CombatAuthoringDraftNumeric | null;
+  stage_c_proposal: Record<string, unknown> | null;
+  standard_growth_curve: Record<string, unknown> | null;
+  skill_growth_curves: Record<string, Record<string, string[]>>;
+  finalization?: {
+    status: "IN_PROGRESS" | "FINALIZED";
+    finalized_at: string | null;
+    finalized_revision: number | null;
+    source_revision?: number | null;
+    design_id?: string | null;
+    content_version?: number | null;
+    content_digest?: string | null;
+    runtime_gap_acknowledgement_digest?: string | null;
+  } | null;
+}
+
+export interface CombatAuthoringDraftRecord {
+  draft_id: string;
+  character_id: string;
+  source_fingerprint: string;
+  revision: number;
+  updated_at: string;
+  run_id: string | null;
+  draft_status: "PARTIAL_DRAFT" | "COMPLETE_DRAFT";
+  product_status: "NEEDS_AI_COMPLETION" | "COMPLETE_DRAFT";
+  mechanism_status: string;
+  creative_status?: "DRAFT" | "FINALIZED";
+  creative_finalized?: boolean;
+  canon_publication_status?: "NOT_PUBLISHED" | "CREATIVE_DESIGN_WRITTEN" | "RUNTIME_KIT_WRITTEN" | "HISTORICAL_AUTHORING_RECORD";
+  runtime_status?: "NOT_FINALIZED" | "NOT_COMPILED" | "COMPILED_NOT_VERIFIED" | "RUNTIME_GAP" | "VERIFIED" | "STALE";
+  runtime_gaps?: CombatAuthoringDraftRuntimeCapabilityGap[];
+  finalization_blockers?: Array<{
+    rule_code: "GENERATION_STILL_ACTIVE" | "PROPOSAL_REVIEW_REQUIRED";
+    field_path: string;
+    message: string;
+    proposal_kind?: "skill" | "numeric" | "name" | "constellation";
+    step: "generation" | "skills" | "constellations" | "numbers";
+    attempt_id?: string;
+    status?: string;
+    compatibility_status?: string;
+    target_id?: string;
+    target_slot?: string;
+  }>;
+  runtime_gap_digest?: string | null;
+  runtime_candidate?: {
+    draft_id: string;
+    revision: number;
+    review_state: string;
+    status: "COMPILED_NOT_VERIFIED" | "RUNTIME_GAP" | "VERIFIED" | "STALE";
+    design_id: string | null;
+    source_authoring_revision: number | null;
+    content_digest: string | null;
+    mechanism_verification: Record<string, unknown>;
+  } | null;
+  typed_mechanic_sync?: {
+    skills: Record<string, "CURRENT" | "MISSING" | "NEEDS_REVIEW">;
+    states: "CURRENT" | "MISSING" | "NEEDS_REVIEW";
+    generic_program: "CURRENT" | "MISSING" | "NEEDS_REVIEW";
+    approved_mechanic_decisions_persisted: boolean;
+  };
+  typed_mechanic_preview?: {
+    run_id: string;
+    source_revision: number;
+    skills: Record<string, Record<string, unknown>>;
+    states: Array<{source_index: number; typed_state: Record<string, unknown>; readable_projection: string}>;
+    runtime_verified: false;
+  } | null;
+  mechanic_recovery_sources?: Array<{
+    source_id: string;
+    source_type: "skill" | "state_or_resource";
+    source_index?: number;
+    slot?: string;
+  }>;
+  mechanic_contract?: CombatAuthoringStructuredMechanicContract;
+  canon_finalized?: boolean;
+  current_formal_combat_design?: CombatSkillKitV2 | null;
+  formal_design_read_error?: string | null;
+  source_compatibility?: {
+    status: "MATCH" | "PROFILE_EXTENDED" | "SOURCE_VERSION_CHANGED" | "PROFILE_CONFLICT" | "UNVERIFIABLE";
+    editor_available: boolean;
+    can_reassociate: boolean;
+    changed_fields: Array<{field_path: string; change_kind: "ADDED" | "REMOVED" | "CHANGED"}>;
+    unverified_current_fields: string[];
+    run_source_matches_current: boolean;
+    draft_source_matches_current: boolean;
+    skill_design_status?: CanonSkillDesignStatus;
+    formal_design_association: "THIS_DRAFT" | "OTHER_REVISION" | "ANOTHER_DRAFT" | "NO_FORMAL_DESIGN" | "UNAVAILABLE";
+    formal_design_id: string | null;
+    formal_design_source_draft_id: string | null;
+    formal_design_source_revision: number | null;
+  };
+  missing_slots: string[];
+  completion_plan?: {missing_core_concept: boolean; missing_skill_slots: string[]; needs_constellations?: boolean; needs_numeric_values?: boolean; needs_numeric?: boolean};
+  numeric_target_catalog?: CombatAuthoringDraftNumericTargetCatalog;
+  validation: CombatAuthoringDraftValidation;
+  draft: CombatAuthoringDraftValue;
+  linked_generation_run?: CombatSkillKitGenerationRunV2 | null;
+}
+
 export interface CombatAuthoringDraftNumericTargetCoverage {
   schema_version?: string;
   source_draft_id?: string;
@@ -1209,121 +1899,101 @@ export interface CombatAuthoringDraftNumericTargetCoverage {
   blocking_catalog_gaps: Array<Record<string, unknown>>;
 }
 
-export interface CombatAuthoringDraftValidationIssue {
+export type CombatGenerationFailureCategoryV1 =
+  | "TERMINAL_STATUS_UNKNOWN"
+  | "CAS_CONFLICT"
+  | "DATABASE_WRITE_FAILED"
+  | "PROVIDER_TIMEOUT"
+  | "PROVIDER_RATE_LIMITED"
+  | "PROVIDER_UNAVAILABLE"
+  | "PROVIDER_NETWORK_FAILURE"
+  | "PROVIDER_AUTHENTICATION_FAILED"
+  | "PROVIDER_CONTEXT_LIMIT"
+  | "PROVIDER_REFUSAL"
+  | "PROVIDER_CONFIGURATION_INVALID"
+  | "PROVIDER_REQUEST_FAILED"
+  | "PROVIDER_HTTP_ERROR"
+  | "PROVIDER_ERROR"
+  | "OUTPUT_TRUNCATED"
+  | "NUMERIC_CALIBRATION_FAILED"
+  | "MECHANISM_CONTRACT_INVALID"
+  | "OUTPUT_SCHEMA_INVALID"
+  | "CANON_VALIDATION_FAILED"
+  | "DESIGN_STAGE_FAILED"
+  | "UNKNOWN";
+
+export interface CombatGenerationFailureIssueV1 {
+  source: "INITIAL_RESPONSE" | "AUTO_REPAIR";
   field_path: string;
+  label: string;
   rule_code: string;
-  message: string;
-  authoring_id?: string;
-  target_id?: string;
-  source_path?: string;
-  unit?: string;
-  parameter_label?: string;
-  decision_id?: string;
-  decision_status?: string;
-  decision_skill_slot?: string;
-  decision_constellation_id?: string;
+  error_type: string;
+  reason: string;
+  expected_type: string | null;
+  actual_type: string | null;
 }
-export interface CombatAuthoringDraftValidation {
-  contract: "combat_authoring_draft_v1";
-  status: "PASSED" | "INCOMPLETE";
-  revision: number;
-  issues: CombatAuthoringDraftValidationIssue[];
-}
-export interface CombatAuthoringDraftRuntimeCapabilityGap {
-  field_path: string;
-  rule_code: string;
-  message: string;
-  [key: string]: unknown;
-}
-export interface CombatAuthoringDraftValue {
-  schema_version: string;
-  run_id: string;
-  source_artifact_id: string | null;
-  character_name: string;
-  display_name?: string;
-  creative_brief?: string;
-  combat_identity: Record<string, unknown>;
-  core_concept: Record<string, unknown> | null;
-  skills: Record<string, CombatAuthoringDraftSkill>;
-  mechanism_notes: string[];
-  states: string[];
-  typed_states?: unknown[] | null;
-  typed_states_binding_fingerprint?: string | null;
-  typed_mechanic_program?: Record<string, unknown> | null;
-  typed_mechanic_source_fingerprint?: string | null;
-  approved_mechanic_decisions?: Record<string, Record<string, unknown>>;
-  mechanism_gap: boolean;
-  r_status: string;
-  numeric: CombatAuthoringDraftNumeric | null;
-  stage_c_proposal: Record<string, unknown> | null;
-  standard_growth_curve: Record<string, unknown> | null;
-  skill_growth_curves: Record<string, Record<string, string[]>>;
-  finalization?: {
-    status: "IN_PROGRESS" | "FINALIZED";
-    finalized_at: string | null;
-    finalized_revision: number | null;
-    source_revision?: number | null;
-    design_id?: string | null;
-    content_version?: number | null;
-    content_digest?: string | null;
-    runtime_gap_acknowledgement_digest?: string | null;
-  } | null;
-}
-export interface CombatAuthoringDraftRecord {
-  draft_id: string;
-  character_id: string;
-  source_fingerprint: string;
-  revision: number;
-  updated_at: string;
-  run_id: string | null;
-  draft_status: "PARTIAL_DRAFT" | "COMPLETE_DRAFT";
-  product_status: "NEEDS_AI_COMPLETION" | "COMPLETE_DRAFT";
-  mechanism_status: string;
-  creative_status?: "DRAFT" | "FINALIZED";
-  creative_finalized?: boolean;
-  canon_publication_status?: "NOT_PUBLISHED" | "RUNTIME_KIT_WRITTEN" | "HISTORICAL_AUTHORING_RECORD";
-  runtime_status?: "NOT_FINALIZED" | "NOT_COMPILED" | "COMPILED_NOT_VERIFIED" | "RUNTIME_GAP" | "VERIFIED" | "STALE";
-  runtime_gaps?: CombatAuthoringDraftRuntimeCapabilityGap[];
-  runtime_gap_digest?: string | null;
-  runtime_candidate?: {
-    draft_id: string;
-    revision: number;
-    review_state: string;
-    status: "COMPILED_NOT_VERIFIED" | "RUNTIME_GAP" | "VERIFIED" | "STALE";
-    design_id: string | null;
-    source_authoring_revision: number | null;
-    content_digest: string | null;
-    mechanism_verification: Record<string, unknown>;
-  } | null;
-  typed_mechanic_sync?: {
-    skills: Record<string, "CURRENT" | "MISSING" | "NEEDS_REVIEW">;
-    states: "CURRENT" | "MISSING" | "NEEDS_REVIEW";
-    generic_program: "CURRENT" | "MISSING" | "NEEDS_REVIEW";
-    approved_mechanic_decisions_persisted: boolean;
+
+export interface CombatGenerationFailureSummaryV1 {
+  schema_version: "combat-generation-failure-summary/1";
+  status: "FAILED" | "INTERRUPTED_UNKNOWN";
+  category: CombatGenerationFailureCategoryV1;
+  title: string;
+  stage: string;
+  stage_label: string;
+  reason: string;
+  progress_text: string;
+  affected_fields: CombatGenerationFailureIssueV1[];
+  repair: {
+    status: "SUCCEEDED" | "FAILED" | "NOT_ATTEMPTED" | "SKIPPED" | "UNKNOWN";
+    attempts: number | null;
+    remaining_issues: CombatGenerationFailureIssueV1[];
+    text: string;
   };
-  canon_finalized?: boolean;
-  current_formal_combat_design?: CombatSkillKitV2 | null;
-  formal_design_read_error?: string | null;
-  source_compatibility?: {
-    status: "MATCH" | "PROFILE_EXTENDED" | "SOURCE_VERSION_CHANGED" | "PROFILE_CONFLICT" | "UNVERIFIABLE";
-    editor_available: boolean;
-    can_reassociate: boolean;
-    changed_fields: Array<{field_path: string; change_kind: "ADDED" | "REMOVED" | "CHANGED"}>;
-    unverified_current_fields: string[];
-    run_source_matches_current: boolean;
-    draft_source_matches_current: boolean;
-    formal_design_association: "THIS_DRAFT" | "ANOTHER_DRAFT" | "NO_FORMAL_DESIGN" | "UNAVAILABLE";
-    formal_design_id: string | null;
-    formal_design_source_draft_id: string | null;
-    formal_design_source_revision: number | null;
+  impact: {
+    candidate_status: "SKILL_CANDIDATE_AVAILABLE" | "NUMERIC_CANDIDATE_AVAILABLE" | "CORE_CONCEPT_ONLY" | "NO_CANDIDATE";
+    draft_write_status: "NOT_WRITTEN" | "ACCEPTANCE_RECORDED" | "UNKNOWN";
+    draft_id: string | null;
+    draft_revision: number | null;
+    canon_write_status: "NOT_PUBLISHED" | "UNKNOWN";
+    last_successful_stage: string | null;
+    last_successful_stage_label: string | null;
+    not_started_stages: string[];
+    text: string;
   };
-  missing_slots: string[];
-  completion_plan?: {missing_core_concept: boolean; missing_skill_slots: string[]; needs_constellations?: boolean; needs_numeric_values?: boolean; needs_numeric?: boolean};
-  numeric_target_catalog?: CombatAuthoringDraftNumericTargetCatalog;
-  validation: CombatAuthoringDraftValidation;
-  draft: CombatAuthoringDraftValue;
-  linked_generation_run?: CombatSkillKitGenerationRunV2 | null;
+  next_action: {
+    kind: "CHECK_STATUS" | "CHECK_PROVIDER_STATUS" | "EXPLICIT_RESUME" | "OFFLINE_REPLAY" | "CHECK_CURRENT_DRAFT" | "CHECK_PERSISTENCE_STATE" | "REVIEW_BEFORE_NEW_RUN";
+    text: string;
+    provider_call_may_occur: boolean;
+  };
+  provider_usage: {
+    calls: number | null;
+    transport_attempts: number | null;
+    transport_retries: number | null;
+    input_tokens: number | null;
+    output_tokens: number | null;
+    total_tokens: number | null;
+    usage_complete: boolean;
+  };
+  diagnostics: {
+    run_id: string;
+    provider: string;
+    model: string;
+    stage: string;
+    error_code: string | null;
+    reason_code: string | null;
+    response_contract: string | null;
+    provider_http_status: number | null;
+    provider_call_status: string | null;
+    diagnostic_reference: string | null;
+    field_errors: CombatGenerationFailureIssueV1[];
+    repair_field_errors: CombatGenerationFailureIssueV1[];
+    status_evidence: Record<string, unknown>;
+    provider_usage: CombatGenerationFailureSummaryV1["provider_usage"];
+    artifact_status: string | null;
+  };
+  copy_text: string;
 }
+
 export interface CombatSkillRevisionScopeConflict {
   code: "SINGLE_SKILL_SHARED_DEPENDENCY_CHANGED";
   namespace: "resource" | "state";
@@ -1335,7 +2005,14 @@ export interface CombatSkillRevisionScopeConflict {
   target_actions_after: Array<{kind: string; field_path: string}>;
   message: string;
 }
-export type CombatV6TypedReviewStatus = "PENDING" | "MAPPED" | "PRESENTATION_ONLY" | "UNVERIFIED" | "UNSUPPORTED";
+
+export type CombatV6TypedReviewStatus =
+  | "PENDING"
+  | "MAPPED"
+  | "PRESENTATION_ONLY"
+  | "UNVERIFIED"
+  | "UNSUPPORTED";
+
 export interface CombatV6TypedTextReview {
   run_id: string;
   proposal_id: string;
@@ -1350,71 +2027,73 @@ export interface CombatV6TypedTextReview {
   reviewed_at: string | null;
   binding_status?: "CURRENT" | "STALE" | "APPLIED";
 }
-export interface CombatV6CandidateSelection {
-  mode: "FULL" | "PARTIAL";
-  skill_slots: CombatSkillSlotV2[];
-  constellation_ids: string[];
-  numeric_target_ids: string[];
-  numeric_source_default: "INITIAL" | "CALIBRATED";
-  numeric_source_overrides: Record<string, "INITIAL" | "CALIBRATED">;
-  numeric_value_overrides: Record<string, string>;
-  include_core_concept: boolean;
-  include_states: boolean;
-}
-export interface CombatV6CandidateImpact {
-  draft_state: "CURRENT" | "STALE" | "NEW";
-  target_draft: {draft_id: string | null; revision: number | null; will_create: boolean; source: string};
-  selection: CombatV6CandidateSelection;
-  replaces: string[];
-  preserves: string[];
-  dependencies: Array<{kind: string; reference_id: string; selected_slots: string[]; required_slots: string[]}>;
-  blockers: Array<{code: string; message: string; authoring_id?: string; source_path?: string; unit?: string; target_id?: string; field_path?: string; reference_id?: string; required_slots?: string[]; required_fields?: string[]; existing_draft_ids?: string[]}>;
-  known_issues: Array<{issue_id: string; authoring_id?: string | null; parameter_label?: string | null; target_id?: string | null; field_path?: string | null; source_path?: string | null; unit?: string | null; rule_code?: string | null; message?: string | null}>;
-  invalidated_mechanic_decisions: Array<{decision_id: string; target_id?: string | null; source_paths: Array<Array<string | number>>; reason: string}>;
-  warnings: string[];
-}
-export interface CombatV6CandidateTarget {
-  key: string; field_path: string; purpose: string; unit: string;
-  skill_slot?: string | null; mode_name?: string | null; action_kind?: string;
-  action_index?: number; trigger_text?: string; reference_id?: string | null;
-}
-export interface CombatV6NumericCandidateValue {
-  authoring_id: string; target_id: string | null; target_fingerprint?: string | null;
-  label: string; value: string | number; unit: string; level_values?: Array<string | number>;
-}
-export interface CombatV6CandidateConstellation {
-  id: string; name: string; effect: string;
-  mechanic_modifiers?: Array<Record<string, unknown>>;
-  numeric_target_modifiers?: Array<{modifier_id: string; target_id: string; operand_target_id: string; operation: "ADD"}>;
-  q_mode_overrides?: Array<Record<string, unknown>>;
-  axis_followup?: {source_target_id: string; ratio: string | number; condition: string; maximum_triggers_per_axis: number} | null;
-  target_reassignment_on_invalidation?: boolean;
-}
-export interface CombatV6IntegratedNumericProposal {
-  values: CombatV6NumericCandidateValue[];
-  constellations: CombatV6CandidateConstellation[];
-  design_basis: Record<string, unknown>;
-}
-export interface CombatV6IntegratedNumericDesign {
-  schema_version: "integrated_skill_numeric_design/1";
-  status: "INITIAL_DESIGN_READY" | "CALIBRATED";
-  candidate_targets?: CombatV6CandidateTarget[];
-  initial: {source_stage: "stage_b"; calibration_status: "INITIAL"; proposal: CombatV6IntegratedNumericProposal};
-  calibrated: {source_stage: "stage_c"; calibration_status: "CALIBRATED"; proposal: CombatV6IntegratedNumericProposal} | null;
-  calibration_changes: Array<{target_id: string; before: string | number; after: string | number; reason: string; affected_design: string; mechanism_impact: "NONE"}>;
-  mechanism_adjustment_suggestions: string[];
-  fingerprints: Record<string, string>;
-  draft_target_coverage?: CombatAuthoringDraftNumericTargetCoverage | null;
-}
+
+export type CombatDesignFirstDeliverableScope =
+  | "SKILLS_ONLY"
+  | "SKILLS_AND_CONSTELLATIONS"
+  | "FULL_CHARACTER_DESIGN";
 
 export interface CombatSkillKitGenerationRunV2 {
+  reusable_skills?: {run_id: string; revision: number; concept_name: string};
+  authoring_mechanic_recovery_proposal?: CombatMechanicRecoveryProposal | null;
   schema_version: "combat-skillkit-generation-run/2.0";
   pipeline_version: 1 | 2 | 3 | 4 | 5 | 6;
   generation_contract?: "combat_designer_v6_unified" | null;
+  generation_mode?: "runtime" | "design_first" | "authoring_direct" | null;
+  deliverable_scope?: CombatDesignFirstDeliverableScope;
   stop_after_stage?: "skill_mechanics";
-  candidate_recovery?: {status: "PENDING" | "ACCEPTED" | "STALE" | "REJECTED" | "FAILED" | "INTERRUPTED_UNKNOWN" | "QUEUED" | "RUNNING" | "CANCELLED" | "SUCCEEDED"; draft_id: string | null; draft_revision: number | null; stale_reasons: string[]; history_count: number};
-  input_authoring_draft?: {draft_id: string; revision: number; numeric_values?: CombatAuthoringDraftNumericValue[]; skills?: Record<string, CombatAuthoringDraftSkill>; numeric_target_coverage?: CombatAuthoringDraftNumericTargetCoverage} | null;
-  authoring_bridge?: {schema_version: "legacy_to_v6_authoring_bridge/1.0"; source_draft_id: string; source_revision: number; source_content_fingerprint: string; numeric_target_catalog_digest?: string; allowed_skill_slots: CombatSkillSlotV2[]; preserved_numeric_target_ids: string[]; allowed_numeric_target_ids: string[]; numeric_target_status: "PENDING" | "READY" | "UNSUPPORTED_CANDIDATE" | "INVALID_CANDIDATE"; numeric_coverage?: CombatAuthoringDraftNumericTargetCoverage | null; scope_enforced_at_acceptance: boolean; out_of_scope_numeric_targets?: Array<{target_id: string; reason_code: string; required_skill_slots: CombatSkillSlotV2[]; missing_skill_slots: CombatSkillSlotV2[]; source_path?: string; candidate_source_path?: string}>} | null;
+  stage_b_model_experiment?: "deepseek-v4-pro";
+  comparison_run_id?: string | null;
+  stage_b_experiment_provenance?: {
+    source_run_id: string;
+    source_run_revision: number;
+    source_provider: string;
+    source_model: string;
+    source_digest: string;
+    source_character_fingerprint: string;
+    source_context_digest: string;
+    target_provider: string;
+    target_model: string;
+    comparison_run_id: string;
+    comparison_run_revision: number;
+    comparison_core_digest: string;
+  } | null;
+  candidate_recovery?: {
+    status: string;
+    draft_id: string | null;
+    draft_revision: number | null;
+    stale_reasons: string[];
+    history_count: number;
+  };
+  input_authoring_draft?: {
+    draft_id: string;
+    revision: number;
+    numeric_values?: Array<Record<string, unknown>>;
+    skills?: Record<string, Record<string, unknown>>;
+    numeric_target_coverage?: Record<string, unknown>;
+  } | null;
+  authoring_bridge?: {
+    schema_version: "legacy_to_v6_authoring_bridge/1.0";
+    source_draft_id: string;
+    source_revision: number;
+    source_content_fingerprint: string;
+    numeric_target_catalog_digest?: string;
+    allowed_skill_slots: CombatSkillSlotV2[];
+    allowed_numeric_target_ids: string[];
+    preserved_numeric_target_ids: string[];
+    out_of_scope_numeric_targets?: Array<{
+      target_id: string;
+      reason_code: string;
+      required_skill_slots: CombatSkillSlotV2[];
+      missing_skill_slots: CombatSkillSlotV2[];
+      source_path?: string;
+      candidate_source_path?: string;
+    }>;
+    numeric_coverage?: CombatAuthoringDraftNumericTargetCoverage | null;
+    numeric_target_status: "PENDING" | "READY" | "UNSUPPORTED_CANDIDATE" | "INVALID_CANDIDATE";
+    scope_enforced_at_acceptance: boolean;
+  } | null;
+  authoring_name_recovery_available?: boolean;
   workflow_mode?: "legacy_full" | "product_workbench_vnext" | null;
   run_id: string;
   character_id: string;
@@ -1428,6 +2107,8 @@ export interface CombatSkillKitGenerationRunV2 {
     limit: number;
     used: number;
     remaining: number;
+    extension_step?: number;
+    max_limit?: number;
     logical_calls: number;
     reservation_count: number;
     reserved: number;
@@ -1439,12 +2120,102 @@ export interface CombatSkillKitGenerationRunV2 {
     legacy_detail_complete: boolean;
   };
   status: CombatSkillKitGenerationStatusV1;
+  persisted_status?: CombatSkillKitGenerationStatusV1;
+  effective_status?: CombatSkillKitGenerationStatusV1;
+  persisted_stage_status?: Record<string, string>;
+  status_evidence?: CombatGenerationRunStatusEvidenceV1;
+  failure_summary?: CombatGenerationFailureSummaryV1 | null;
   current_stage: string;
   stage_status: Record<string, string>;
   core_proposal: Record<string, unknown> | null;
   skill_proposal: Record<string, unknown> | null;
   numeric_proposal: Record<string, unknown> | null;
-  integrated_numeric_design?: CombatV6IntegratedNumericDesign | null;
+  integrated_numeric_design?: {
+    schema_version: "integrated_skill_numeric_design/1";
+    status: "INITIAL_DESIGN_READY" | "CALIBRATED";
+    candidate_targets?: Array<{
+      key: string;
+      field_path: string;
+      purpose: string;
+      unit: string;
+      skill_slot?: string | null;
+      mode_name?: string | null;
+      action_kind?: string;
+      action_index?: number;
+      trigger_text?: string;
+      reference_id?: string | null;
+    }>;
+    initial: {
+      source_stage: "stage_b";
+      calibration_status: "INITIAL";
+      proposal: {
+        values: Array<{
+          authoring_id: string;
+          target_id: string | null;
+          target_fingerprint?: string | null;
+          label: string;
+          value: string | number;
+          unit: string;
+          level_values?: Array<string | number>;
+        }>;
+        constellations: Array<{
+          id: string;
+          name: string;
+          effect: string;
+          mechanic_modifiers?: Array<Record<string, unknown>>;
+          numeric_target_modifiers?: Array<{
+            modifier_id: string;
+            target_id: string;
+            operand_target_id: string;
+            operation: "ADD";
+          }>;
+          q_mode_overrides?: Array<Record<string, unknown>>;
+          axis_followup?: {source_target_id: string; ratio: string | number; condition: string; maximum_triggers_per_axis: number} | null;
+          target_reassignment_on_invalidation?: boolean;
+        }>;
+        design_basis: Record<string, unknown>;
+      };
+    };
+    calibrated: {
+      source_stage: "stage_c";
+      calibration_status: "CALIBRATED";
+      proposal: {
+        values: Array<{
+          authoring_id: string;
+          target_id: string | null;
+          target_fingerprint?: string | null;
+          label: string;
+          value: string | number;
+          unit: string;
+          level_values?: Array<string | number>;
+        }>;
+        constellations: Array<{
+          id: string;
+          name: string;
+          effect: string;
+          mechanic_modifiers?: Array<Record<string, unknown>>;
+          numeric_target_modifiers?: Array<{
+            modifier_id: string;
+            target_id: string;
+            operand_target_id: string;
+            operation: "ADD";
+          }>;
+        }>;
+        design_basis: Record<string, unknown>;
+      };
+    } | null;
+    calibration_changes: Array<{
+      target_id: string;
+      before: string | number;
+      after: string | number;
+      reason: string;
+      affected_design: string;
+      mechanism_impact: "NONE";
+    }>;
+    mechanism_adjustment_suggestions: string[];
+    fingerprints: Record<string, string>;
+    draft_target_coverage?: CombatAuthoringDraftNumericTargetCoverage | null;
+  } | null;
   authoring_skill_proposals?: Array<{
     attempt_id: string;
     slot: CombatSkillSlotV2;
@@ -1452,12 +2223,14 @@ export interface CombatSkillKitGenerationRunV2 {
     expected_revision: number;
     current_draft_revision?: number | null;
     skill: CombatAuthoringDraftSkill;
-    before?: Record<string, unknown> | null;
+    before?: CombatAuthoringDraftSkill | null;
     scope_conflicts?: CombatSkillRevisionScopeConflict[];
     compatibility_status: "CURRENT" | "STALE";
     status: "REVIEW_REQUIRED" | "STALE";
     typed_text_review?: CombatV6TypedTextReview;
-    typed_source_mechanics?: {reactive_damage?: Array<Record<string, unknown>>};
+    typed_source_mechanics?: {
+      reactive_damage?: Array<Record<string, unknown>>;
+    };
   }>;
   authoring_name_proposals?: Array<{
     attempt_id: string;
@@ -1516,6 +2289,8 @@ export interface CombatSkillKitGenerationRunV2 {
     current_draft_revision?: number | null;
     target_authoring_id: string | null;
     target_constellation_id: string | null;
+    repair_target_id?: string | null;
+    repair_target_ids?: string[] | null;
     proposal_scope?: "all" | "constellations" | "numbers";
     redesign_existing?: boolean;
     completion_only: boolean;
@@ -1529,19 +2304,14 @@ export interface CombatSkillKitGenerationRunV2 {
       proposed: {id: string; name: string; effect: string};
       conflict_fields: Array<"name" | "effect">;
       decision: "APPLIED" | "KEPT_CURRENT" | "REJECTED" | null;
-      rule_issues?: Array<{code: string; field_path: string; message: string; suggestion: string}>;
     }>;
     constellation_resolutions?: Record<string, "APPLIED" | "KEPT_CURRENT" | "REJECTED">;
     compatibility_status?: "CURRENT" | "STALE";
     mapping_status?: "MAPPED" | "UNMAPPED" | "UNKNOWN";
-    status: "REVIEW_REQUIRED" | "VALIDATION_FAILED" | "STALE" | "APPLIED" | "RESOLVED" | "REJECTED";
-    numeric_draft_saved?: boolean;
-    numeric_draft_saved_value_ids?: string[];
-    provider_call_count?: number;
-    reused_existing_proposal?: boolean;
-    repair_target_id?: string | null;
-    repair_source_attempt_id?: string | null;
-    validation_issues?: Array<{field_path: string; source_path?: string; authoring_id?: string; parameter_label: string; message: string; resolution: string; rule_code: string; requires_design_confirmation: boolean; allowed_units?: string[]; candidate_target_ids?: string[]}>;
+      numeric_draft_saved?: boolean;
+      numeric_draft_saved_value_ids?: string[];
+    status: "REVIEW_REQUIRED" | "VALIDATION_FAILED" | "STALE" | "APPLIED" | "RESOLVED";
+    validation_issues?: Array<{field_path: string; source_path?: string; authoring_id?: string; parameter_label: string; message: string; resolution: string; rule_code: string; requires_design_confirmation: boolean; allowed_units?: string[]}>;
     mechanic_decisions?: CombatMechanicDecision[];
     numeric_entry_dispositions?: Record<string, {status: "NOT_APPLICABLE"; reason: string}>;
     next_design_tasks?: string[];
@@ -1562,8 +2332,10 @@ export interface CombatSkillKitGenerationRunV2 {
     applied_at?: string | null;
     before: Record<string, unknown> | null;
     after: Record<string, unknown>;
+    typed_text_review?: CombatV6TypedTextReview;
   } | null;
   final_kit: CombatSkillKitV2 | null;
+  generation_base_kit?: CombatSkillKitV2 | null;
   error: {
     code: string;
     stage: string;
@@ -1579,6 +2351,68 @@ export interface CombatSkillKitGenerationRunV2 {
   manual_resume_call_limit: 1;
   created_at: string;
   updated_at: string;
+}
+
+export interface CombatV6CandidateSelection {
+  mode: "FULL" | "PARTIAL";
+  skill_slots: string[];
+  constellation_ids: string[];
+  numeric_target_ids: string[];
+  numeric_source_default: "INITIAL" | "CALIBRATED";
+  numeric_source_overrides: Record<string, "INITIAL" | "CALIBRATED">;
+  numeric_value_overrides: Record<string, string>;
+  include_core_concept: boolean;
+  include_states: boolean;
+}
+
+export interface CombatV6CandidateImpact {
+  draft_state: "CURRENT" | "STALE" | "NEW";
+  target_draft: {
+    draft_id: string | null;
+    revision: number | null;
+    will_create: boolean;
+    source: string;
+  };
+  selection: CombatV6CandidateSelection;
+  replaces: string[];
+  preserves: string[];
+  dependencies: Array<{
+    kind: string;
+    reference_id: string;
+    selected_slots: string[];
+    required_slots: string[];
+  }>;
+  blockers: Array<{
+    code: string;
+    message: string;
+    authoring_id?: string;
+    source_path?: string;
+    unit?: string;
+    target_id?: string;
+    field_path?: string;
+    reference_id?: string;
+    required_slots?: string[];
+    required_fields?: string[];
+    existing_draft_ids?: string[];
+  }>;
+  known_issues: Array<{
+    issue_id: string;
+    authoring_id?: string | null;
+    parameter_label?: string | null;
+    target_id?: string | null;
+    field_path?: string | null;
+    source_path?: string | null;
+    unit?: string | null;
+    rule_code?: string | null;
+    message?: string | null;
+  }>;
+  invalidated_mechanic_decisions: Array<{
+    decision_id: string;
+    target_id?: string | null;
+    source_paths: unknown[][];
+    reason: string;
+  }>;
+  warnings: string[];
 }
 
 export interface CombatSkillKitStageBRepairFieldError {
@@ -1919,6 +2753,11 @@ export interface CanonCharacterProfile {
     workplace_or_school?: string | null;
   };
   identity?: {faction_id?: string | null; roles?: string[]; responsibilities?: string[]};
+  phenotype?: {
+    category?: string;
+    visible_traits?: string[];
+    design_notes?: string;
+  };
   weapon_design?: CharacterWeaponDesign | null;
   combat?: {tentative_role?: string; notes?: string};
   character_hook?: {first_impression?: string; memorable_contrast?: string};
@@ -1937,6 +2776,7 @@ export interface CanonCharacterProfile {
     social_connections?: CanonCharacterSocialConnection[];
   };
   narrative?: {
+    background?: string;
     core_theme?: string;
     personal_conflict?: string;
     relationship_to_main_conflict?: string;
@@ -2004,240 +2844,3 @@ export interface CanonEntityDetailResponse extends CanonEntitySummary {
   relationships: CanonRelationship[];
   provenance: Array<{source_type: string; references: string[]}>;
 }
-
-/* Legacy API response contracts remain while their current Studio consumers exist. */
-export type SkillLanguage = "auto" | "en" | "zh-CN";
-
-export type SkillExecutionMode = "offline" | "live";
-
-export type SkillProviderName = "deepseek" | "opencode_go";
-
-export interface SkillPlaygroundRequest {
-  family: SkillFamily;
-  mode: SkillMode;
-  brief: string;
-  constraints: string[];
-  language?: SkillLanguage;
-  model?: string;
-  preset_id?: string | null;
-  execution_mode?: SkillExecutionMode;
-  provider?: SkillProviderName;
-}
-
-export interface SkillFamilyOption {
-  id: SkillFamily;
-  label: string;
-  description: string;
-  role: string;
-  default_mode: SkillMode;
-}
-
-export interface SkillPlaygroundMetaResponse {
-  schema_version: "web-skill-playground-meta/0.1";
-  families: SkillFamilyOption[];
-  modes: SkillMode[];
-  examples: string[];
-  provider_mode: "offline_fixture" | "injected" | "unavailable";
-}
-
-export interface SkillFinding {
-  code: string;
-  field_path: string;
-  blocking: boolean;
-  repairable: boolean;
-  evidence_refs: string[];
-  priority: number;
-}
-
-export interface SkillEvaluation {
-  outcome: "PASS" | "REPAIR" | "FAIL" | "NOT_RUN";
-  blocking: boolean;
-  repair_allowed: boolean;
-  findings: SkillFinding[];
-  candidate_digest: string | null;
-  report_digest: string | null;
-  diagnostics: Record<string, unknown> | null;
-}
-
-export interface SkillProvider {
-  mode: "offline_fixture" | "injected" | "live" | "unavailable";
-  called: boolean;
-  outcome: string;
-  transport_attempts: number;
-  latency_ms: number | null;
-}
-
-export interface SkillPlaygroundResponse {
-  schema_version: "web-skill-playground/0.1";
-  status: "completed" | "failed";
-  input: SkillPlaygroundRequest;
-  semantic_ir: Record<string, unknown> | null;
-  skillkit: Record<string, unknown> | null;
-  evaluation: SkillEvaluation;
-  pipeline: PipelineStep[];
-  provider: SkillProvider;
-  model_invocations?: ModelInvocation[];
-  usage_summary?: ModelUsageSummary;
-  evidence: Record<string, unknown>;
-  artifact_versions: SkillArtifactVersions | null;
-  artifact_compatibility: ArtifactCompatibility | null;
-}
-
-export interface CharacterSkillContextRequest {
-  request: CharacterGenerationRequest;
-  draft: CharacterDraft;
-  plan?: CharacterPlan | null;
-}
-
-export interface CharacterSkillContextSummary {
-  character_name: string;
-  combat_role_profile: CombatRoleProfile;
-  ability_concept: string;
-  design_pitch: string;
-  skill_relevant_hard_constraints: string[];
-  skill_relevant_forbidden_elements: string[];
-  relevant_desired_connections: string[];
-  affiliation_context: CharacterAffiliationContext | null;
-  projection_version: string;
-}
-
-export interface CharacterSkillContextResponse {
-  schema_version: "web-character-skill-context/0.1";
-  source_context_fingerprint: string;
-  character_context_summary: CharacterSkillContextSummary;
-}
-
-export interface CharacterSkillDesignRequest {
-  character: CharacterSkillContextRequest;
-  skill: SkillPlaygroundRequest;
-}
-
-export interface CharacterSkillDesignResponse {
-  schema_version: "web-character-skill-design/0.1";
-  status: "completed" | "failed";
-  source_context_fingerprint: string;
-  character_context_summary: CharacterSkillContextSummary;
-  skill_input: SkillPlaygroundRequest;
-  semantic_ir: Record<string, unknown> | null;
-  skillkit: Record<string, unknown> | null;
-  evaluation: SkillEvaluation;
-  alignment: CharacterSkillAlignmentResult;
-  pipeline: PipelineStep[];
-  artifact_digest: string | null;
-  freshness: "current" | "stale";
-  provider: SkillProvider;
-  model_invocations?: ModelInvocation[];
-  usage_summary?: ModelUsageSummary;
-  evidence: Record<string, unknown>;
-  artifact_versions: SkillArtifactVersions | null;
-  artifact_compatibility: ArtifactCompatibility | null;
-  artifact?: SkillDesignArtifactTransport | null;
-  binding?: CharacterSkillArtifactBinding | null;
-}
-
-export interface CharacterSkillSlot {
-  id: SkillSlot;
-  order: number;
-  label: string;
-  description: string;
-  max_items: number | null;
-}
-
-export type SkillLiveJobKind = "skill_playground" | "character_skill_design";
-
-export interface SkillLiveJobAccepted {
-  schema_version: "web-live-skill-job/0.1";
-  job_id: string;
-  kind: SkillLiveJobKind;
-  status: LiveJobStatus;
-  provider: string;
-  model: string;
-  poll_after_ms: number;
-}
-
-export interface SkillLiveJobStatusResponse {
-  schema_version: "web-live-skill-job/0.1";
-  job_id: string;
-  kind: SkillLiveJobKind;
-  status: LiveJobStatus;
-  provider: string;
-  model: string;
-  elapsed_ms: number;
-  result: SkillPlaygroundResponse | CharacterSkillDesignResponse | null;
-  error: ApiError["error"] | null;
-}
-
-export interface CharacterSkillMetaResponse {
-  schema_version: "web-character-skill-meta/0.1";
-  slots: CharacterSkillSlot[];
-}
-
-export interface CharacterKitRoleCoverageRequest {
-  schema_version: "web-character-kit-role-coverage/0.1";
-  kit: CharacterKitEvaluationKit;
-  combat_role_profile: CombatRoleProfile;
-  current_skill_context_fingerprint?: string | null;
-}
-
-export interface CharacterKitEvaluationKit {
-  contract_version: "character-kit/0.1.0";
-  placement_schema_version: "character-kit-placement/0.1.0";
-  associations: CharacterKitEvaluationAssociation[];
-  kit_digest?: string | null;
-}
-
-export interface CharacterKitRoleCoverageEvidence {
-  role: string;
-  association_id: string;
-  artifact_digest: string;
-  operation: string;
-  artifact_paths: string[];
-  centrality: string | null;
-  family: string;
-  mode: string;
-}
-
-export interface CharacterKitRoleCoverageItem {
-  role: string;
-  supported: boolean;
-  evidence: CharacterKitRoleCoverageEvidence[];
-}
-
-export interface CharacterKitCoverage {
-  primary: CharacterKitRoleCoverageItem;
-  secondary: CharacterKitRoleCoverageItem[];
-  observed_roles: string[];
-}
-
-export interface CharacterKitEvaluationFinding {
-  code: string;
-  kind: "supporting_evidence" | "missing_evidence" | "direct_contradiction" | "not_evaluated";
-  blocking: boolean;
-  character_role: string | null;
-  artifact_evidence: CharacterKitRoleCoverageEvidence[];
-  artifact_digests: string[];
-  field_path: string;
-  message: string;
-}
-
-export interface CharacterKitRoleCoverage {
-  status: "PASS" | "PARTIAL" | "FAIL" | "NOT_EVALUATED";
-  kit_digest: string;
-  evaluation_context_fingerprint: string;
-  evaluator_version: string;
-  coverage: CharacterKitCoverage;
-  findings: CharacterKitEvaluationFinding[];
-  report_digest: string;
-  blocking: boolean;
-  summary: string;
-}
-
-export interface CharacterKitRoleCoverageResponse {
-  schema_version: "web-character-kit-role-coverage/0.1";
-  contract_version: string;
-  kit_digest: string;
-  structural_validation: CharacterKitStructuralValidation;
-  role_coverage: CharacterKitRoleCoverage;
-}
-
-export type CharacterKitEvaluationAssociation = Omit<CharacterSkillAssociation, "artifact_compatibility">;

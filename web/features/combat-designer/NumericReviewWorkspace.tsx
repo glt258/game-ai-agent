@@ -73,6 +73,7 @@ export type AuthoringNumericProposal = {
   redesign_existing?: boolean;
   completion_only?: boolean;
   repair_target_id?: string | null;
+  repair_target_ids?: string[] | null;
   repair_source_attempt_id?: string | null;
   provider_call_count?: number;
   reused_existing_proposal?: boolean;
@@ -402,7 +403,7 @@ export function numericDesignTaskRoute(task: string, draft: NumericReviewDraft):
   return null;
 }
 
-export function NumericTaskStatus({proposal, draft, currentRevision, selectedValues, numericEditsPending, savedNumericCount, generationBlockers, busy, onInspectIssue, onInspectDesignTask, onViewValues, onSaveDraft, onSaveAndContinue, onRevalidate, onReject}: {
+export function NumericTaskStatus({proposal, draft, currentRevision, selectedValues, numericEditsPending, savedNumericCount, generationBlockers, busy, reusableTargetIds = [], missingTargets, onRepairMissingTarget, onQuickAddMissingTarget, onInspectIssue, onInspectDesignTask, onViewValues, onAccept, onSaveDraft, onSaveAndContinue, onRevalidate, onReject}: {
   proposal: AuthoringNumericProposal | null;
   draft: NumericReviewDraft;
   currentRevision: number;
@@ -411,9 +412,14 @@ export function NumericTaskStatus({proposal, draft, currentRevision, selectedVal
   savedNumericCount: number;
   generationBlockers: string[];
   busy: boolean;
+  reusableTargetIds?: string[];
+  missingTargets?: Array<{key: string; purpose: string; unit: string; skill_slot?: string | null}>;
+  onRepairMissingTarget?: (targetId: string) => void;
+  onQuickAddMissingTarget?: (target: {key: string; purpose: string; unit: string; skill_slot?: string | null}) => void;
   onInspectIssue: (issue: NumericValidationIssue) => void;
   onInspectDesignTask: (route: NumericIssueRoute, task: string) => void;
   onViewValues: () => void;
+  onAccept?: () => void;
   onSaveDraft: () => void;
   onSaveAndContinue: () => void;
   onRevalidate: () => void;
@@ -468,6 +474,7 @@ export function NumericTaskStatus({proposal, draft, currentRevision, selectedVal
     taskState = savedNumericCount > 0 ? "saved" : "empty";
     taskHeading = savedNumericCount > 0 ? `已有 ${savedNumericCount} 项数值保存在草稿中` : "尚未生成数值方案";
     if (generationBlockers.length > 0) taskDescription = "当前还不能发起数值生成：";
+    else if (missingTargets && missingTargets.length > 0) taskDescription = "当前有 " + missingTargets.length + " 个明确目标待补齐；已有参数会保留。";
     else if (savedNumericCount > 0) taskDescription = "可基于当前已保存设计重新生成一份待审方案；现有数值不会提前覆盖。";
     else taskDescription = "数值为空时可直接生成；审核通过前不会写入草稿。";
   }
@@ -476,18 +483,41 @@ export function NumericTaskStatus({proposal, draft, currentRevision, selectedVal
     .map((task) => ({task, route: numericDesignTaskRoute(task, draft)}))
     .filter((item) => !item.route || item.route.stateIndex === undefined || !blockedStateIndices.has(item.route.stateIndex));
 
+  if (!proposal && savedNumericCount > 0 && (!missingTargets || missingTargets.length === 0) && generationBlockers.length === 0) {
+    return null;
+  }
+
   return <section tabIndex={-1} className="combat-numeric-task-status" aria-label="当前数值任务" data-testid="numeric-task-status" data-blocker-count={issues.length} data-task-state={taskState}>
     <div>
       <p className="section-label">当前任务</p>
       <strong>{taskHeading}</strong>
       <p>{taskDescription}</p>
-      {!proposal && generationBlockers.length > 0 && <ul>{generationBlockers.map((blocker) => <li key={blocker}>{blocker}</li>)}</ul>}
       {proposal && invalid && issues.length > 0 && <div className="combat-numeric-root-cause-groups" aria-label="数值阻断根因分组" data-testid="numeric-task-root-cause-groups">
         {groupNumericProposalIssues(issues).map((group) => {
           return <section key={group.id}>
             <h5>{group.title} · {group.issues.length} 项</h5>
             <p>{group.summary}</p>
             {group.id === "mechanism-source" && <small>当前没有可直接确认的参数绑定入口；先恢复结构化机制来源。原始字段明细保留在技术详情中。</small>}
+            {group.id !== "mechanism-source" && <ul>{group.issues.map((issue, index) => (
+              <li key={`summary:${issue.field_path}:${index}`}>
+                <strong>{issue.message}</strong>
+              </li>
+            ))}</ul>}
+            {group.id !== "mechanism-source" && missingTargets && missingTargets.length > 0 && (onRepairMissingTarget || onQuickAddMissingTarget) && (
+              <div className="combat-numeric-missing-actions">
+                {missingTargets.map((target) => (
+                  <div key={target.key} className="combat-numeric-missing-row">
+                    <span>缺失目标：{target.purpose}（{target.unit}）</span>
+                    <div>
+                      {onRepairMissingTarget && <button className="button-primary" type="button" disabled={busy} onClick={() => onRepairMissingTarget(target.key)}>
+                        {reusableTargetIds.includes(target.key) ? "免费重验已存建议" : "AI 补齐此项"}
+                      </button>}
+                      {onQuickAddMissingTarget && <button className="button-secondary" type="button" disabled={busy} onClick={() => onQuickAddMissingTarget(target)}>手动填写此项</button>}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
             <details><summary>原始字段诊断与技术路径（{group.issues.length} 项）</summary>
               <ul>{group.issues.map((issue, index) => {
                 const route = issue.requires_design_confirmation === true
@@ -514,17 +544,30 @@ export function NumericTaskStatus({proposal, draft, currentRevision, selectedVal
             : <small>当前没有明确对应的可编辑字段；不会计入本次验证阻断。</small>}
         </li>)}</ul>
       </details>}
-      {!proposal && generationBlockers.length === 0 && <p>下一步：点击下方「AI 生成完整数值方案」，生成后在此处审核。</p>}
+      {!proposal && generationBlockers.length === 0 && (
+        missingTargets && missingTargets.length > 0
+          ? <p>下一步：点击下方「AI 补齐缺失项」补齐剩余目标，已有参数保持不变。</p>
+          : <p>下一步：点击下方「AI 生成完整数值方案」，生成后在此处审核。</p>
+      )}
       {proposal && invalid && <p>接受按钮会保持禁用；缺少 AI 设计依据本身不计为机制阻断。</p>}
       {proposal && (proposal.numeric_draft_saved || savedProposalValueCount > 0) && <p data-testid="numeric-saved-draft-status">{proposal.numeric_draft_saved
         ? `待完善数值草稿已保存（${savedProposalValueCount}/${proposal.numeric.values.length} 项已选，完整提案与诊断保存在当前审核记录中）。`
         : `数值草稿已保存（${savedProposalValueCount}/${applicableValues.length} 项与当前提案一致）。`}尚未接受提案或正式定稿；{issues.length > 0 ? `当前仍有 ${issues.length} 项验证阻断。` : "提案校验通过，仍需完成审核或定稿。"}</p>}
     </div>
     {proposal && <div className="combat-numeric-task-actions">
+      {!needsRevalidation && onAccept && (
+        <button
+          className="button-primary"
+          type="button"
+          data-testid="numeric-task-accept-primary"
+          disabled={busy || selectedProposalValues.length === 0}
+          onClick={onAccept}
+        >接受并保存数值（共 {selectedProposalValues.length} 项）</button>
+      )}
       <button className="button-secondary" type="button" disabled={busy || proposal.numeric.values.length === 0} onClick={onViewValues}>查看并编辑数值方案</button>
-      <button className="button-secondary" type="button" disabled={busy || !canSaveDraft} onClick={onSaveDraft}>保存当前数值草稿</button>
-      <button className="button-primary" type="button" disabled={busy || !canSaveDraft} onClick={onSaveAndContinue}>保存并进入下一步</button>
       {needsRevalidation && <button className="button-primary" type="button" disabled={busy} onClick={onRevalidate}>免费重新验证</button>}
+      {needsRevalidation && <button className="button-secondary" type="button" disabled={busy || !canSaveDraft} onClick={onSaveDraft}>暂存待完善数值草稿</button>}
+      {needsRevalidation && <button className="button-secondary" type="button" disabled={busy || !canSaveDraft} onClick={onSaveAndContinue}>暂存并查看审核页</button>}
       <button className="button-secondary" type="button" disabled={busy || proposal.status === "REJECTED" || proposal.status === "APPLIED"} onClick={onReject}>拒绝方案</button>
     </div>}
     {generationBlockers.length > 0 && <ul className="combat-numeric-generation-blockers" role="status" aria-label="数值生成前置条件" data-testid="numeric-generation-blockers">
@@ -686,56 +729,50 @@ export function NumericProposalReview({
     </p>}
     <header className="combat-authoring-section-heading">
       <div>
-        <p className="section-label">数值提案 · 修改范围已保存</p>
-        <h4 tabIndex={-1} data-ai-review-heading>数值提案 · 修改范围已保存</h4>
-        <p>依据已保存的技能与命座设计。接受一次即可保存所选参数；技能和机制保持不变。</p>
+        <p className="section-label">数值提案</p>
+        <h4 tabIndex={-1} data-ai-review-heading>待审核数值对比（共 {proposal.numeric.values.length} 项）</h4>
+        <p>核对数值后点「接受并保存数值」写入草稿；技能与命座机制保持不变。</p>
       </div>
     </header>
     <p role="note" data-testid="numeric-proposal-source-version">
       本次提案依据已保存创作草稿修订 {proposal.expected_revision}。未接受的其他技能、命名或命座候选未合并。
     </p>
-    {proposal.overall_assessment && proposal.proposal_scope !== "constellations" && <section className="combat-numeric-overall-assessment" aria-label="整套数值方案评价" data-testid="numeric-overall-assessment">
-      <h5>整套战斗评价</h5>
+    {proposal.overall_assessment && proposal.proposal_scope !== "constellations" && <details className="combat-numeric-overall-assessment" aria-label="整套数值方案评价" data-testid="numeric-overall-assessment">
+      <summary>整套战斗评价（展开查看定位、循环与成长观察）</summary>
       <p>{proposal.overall_assessment.role_summary}</p>
       <p><strong>输出占比与 DPS：</strong>{proposal.overall_assessment.damage_share_status === "NOT_COMPUTABLE" ? "当前无法计算。" : "可在下方查看计算状态。"} {proposal.overall_assessment.damage_share_reason}</p>
-      <details>
-        <summary>查看职责、资源循环、命座方向、成长观察与缺口</summary>
-        <h6>技能职责（来自已保存技能描述）</h6>
-        <ul>{proposal.overall_assessment.skill_responsibilities.map((item) => <li key={`${item.slot}-${item.name}`}><strong>{SLOTS.find((slot) => slot.id === item.slot)?.label ?? item.slot} · {item.name}：</strong>{item.description}</li>)}</ul>
-        <h6>资源循环</h6>
-        {proposal.overall_assessment.resource_cycles.length
-          ? <ul>{proposal.overall_assessment.resource_cycles.map((item) => <li key={item.name}><strong>{item.name}：</strong>{item.summary}</li>)}</ul>
-          : <p>当前草稿没有可追踪的已声明资源循环。</p>}
-        <h6>C1–C6 强化方向</h6>
-        <ul>{proposal.overall_assessment.constellation_directions.map((item) => <li key={item.id}><strong>{item.id}：</strong>{item.effect}</li>)}</ul>
-        <h6>等级成长观察</h6>
-        <p>{proposal.overall_assessment.growth_judgment}</p>
-        {proposal.overall_assessment.growth_observations.length > 0 && <ul>{proposal.overall_assessment.growth_observations.map((item) => <li key={item}>{item}</li>)}</ul>}
-        <h6>无法计算的原因与待补定义</h6>
-        <p>{proposal.overall_assessment.rotation_and_frequency}</p>
-        {proposal.overall_assessment.mechanism_gaps.length > 0 && <ul>{proposal.overall_assessment.mechanism_gaps.map((item) => <li key={item}>{item}</li>)}</ul>}
-        {proposal.overall_assessment.uncovered_numeric_targets.length > 0 && <ul>{proposal.overall_assessment.uncovered_numeric_targets.map((item) => <li key={item}>尚未覆盖：{item}</li>)}</ul>}
-      </details>
-    </section>}
-    {proposal.proposal_scope !== "constellations" && <section className="combat-numeric-design-basis" aria-label="AI数值设计依据" data-testid="numeric-design-basis">
-      <h5>AI 数值设计依据 <small>待审核的设计假设，不代表平衡结论</small></h5>
+      <h6>技能职责（来自已保存技能描述）</h6>
+      <ul>{proposal.overall_assessment.skill_responsibilities.map((item) => <li key={`${item.slot}-${item.name}`}><strong>{SLOTS.find((slot) => slot.id === item.slot)?.label ?? item.slot} · {item.name}：</strong>{item.description}</li>)}</ul>
+      <h6>资源循环</h6>
+      {proposal.overall_assessment.resource_cycles.length
+        ? <ul>{proposal.overall_assessment.resource_cycles.map((item) => <li key={item.name}><strong>{item.name}：</strong>{item.summary}</li>)}</ul>
+        : <p>当前草稿没有可追踪的已声明资源循环。</p>}
+      <h6>C1–C6 强化方向</h6>
+      <ul>{proposal.overall_assessment.constellation_directions.map((item) => <li key={item.id}><strong>{item.id}：</strong>{item.effect}</li>)}</ul>
+      <h6>等级成长观察</h6>
+      <p>{proposal.overall_assessment.growth_judgment}</p>
+      {proposal.overall_assessment.growth_observations.length > 0 && <ul>{proposal.overall_assessment.growth_observations.map((item) => <li key={item}>{item}</li>)}</ul>}
+      <h6>无法计算的原因与待补定义</h6>
+      <p>{proposal.overall_assessment.rotation_and_frequency}</p>
+      {proposal.overall_assessment.mechanism_gaps.length > 0 && <ul>{proposal.overall_assessment.mechanism_gaps.map((item) => <li key={item}>{item}</li>)}</ul>}
+      {proposal.overall_assessment.uncovered_numeric_targets.length > 0 && <ul>{proposal.overall_assessment.uncovered_numeric_targets.map((item) => <li key={item}>尚未覆盖：{item}</li>)}</ul>}
+    </details>}
+    {proposal.proposal_scope !== "constellations" && <details className="combat-numeric-design-basis" aria-label="AI数值设计依据" data-testid="numeric-design-basis">
+      <summary>AI 数值设计依据（待审核假设，点击展开）</summary>
       {proposal.design_basis
         ? <>
           <p>{proposal.design_basis.summary}</p>
-          <details>
-            <summary>查看角色定位、资源循环、成长依据与平衡风险</summary>
-            <p><strong>角色定位：</strong>{proposal.design_basis.role_assessment}</p>
-            <p><strong>相对强度：</strong>{proposal.design_basis.relative_strength_assessment}</p>
-            <p><strong>资源循环：</strong>{proposal.design_basis.resource_loop_assessment}</p>
-            <p><strong>输出贡献：</strong>{proposal.design_basis.output_contribution_assessment}</p>
-            <p><strong>成长依据：</strong>{proposal.design_basis.growth_assessment}</p>
-            <p><strong>命座方向：</strong>{proposal.design_basis.constellation_assessment}</p>
-            {proposal.design_basis.balance_risks.length > 0 && <><strong>平衡风险</strong><ul>{proposal.design_basis.balance_risks.map((item) => <li key={item}>{item}</li>)}</ul></>}
-            {proposal.design_basis.calculation_limits.length > 0 && <><strong>计算限制</strong><ul>{proposal.design_basis.calculation_limits.map((item) => <li key={item}>{item}</li>)}</ul></>}
-          </details>
+          <p><strong>角色定位：</strong>{proposal.design_basis.role_assessment}</p>
+          <p><strong>相对强度：</strong>{proposal.design_basis.relative_strength_assessment}</p>
+          <p><strong>资源循环：</strong>{proposal.design_basis.resource_loop_assessment}</p>
+          <p><strong>输出贡献：</strong>{proposal.design_basis.output_contribution_assessment}</p>
+          <p><strong>成长依据：</strong>{proposal.design_basis.growth_assessment}</p>
+          <p><strong>命座方向：</strong>{proposal.design_basis.constellation_assessment}</p>
+          {proposal.design_basis.balance_risks.length > 0 && <><strong>平衡风险</strong><ul>{proposal.design_basis.balance_risks.map((item) => <li key={item}>{item}</li>)}</ul></>}
+          {proposal.design_basis.calculation_limits.length > 0 && <><strong>计算限制</strong><ul>{proposal.design_basis.calculation_limits.map((item) => <li key={item}>{item}</li>)}</ul></>}
         </>
         : <p data-testid="numeric-design-basis-missing">未提供设计依据（此历史提案未保存该字段，系统不会事后补写理由）。</p>}
-    </section>}
+    </details>}
     {Boolean(proposal.mechanic_decisions?.length) && <MechanicDecisionAmendments items={proposal.mechanic_decisions ?? []} busy={busy} onReview={onDecisionReview} DiffComponent={DiffComponent} />}
     {invalid && <div className="combat-stage-guidance" role="alert">
       <strong>数值方案尚未通过验证；全部参数已保留，当前不能接受。</strong>
@@ -820,34 +857,53 @@ export function NumericProposalReview({
           </header>
           {notApplicable && <p role="status">不适用（已审核）：{notApplicable.reason} 原条目保留在提案审计中。</p>}
           <div className="combat-numeric-proposal-comparison">
-              <section aria-label={`${displayLabel}当前数值`}>
-              <h6>修改前</h6>
-              <p>{before ? formatNumericPoint(before.value, before.unit) : "未配置"}</p>
-              {before && <small>12 级 {formatNumericPoint(before.level_12 ?? "未配置", before.unit)} · 15 级 {formatNumericPoint(before.level_15 ?? "未配置", before.unit)}</small>}
-            </section>
-              <section aria-label={`${displayLabel}AI建议`}>
-              <h6>AI 建议</h6>
-              <label>基础数值<input
-                aria-label={`${displayLabel} AI建议基础数值`}
-                value={item.value}
-                onChange={(event) => onEditValue(item.authoring_id, "value", event.target.value)}
-                disabled={busy || Boolean(notApplicable)}
-              /></label>
-              <label>12 级锚点<input
-                aria-label={`${displayLabel} AI建议12级锚点`}
-                value={item.level_12 ?? ""}
-                onChange={(event) => onEditValue(item.authoring_id, "level_12", event.target.value)}
-                disabled={busy || Boolean(notApplicable)}
-              /></label>
-              <label>15 级锚点<input
-                aria-label={`${displayLabel} AI建议15级锚点`}
-                value={item.level_15 ?? ""}
-                onChange={(event) => onEditValue(item.authoring_id, "level_15", event.target.value)}
-                disabled={busy || Boolean(notApplicable)}
-              /></label>
-              <small>单位：{presentNumericUnit(item.unit).label} · 与机制关联：{mechanicContext}</small>
-              {invalid && <label>修正单位<input aria-label={`${displayLabel} AI建议单位`} value={item.unit} onChange={(event) => onEditValue(item.authoring_id, "unit", event.target.value)} disabled={busy || Boolean(notApplicable)} /></label>}
-            </section>
+            {(() => {
+              const isFixedEntry = Boolean(
+                mechanismExplanation?.growth_source?.includes("固定值")
+                || (
+                  item.level_12 === null
+                  && item.level_15 === null
+                  && levelRows.length === 0
+                  && ["seconds", "stacks", "resource_units", "count", "charges"].includes(item.unit)
+                ),
+              );
+              return <>
+                <section aria-label={`${displayLabel}当前数值`}>
+                  <h6>修改前</h6>
+                  <p>{before ? formatNumericPoint(before.value, before.unit) : "未配置"}</p>
+                  {before && (isFixedEntry
+                    ? <small>固定值 · 1–15 级同值</small>
+                    : <small>12 级 {formatNumericPoint(before.level_12 ?? "未配置", before.unit)} · 15 级 {formatNumericPoint(before.level_15 ?? "未配置", before.unit)}</small>)}
+                </section>
+                <section aria-label={`${displayLabel}AI建议`}>
+                  <h6>AI 建议</h6>
+                  <label>基础数值<input
+                    aria-label={`${displayLabel} AI建议基础数值`}
+                    value={item.value}
+                    onChange={(event) => onEditValue(item.authoring_id, "value", event.target.value)}
+                    disabled={busy || Boolean(notApplicable)}
+                  /></label>
+                  {isFixedEntry ? (
+                    <small>固定机制参数（冷却 / 持续时间 / 资源层数），1–15 级统一使用基础数值。</small>
+                  ) : <>
+                    <label>12 级锚点<input
+                      aria-label={`${displayLabel} AI建议12级锚点`}
+                      value={item.level_12 ?? ""}
+                      onChange={(event) => onEditValue(item.authoring_id, "level_12", event.target.value)}
+                      disabled={busy || Boolean(notApplicable)}
+                    /></label>
+                    <label>15 级锚点<input
+                      aria-label={`${displayLabel} AI建议15级锚点`}
+                      value={item.level_15 ?? ""}
+                      onChange={(event) => onEditValue(item.authoring_id, "level_15", event.target.value)}
+                      disabled={busy || Boolean(notApplicable)}
+                    /></label>
+                  </>}
+                  <small>单位：{presentNumericUnit(item.unit).label} · 与机制关联：{mechanicContext}</small>
+                  {invalid && <label>修正单位<input aria-label={`${displayLabel} AI建议单位`} value={item.unit} onChange={(event) => onEditValue(item.authoring_id, "unit", event.target.value)} disabled={busy || Boolean(notApplicable)} /></label>}
+                </section>
+              </>;
+            })()}
           </div>
           {levelRows.length > 0
               ? <details className="combat-numeric-growth-table">
@@ -865,7 +921,10 @@ export function NumericProposalReview({
                 </tr>)}</tbody>
               </table>
             </details>
-            : <p className="combat-stage-guidance">当前没有展开 1–15 级成长；接受后按已保存的成长规则展开，缺少成长曲线时仍不能定稿。</p>}
+            : (mechanismExplanation?.growth_source?.includes("固定值")
+              || (item.level_12 === null && item.level_15 === null && ["seconds", "stacks", "resource_units", "count", "charges"].includes(item.unit)))
+              ? <p className="combat-stage-guidance">固定值参数：1–15 级均保持基础数值，无需展开成长曲线。</p>
+              : <p className="combat-stage-guidance">当前没有展开 1–15 级成长；接受后按已保存的成长规则展开，缺少成长曲线时仍不能定稿。</p>}
         </article>;
       })}
     </div>

@@ -1,4 +1,5 @@
-import {useState} from "react";
+import {useCallback, useEffect, useRef, useState} from "react";
+import styles from "./V6CandidateAcceptancePanel.module.css";
 import {ApiClientError, apiClient} from "../../lib/api/client";
 import type {CombatSkillSlotV2, CombatV6CandidateImpact, CombatV6CandidateSelection} from "../../lib/api/types";
 import type {CombatDesignerGenerationRun} from "../../lib/api/combat-designer-types";
@@ -62,7 +63,26 @@ function candidateReferenceNames(run: CombatDesignerGenerationRun): {
     states: namedReferenceMap(stateValues, ["state_id", "id"]),
   };
 }
+
+/** Match the compiled damage curve by its explicit target reference, including mode-specific effects. */
+function compiledGrowthByTarget(run: CombatDesignerGenerationRun) {
+  const curves = new Map<string, number[]>();
+  for (const skill of Object.values(run.final_kit?.skills ?? {})) {
+    const effects = [...(skill.effects ?? []), ...Object.values(skill.modes ?? {}).flatMap((mode) => mode.effects)];
+    for (const effect of effects) {
+      const details = asRecord(effect?.details);
+      const target = asSafeText(details?.numeric_value_key);
+      const multiplier = asSafeText(details?.multiplier_key);
+      if (!target || !multiplier) continue;
+      const levels = skill.level_scaling?.[multiplier];
+      if (levels?.length === 15) curves.set(target, levels);
+    }
+  }
+  return curves;
+}
+
 type V6CandidateAcceptancePanelProps = {
+  active?: boolean;
   run: CombatDesignerGenerationRun;
   expectedDraftId: string | null;
   expectedDraftRevision: number | null;
@@ -81,12 +101,13 @@ type V6CandidateAcceptancePanelProps = {
  */
 export function V6CandidateAcceptancePanel(props: V6CandidateAcceptancePanelProps) {
   return <V6CandidateAcceptancePanelState
-    key={`${props.run.run_id}:${props.expectedDraftRevision ?? "unbound"}`}
+    key={`${props.run.run_id}:${props.run.revision}:${props.expectedDraftId}:${props.expectedDraftRevision ?? "unbound"}`}
     {...props}
   />;
 }
 
 function V6CandidateAcceptancePanelState({
+  active = true,
   run,
   expectedDraftId,
   expectedDraftRevision,
@@ -106,25 +127,37 @@ function V6CandidateAcceptancePanelState({
   const acceptedNumericTargetIds = new Set(acceptanceCoverage.numericTargetIds);
   const readOnly = acceptanceCoverage.status === "FULL";
   const acceptedScopeUnknown = acceptanceCoverage.status === "UNKNOWN";
+  const design = run.integrated_numeric_design;
+  const calibratedReady = design?.status === "CALIBRATED" && Boolean(design.calibrated);
+  const completeCandidate = !bridge && !stageBOnly && acceptanceCoverage.status === "NONE"
+    && run.generation_contract === "combat_designer_v6_unified" && run.status === "SUCCEEDED";
   const [mode, setMode] = useState<"FULL" | "PARTIAL">(
     bridge || acceptanceCoverage.status === "PARTIAL" || acceptedScopeUnknown ? "PARTIAL" : "FULL",
   );
   const [skillSlots, setSkillSlots] = useState<CombatSkillSlotV2[]>([]);
   const [constellationIds, setConstellationIds] = useState<string[]>([]);
   const [numericTargetIds, setNumericTargetIds] = useState<string[]>([]);
-  const [numericSourceDefault, setNumericSourceDefault] = useState<"INITIAL" | "CALIBRATED">("INITIAL");
+  const [numericSourceDefault, setNumericSourceDefault] = useState<"INITIAL" | "CALIBRATED">(
+    completeCandidate && calibratedReady ? "CALIBRATED" : "INITIAL",
+  );
   const [numericSourceOverrides, setNumericSourceOverrides] = useState<Record<string, "INITIAL" | "CALIBRATED">>({});
   const [numericValueOverrides, setNumericValueOverrides] = useState<Record<string, string>>({});
   const [includeCoreConcept, setIncludeCoreConcept] = useState(false);
   const [includeStates, setIncludeStates] = useState(false);
   const [impact, setImpact] = useState<CombatV6CandidateImpact | null>(null);
   const [busy, setBusy] = useState(false);
+  const inFlight = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const [message, setMessage] = useState<string | null>(null);
   const [saved, setSaved] = useState<{draftId: string; revision: number} | null>(null);
-  const design = run.integrated_numeric_design;
   const candidateRejected = run.audits.some((audit) => audit.stage === "v6_candidate_review" && audit.outcome === "REJECTED");
   const initialValues = design?.initial.proposal.values ?? [];
   const calibratedValues = design?.calibrated?.proposal.values ?? [];
+  const compiledGrowth = compiledGrowthByTarget(run);
   const calibratedByTarget = new Map(calibratedValues.flatMap((item) => {
     const targetId = item.target_id ?? item.authoring_id;
     return targetId ? [[targetId, item] as const] : [];
@@ -159,7 +192,15 @@ function V6CandidateAcceptancePanelState({
   const candidateSkills = asRecord(run.skill_proposal)?.skills;
   const capabilityGaps = asRecord(asRecord(run.skill_proposal)?.mechanic_program)?.capability_gaps;
   const originalSkills = run.input_authoring_draft?.skills ?? {};
-  const sourceChoices = (targetId: string) => numericSourceOverrides[targetId] ?? numericSourceDefault;
+  const sourceChoices = (targetId: string) => calibratedByTarget.has(targetId)
+    ? numericSourceOverrides[targetId] ?? numericSourceDefault : "INITIAL";
+  // The model must omit C3's fixed prose. The compiler supplies the exact R-dependent wording.
+  const compiledC3 = run.final_kit?.constellations?.find((item) => item.id === "C3");
+  const constellations = (design?.initial.proposal.constellations ?? []).map((item) =>
+    item.id === "C3" && typeof compiledC3?.effect === "string"
+      ? {...item, effect: compiledC3.effect}
+      : item,
+  );
   const numericRows = initialValues.flatMap((entry, entryIndex) => {
     const targetId = entry.target_id ?? entry.authoring_id;
     const inBridgeScope = !bridge || bridgeNumericTargets.has(targetId) || bridgePreservedTargets.has(targetId);
@@ -293,7 +334,7 @@ function V6CandidateAcceptancePanelState({
       row.skillSlot === slot.id || numericGroupId(row.entry.authoring_id) === slot.id,
     );
     const linkedTargetIds = new Set(skillNumericRows.map((row) => row.targetId));
-    const relatedConstellations = design?.initial.proposal.constellations.filter((item) =>
+    const relatedConstellations = constellations.filter((item) =>
       v6ConstellationRelation(run, item).links.some((link) =>
         link.kind === "skill" && link.id === slot.id || link.kind === "numeric" && linkedTargetIds.has(link.id)),
     ) ?? [];
@@ -386,48 +427,79 @@ function V6CandidateAcceptancePanelState({
     ? "完整技能、数值与命座候选"
     : `待采纳 ${remainingSkillSlots.length} 个技能、${remainingConstellationIds.length} 个命座、${remainingNumericTargetIds.length} 个数值目标`;
 
-  const selection = (): CombatV6CandidateSelection => ({
+  // A missing calibration has to be explicitly submitted as INITIAL, and partial saves
+  // must never transmit overrides for targets that were subsequently deselected.
+  const selectedIds = new Set(remainingNumericTargetIds);
+  const sourceOverrides: CombatV6CandidateSelection["numeric_source_overrides"] = {};
+  const valueOverrides: Record<string, string> = {};
+  for (const {targetId} of numericRows) {
+    if (mode === "PARTIAL" && !selectedIds.has(targetId)) continue;
+    const source = sourceChoices(targetId);
+    if (source !== numericSourceDefault) sourceOverrides[targetId] = source;
+    if (Object.hasOwn(numericValueOverrides, targetId)) valueOverrides[targetId] = numericValueOverrides[targetId];
+  }
+  const selection: CombatV6CandidateSelection = {
     mode,
     skill_slots: remainingSkillSlots,
     constellation_ids: remainingConstellationIds,
     numeric_target_ids: remainingNumericTargetIds,
     numeric_source_default: numericSourceDefault,
-    numeric_source_overrides: numericSourceOverrides,
-    numeric_value_overrides: numericValueOverrides,
+    numeric_source_overrides: sourceOverrides,
+    numeric_value_overrides: valueOverrides,
     include_core_concept: includeNewCoreConcept,
     include_states: includeNewStates,
-  });
+  };
 
-  const previewSelection = async () => {
+  const previewSelection = useCallback(async (choice: CombatV6CandidateSelection) => {
+    if (inFlight.current) return;
+    inFlight.current = true;
     setBusy(true);
     setMessage(null);
     setSaved(null);
     try {
       const result = await apiClient.reviewCombatV6Candidate(run.run_id, {
         expected_draft_revision: expectedDraftRevision,
-        selection: selection(),
+        selection: choice,
       });
       setImpact(result);
       setMessage(result.blockers.length > 0
-        ? `发现 ${result.blockers.length} 项阻断；未修改草稿。`
-        : "影响范围已核对；草稿仍未修改。请确认后保存。 ");
+        ? `有 ${result.blockers.length} 项需要调整，草稿保留原样。`
+        : "保存检查已通过，请核对方案后确认。");
     } catch (caught) {
       setImpact(null);
       setMessage(safeMessage(caught, "候选影响检查失败；草稿未修改。"));
     } finally {
+      inFlight.current = false;
       setBusy(false);
     }
-  };
+  }, [run.run_id, expectedDraftRevision, setImpact, setMessage]);
+
+  // Only read the initial impact when this completed candidate is actually shown.
+  // Wait for the mounted review so Strict Mode and hidden tabs cannot double-submit it.
+  const initialReview = useRef(selection);
+  const previewStarted = useRef(false);
+  useEffect(() => {
+    if (!active || !completeCandidate || !calibratedReady || candidateRejected || previewStarted.current) return;
+    let current = true;
+    queueMicrotask(() => {
+      if (!current || previewStarted.current) return;
+      previewStarted.current = true;
+      void previewSelection(initialReview.current);
+    });
+    return () => { current = false; };
+  }, [active, completeCandidate, calibratedReady, candidateRejected, previewSelection]);
 
   const applySelection = async () => {
-    if (!impact || impact.blockers.length > 0) return;
+    if (!impact || impact.blockers.length > 0 || inFlight.current) return;
+    inFlight.current = true;
     setBusy(true);
     setMessage(null);
     try {
       const result = await apiClient.applyCombatV6Candidate(run.run_id, {
         expected_draft_revision: expectedDraftRevision,
-        selection: selection(),
+        selection,
       });
+      if (!mounted.current) return;
       const draft = result.draft as unknown as AuthoringDraftRecord;
       setSaved({draftId: draft.draft_id, revision: draft.revision});
       setImpact(null);
@@ -437,6 +509,7 @@ function V6CandidateAcceptancePanelState({
       setImpact(null);
       setMessage(safeMessage(caught, "候选保存失败；请重新读取当前 Draft 和影响范围。"));
     } finally {
+      inFlight.current = false;
       setBusy(false);
     }
   };
@@ -450,6 +523,7 @@ function V6CandidateAcceptancePanelState({
   );
 
   return <section
+    className={styles.panel}
     aria-label={stageBOnly ? "Stage B 技能机制审核" : historyOnly ? "V6 候选历史方案与采纳审计" : "V6 候选人工采纳"}
     data-testid={stageBOnly ? "v6-stage-b-review" : historyOnly ? "v6-candidate-history" : "v6-candidate-acceptance"}
     data-run-id={run.run_id}
@@ -462,18 +536,32 @@ function V6CandidateAcceptancePanelState({
     }}
   >
     <h3>{stageBOnly ? "Stage B 技能机制 · 待人工审核" : readOnly
-      ? "已采纳的 V6 方案 · 历史快照"
+      ? "已采纳的方案 · 历史快照"
       : acceptedScopeUnknown
         ? "已有采纳记录 · 范围待核对"
         : acceptanceCoverage.status === "PARTIAL"
-          ? "V6 候选 · 部分内容已采纳"
-          : "审核并采纳 V6 候选"}</h3>
+          ? "技能组审核 · 部分内容已采纳"
+          : `${run.final_kit?.display_name || "角色"} · 技能组审核`}</h3>
+    {completeCandidate && !candidateRejected && <nav className={styles.summary} aria-label="快速核对完整技能组">
+      <button type="button" onClick={() => document.getElementById("kit-review-skills")?.scrollIntoView()}>
+        技能 <strong>{reviewSkillValues.filter(({candidateSkill}) => candidateSkill && candidateSkill.status !== "NO_SKILL").length}</strong>
+      </button>
+      <button type="button" onClick={() => document.getElementById("kit-review-constellations")?.scrollIntoView()}>
+        命座 <strong>{constellations.length}</strong>
+      </button>
+      <button type="button" onClick={() => document.getElementById("kit-review-numbers")?.scrollIntoView()}>
+        数值 <strong>{numericRows.length}</strong>
+      </button>
+      <button type="button" onClick={() => document.getElementById("kit-review-check")?.scrollIntoView({block: "center"})}>
+        {impact?.blockers.length ? `${impact.blockers.length} 项待处理` : "保存检查"}
+      </button>
+    </nav>}
     {candidateRejected && <p role="status">这份候选已明确拒绝；保留原始方案和审计供查看，不能直接采纳。</p>}
     {stageBOnly ? <p role="status">技能机制已保存为只读候选。数值生成与完整编译尚未执行。</p> : readOnly
       ? <p role="status" data-testid="v6-candidate-history-status">
-        完整候选已保存到 Draft {acceptanceCoverage.targetDraftId ?? expectedDraftId ?? "（历史目标待确认）"}
+        {bridge ? "本次授权范围内的技能与数值已保存到创作草稿" : "完整方案已保存到创作草稿"}
         {acceptanceCoverage.targetDraftRevision !== null ? ` · revision ${acceptanceCoverage.targetDraftRevision}` : ""}。
-        原始候选与采纳审计只读保留；此处不能再次采纳。
+        这里保留原始方案和采纳记录。
       </p>
       : acceptedScopeUnknown
         ? <p role="alert" data-testid="v6-candidate-history-status">存在成功的采纳记录，但记录中没有可核对的选择范围。为避免重复写入，此 Run 只读显示；请通过已保存 Draft 与原始审计核对。</p>
@@ -484,12 +572,12 @@ function V6CandidateAcceptancePanelState({
             已保存项目锁定，剩余候选可继续审核。
           </p>
           : <p>
-      目标作品：{expectedDraftId
-        ? `Draft ${expectedDraftId} · revision ${expectedDraftRevision ?? "未知"}`
+      {expectedDraftId
+        ? `确认后更新「${currentDraft?.display_name || "当前草稿"}」的第 ${expectedDraftRevision ?? "?"} 版。`
         : hasUnboundAuthoringDrafts
           ? "当前 Run 没有绑定 Authoring Draft；现有作品不会被自动选择。"
-          : "当前 Run 没有绑定 Authoring Draft；影响核对通过后会创建新的 Authoring Draft。"}
-      。保存只进入创作草稿，不会定稿、编译 Runtime 或发布 Canon。
+          : "确认后会新建一份创作草稿。"}
+      {calibratedReady && "可核对初始值和校准值，也可以直接修改数值。"}保存不会自动定稿或发布。
     </p>}
     {acceptanceAuditRecords.length > 0 && <details data-testid="v6-candidate-acceptance-audit">
       <summary>查看原方案与采纳审计 · {acceptanceAuditRecords.length} 条记录</summary>
@@ -508,6 +596,7 @@ function V6CandidateAcceptancePanelState({
         </li>;
       })}</ol>
     </details>}
+    <fieldset className={styles.controls} disabled={busy || candidateRejected}>
     {!historyOnly && bridge ? <p role="note" data-testid="v6-authoring-bridge-scope">
       历史 Draft 桥接范围：{bridge.allowed_skill_slots.map((slot) => SLOTS.find((item) => item.id === slot)?.label ?? slot).join("、")}。
       Run 保留完整 V6 Schema；当前 Draft 数值按原 Target Catalog 绑定，只有通过来源、单位与依赖校验的目标可采纳；已有值保持原样。
@@ -517,15 +606,16 @@ function V6CandidateAcceptancePanelState({
       <label><input type="radio" name={`v6-accept-mode-${run.run_id}`} checked={mode === "PARTIAL"} onChange={() => {setMode("PARTIAL"); setImpact(null);}} />选择局部内容</label>
     </fieldset>}
     {acceptanceCoverage.status === "PARTIAL" && <p role="note">此 Run 已有局部采纳记录。完整替换已禁用；后续只审核并保存尚未采纳的技能、命座、数值或机制区段。</p>}
-    <section aria-label="原技能与 V6 机制候选" data-testid="v6-bridge-mechanic-review">
+    <section id="kit-review-skills" aria-label="原技能与 V6 机制候选" data-testid="v6-bridge-mechanic-review">
       <h4>{bridge ? "本次允许审核的机制与原稿" : "技能机制候选"}</h4>
       {reviewSkillValues.map(({slot, candidateSkill, originalSkill, actionSummaries, originalActions, originalActionSummaries, hasUntranslatedOriginalActions, typedMechanic, skillNumericRows, relatedConstellations}) => {
         const skillIsAccepted = acceptedSkillSlots.has(slot.id);
         const originalName = asSafeText(originalSkill?.name) ?? "未命名历史技能";
-        const candidateName = asSafeText(candidateSkill?.name) ?? "候选尚无名称";
-        const candidateTitle = candidateName.includes(slot.id)
-          ? `${slot.label}技能方案`
-          : readableCandidateSlotText(candidateName);
+        const compiled = run.final_kit?.skills?.[slot.id];
+        if (compiled?.status === "NO_SKILL") {
+          return <p key={slot.id} data-testid={`v6-skill-review-${slot.id}`}>{slot.label} · 本方案未配置此技能</p>;
+        }
+        const candidateTitle = readableCandidateSlotText(asSafeText(candidateSkill?.name) ?? compiled?.name ?? "候选尚无名称");
         return <article className="combat-v6-skill-review-card" key={slot.id} data-testid={`v6-skill-review-${slot.id}`} data-candidate-acceptance={skillIsAccepted ? "APPLIED" : "PENDING"}>
           <header>
             <div><p className="section-label">{slot.label}</p><h5>{candidateTitle}</h5></div>
@@ -537,11 +627,11 @@ function V6CandidateAcceptancePanelState({
           <div className="combat-v6-skill-review-reading">
             <section aria-label={`${slot.label}技能说明`}>
               <h6>技能说明</h6>
-              <p><strong>原稿</strong>：{originalName} · {asSafeText(originalSkill?.description) ?? "没有已保存说明"}</p>
+              {originalSkill && <p><strong>原稿</strong>：{originalName} · {asSafeText(originalSkill.description) ?? "没有已保存说明"}</p>}
               {asSafeText(originalSkill?.trigger) && <p><strong>原触发</strong>：{asSafeText(originalSkill?.trigger)}</p>}
               {originalActions.length > 0 && <p><strong>原效果</strong>：{originalActionSummaries.join("；")}{hasUntranslatedOriginalActions ? "；部分动作语义请展开专业详情核对" : ""}</p>}
-              <p><strong>V6 建议</strong>：{readableCandidateSlotText(asSafeText(candidateSkill?.description) ?? "候选没有提供技能说明")}</p>
-              <p><strong>触发条件</strong>：{readableCandidateSlotText(asSafeText(candidateSkill?.trigger) ?? "候选未提供可确认的触发条件")}</p>
+              <p>{bridge && <strong>V6 建议　</strong>}{readableCandidateSlotText(typeof candidateSkill?.description === "string" ? candidateSkill.description : compiled?.description || "候选没有提供技能说明")}</p>
+              {typeof candidateSkill?.trigger === "string" && <p><strong>触发条件</strong>　{readableCandidateSlotText(candidateSkill.trigger)}</p>}
               {actionSummaries.length > 0
                 ? <ul aria-label={`${slot.label}效果与动作`}>{actionSummaries.map((action) => <li key={action.id}>
                   <strong>{action.groupName} · {action.title}</strong>
@@ -556,25 +646,24 @@ function V6CandidateAcceptancePanelState({
                 ? <ul>{skillNumericRows.map(({entry, targetId, displayLabel, calibrated, original}) => {
                   const rationale = rationaleByTarget.get(entry.authoring_id);
                   const numericIsAccepted = acceptedNumericTargetIds.has(targetId);
-                  const acceptedSource = acceptedNumericSources.get(targetId);
+                  const source = acceptedNumericSources.get(targetId) ?? sourceChoices(targetId);
+                  const choice = source === "CALIBRATED" && calibrated ? calibrated : entry;
+                  const edited = numericIsAccepted ? acceptedNumericValues.get(targetId) : valueOverrides[targetId];
                   return <li key={targetId}>
                     <strong>{displayLabel}</strong>
-                    <span>{original && typeof original.value === "string" ? `原值 ${original.value}；` : "无已保存原值；"}AI 建议 {String(entry.value)} {numericUnitLabel(entry.unit)} · Stage B{numericIsAccepted && acceptedSource !== "CALIBRATED" ? " · 已采纳到 Draft" : numericIsAccepted ? " · 保留为候选历史值" : " · 未确认"}</span>
-                    {calibrated && <span>Stage C 校准建议：{String(calibrated.value)} {numericUnitLabel(entry.unit)}（{numericIsAccepted && acceptedSource === "CALIBRATED" ? "已采纳到 Draft" : "未采纳"}）</span>}
+                    <span><b className={styles.value}>{edited ?? choice.value} {numericUnitLabel(entry.unit)}</b>
+                      {" · "}{edited !== undefined ? "手动调整" : source === "CALIBRATED" ? "校准值" : "初始值"}
+                      {original?.value !== undefined && ` · 原稿 ${original.value}`}
+                    </span>
                     {rationale && <small>设计依据：{asSafeText(rationale.role_fit) ?? asSafeText(rationale.purpose) ?? "随当前 Generation Run 保留"}</small>}
                   </li>;
                 })}</ul>
                 : <p>候选没有关联到该技能的初始数值。</p>}
             </section>
-            <section aria-label={`${slot.label}相关命座`}>
+            {relatedConstellations.length > 0 && <section aria-label={`${slot.label}相关命座`}>
               <h6>明确关联的命座</h6>
-              {relatedConstellations.length > 0
-                ? <ul>{relatedConstellations.map((item) => <li key={item.id}>{item.id} · {item.name || "待命名"}：{item.effect}</li>)}</ul>
-                : <p>C1–C6 提案在下方统一审核；候选没有声明与本技能的明确结构化绑定。</p>}
-            </section>
-          <p className="combat-v6-skill-rationale"><strong>审核状态</strong>：{skillIsAccepted
-            ? "该技能机制已采纳到 Draft；未采纳的数值与关联提案仍保留在原 Run。"
-            : "生成候选，尚未采纳。Stage B / Stage C 不会自动写入 Draft。"}运行时行为仍未验证。</p>
+              <ul>{relatedConstellations.map((item) => <li key={item.id}>{item.id} · {item.name || "待命名"}：{item.effect}</li>)}</ul>
+            </section>}
           </div>
           <details className="combat-v6-skill-technical-details">
             <summary>专业详情 · Typed Mechanic、Target ID、Source Ref、Runtime GAP 与原始校验</summary>
@@ -655,17 +744,16 @@ function V6CandidateAcceptancePanelState({
         </table></div>
       </details>
     </section>}
-    <section aria-label="六命座机制关系审核" data-testid="v6-constellation-relations">
+    <section id="kit-review-constellations" className={styles.constellations} aria-label="六命座机制关系审核" data-testid="v6-constellation-relations">
       <h4>C1–C6 · 触发、效果与关联内容</h4>
-      {(design?.initial.proposal.constellations ?? []).map((item) => {
+      {constellations.map((item) => {
         const relation = v6ConstellationRelation(run, item);
         return <article className="field-card" key={item.id} data-testid={`v6-constellation-relation-${item.id}`}>
           <h5>{item.id} · {item.name || "名称待确认"}</h5>
           <small data-testid={`v6-constellation-acceptance-${item.id}`}>{acceptedConstellationIds.has(item.id) ? "已采纳到 Draft" : "命座候选待审核"}</small>
           <p>{item.effect || relation.effects.join("；") || "命座效果尚未确定。"}</p>
-          <p><strong>触发：</strong>{relation.triggers.join("；") || "尚未提供可靠的触发关系"}</p>
-          <p><strong>实际效果：</strong>{relation.effects.join("；") || "尚未提供可靠的结构化效果"}</p>
-          <p><strong>关联内容：</strong>{relation.links.map((link) => link.label).join("、") || "尚未确定"}</p>
+          {relation.triggers.length > 0 && <p><strong>触发</strong>　{relation.triggers.join("；")}</p>}
+          {relation.effects.length > 0 && item.effect && <p><strong>实际效果</strong>　{relation.effects.join("；")}</p>}
           {relation.links.map((link) => <details key={`${link.kind}:${link.id}`}>
             <summary>查看关联：{link.label}</summary>
             <p>{link.kind === "skill" ? asSafeText(asRecord(asRecord(candidateSkills)?.[link.id])?.description) ?? "技能说明待确认" : link.label}</p>
@@ -675,7 +763,7 @@ function V6CandidateAcceptancePanelState({
             }}>定位关联{link.kind === "skill" ? "技能" : "数值"}</button>}
             <details><summary>专业详情 · 关联身份</summary><code>{link.id} · {link.fieldPath}</code></details>
           </details>)}
-          {relation.gaps.map((gap) => <p role="note" key={gap}>{gap}</p>)}
+          {!(item.id === "C3" && compiledC3?.effect) && relation.gaps.map((gap) => <p role="note" key={gap}>{gap}</p>)}
           <details><summary>专业详情 · 命座结构</summary><pre>{JSON.stringify(item, null, 2)}</pre></details>
         </article>;
       })}
@@ -708,15 +796,15 @@ function V6CandidateAcceptancePanelState({
         <label><input type="checkbox" checked={includeStates || acceptanceCoverage.includesStates} disabled={acceptanceCoverage.includesStates} onChange={(event) => {setIncludeStates(event.target.checked); setImpact(null);}} />接受 Stage B Typed State 定义{acceptanceCoverage.includesStates ? " · 已采纳" : ""}</label>
       </fieldset>
     </>}
-    <fieldset>
-      <legend>初始数值与 Stage C 校准</legend>
+    <fieldset id="kit-review-numbers" className={styles.numbers}>
+      <legend>数值与等级成长</legend>
       <label>默认采用
-        <select aria-label="默认数值来源" value={numericSourceDefault} onChange={(event) => {
+        <select aria-label="默认数值来源" value={numericSourceDefault} disabled={historyOnly} onChange={(event) => {
           setNumericSourceDefault(event.target.value as "INITIAL" | "CALIBRATED");
           setImpact(null);
         }}>
           <option value="INITIAL">Stage B 初始值</option>
-          <option value="CALIBRATED" disabled={!design?.calibrated}>Stage C 校准值</option>
+          <option value="CALIBRATED" disabled={!calibratedReady}>Stage C 校准值</option>
         </select>
       </label>
       <div className="combat-integrated-numeric-table-wrap">
@@ -727,9 +815,13 @@ function V6CandidateAcceptancePanelState({
             const numericIsAccepted = acceptedNumericTargetIds.has(targetId);
             const acceptedSource = acceptedNumericSources.get(targetId);
             const currentDraftValue = currentDraftNumericByTarget.get(targetId);
-            const selectedSourceValue = sourceChoices(targetId) === "CALIBRATED" && calibrated
-              ? calibrated.value
-              : entry.value;
+            const source = acceptedSource ?? sourceChoices(targetId);
+            const selectedEntry = source === "CALIBRATED" && calibrated ? calibrated : entry;
+            const selectedSourceValue = selectedEntry.value;
+            // The compiled curve belongs to the calibrated candidate, never an edited base value.
+            const levels = selectedEntry.level_values?.length === 15
+              ? selectedEntry.level_values
+              : source === "CALIBRATED" ? compiledGrowth.get(targetId) : undefined;
             const rationale = rationaleByTarget.get(entry.authoring_id);
             const canEdit = !historyOnly && !preserved && !reviewOnly && !numericIsAccepted && (mode === "FULL" || selected);
             const slotLabel = (slotId: string) => SLOTS.find((slot) => slot.id === slotId)?.label ?? slotId;
@@ -737,6 +829,13 @@ function V6CandidateAcceptancePanelState({
             const missingSkillLabels = (reviewOnlyTarget?.missing_skill_slots ?? []).map(slotLabel);
             return <tr key={targetId} data-testid={`v6-numeric-row-${targetId}`}>
               <th>{displayLabel}<small>{numericUnitLabel(entry.unit)}</small>
+                {levels?.length === 15 && <details className={styles.growth}>
+                  <summary>1 级 {levels[0]} · 12 级 {levels[11]} · 15 级 {levels[14]}</summary>
+                  <small>{source === "CALIBRATED" ? "校准" : "初始"}成长表 · {numericUnitLabel(entry.unit)}
+                    {valueOverrides[targetId] !== undefined && " · 原始候选，未计入手动改值"}
+                  </small>
+                  <ol>{levels.map((value, index) => <li key={index}>{index + 1} 级　{value}</li>)}</ol>
+                </details>}
                 {rationale && <small>{asSafeText(rationale.role_fit) ?? asSafeText(rationale.purpose) ?? "Stage B 设计依据已随 Run 保留"}</small>}
                 <details><summary>专业详情</summary><p>Numeric Target ID：<code>{targetId}</code> · 单位契约：<code>{entry.unit}</code></p><p>来源指纹：<code>{entry.target_fingerprint ?? "未提供"}</code></p>
                   <pre>{JSON.stringify(targetMetadataById.get(targetId) ?? design?.candidate_targets?.find((target) => target.key === targetId) ?? {metadata_status: "来源元数据待确认"}, null, 2)}</pre>
@@ -793,8 +892,13 @@ function V6CandidateAcceptancePanelState({
                       }}
                     />
                     {numericIsAccepted && <small>已采纳到 Draft · 当前值 {String(currentDraftValue ?? acceptedNumericValues.get(targetId) ?? "已保存")}</small>}
-                    <select aria-label={`${displayLabel} 数值来源`} value={sourceChoices(targetId)} disabled={historyOnly || numericIsAccepted || !calibrated || (mode === "PARTIAL" && !selected)} onChange={(event) => {
+                    <select aria-label={`${displayLabel} 数值来源`} value={source} disabled={historyOnly || numericIsAccepted || !calibrated || !calibratedReady || (mode === "PARTIAL" && !selected)} onChange={(event) => {
                       const choice = event.target.value as "INITIAL" | "CALIBRATED";
+                      setNumericValueOverrides((current) => {
+                        const next = {...current};
+                        delete next[targetId];
+                        return next;
+                      });
                       setNumericSourceOverrides((current) => {
                         const next = {...current};
                         if (choice === numericSourceDefault) delete next[targetId];
@@ -814,6 +918,8 @@ function V6CandidateAcceptancePanelState({
       </div>
       {mode === "PARTIAL" && <p>未勾选的 Numeric Target 保持当前值；已选目标会携带原 ID、单位、来源与依赖一起保存。编辑值必须通过现有 Numeric Schema。</p>}
     </fieldset>
+    </fieldset>
+    <div id="kit-review-check">
     {impact && <section aria-label="V6 采纳影响核对" data-testid="v6-candidate-impact">
       <h4>保存前影响核对</h4>
       <p>目标作品：{impact.target_draft.draft_id
@@ -881,6 +987,7 @@ function V6CandidateAcceptancePanelState({
     </section>}
     {message && <p role="status">{message}</p>}
     {saved && <small data-testid="v6-candidate-saved">已保存到 Authoring Draft · revision {saved.revision}</small>}
+    </div>
     {historyOnly
       ? <div className="combat-v6-review-action-bar" data-testid="v6-review-history-bar">
         <div>
@@ -893,14 +1000,14 @@ function V6CandidateAcceptancePanelState({
           <strong>{saved ? `已保存 · Draft revision ${saved.revision}` : impact?.blockers.length
             ? `${impact.blockers.length} 项阻断，Draft 未修改`
             : impact ? "影响范围已通过当前检查，等待你的保存确认" : selectionSummary}</strong>
-          <small>{expectedDraftId ? `保存到当前 Authoring Draft r${expectedDraftRevision ?? "?"}` : "保存后创建独立 Authoring Draft"} · 只写入草稿，不代表定稿、Runtime 验证或 Canon 发布。</small>
+          <small>{expectedDraftId ? `更新当前草稿 · 第 ${expectedDraftRevision ?? "?"} 版` : "新建独立草稿"} · 保存不会自动定稿或发布。</small>
         </div>
         <div className="combat-proposal-actions">
-          <button data-testid="v6-check-impact" className="button-secondary" type="button" disabled={busy || candidateRejected || (mode === "PARTIAL" && !hasNewPartialSelection)} onClick={() => void previewSelection()}>
-            {mode === "FULL" ? "检查完整方案影响" : "检查所选内容影响"}
+          <button data-testid="v6-check-impact" className="button-secondary" type="button" aria-busy={busy} disabled={busy || candidateRejected || (mode === "PARTIAL" && !hasNewPartialSelection)} onClick={() => void previewSelection(selection)}>
+            {busy && !impact ? "正在检查保存影响…" : impact ? "重新检查" : mode === "FULL" ? "检查完整方案影响" : "检查所选内容影响"}
           </button>
-          {impact && <button data-testid="v6-save-draft" className="button-primary" type="button" disabled={busy || candidateRejected || impact.blockers.length > 0 || impact.draft_state === "STALE"} onClick={() => void applySelection()}>
-            确认并保存到 Draft
+          {impact && <button data-testid="v6-save-draft" className="button-primary" type="button" aria-busy={busy} disabled={busy || candidateRejected || impact.blockers.length > 0 || impact.draft_state === "STALE"} onClick={() => void applySelection()}>
+            {busy ? "正在保存到草稿…" : bridge ? "确认并保存到 Draft" : "确认并保存到草稿"}
           </button>}
           {impact && <button data-testid="v6-cancel-review" className="button-secondary" type="button" disabled={busy} onClick={() => {setImpact(null); setMessage("已取消本次采纳审核；没有写入 Draft。");}}>
             取消本次审核

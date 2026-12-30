@@ -1,3 +1,5 @@
+import type {CombatDesignerGenerationRun, CombatDesignerRunStatusEvidence} from "../../lib/api/combat-designer-types";
+
 export type GuidedActionKind =
   | "NONE"
   | "START_SKILL_DESIGN"
@@ -27,6 +29,7 @@ export interface GuidedActionInput {
   hasPendingKitProposal: boolean;
   hasPendingAuthoringProposal: boolean;
   hasPendingNumericProposal: boolean;
+  pendingProposalDestination?: ProposalReviewDestination | null;
   missingKitSkills: string[];
   hasAnyDefinedKitSkill: boolean;
   missingKitNumericTargets: string[];
@@ -55,6 +58,61 @@ export interface GuidedAction {
   label: string;
   description: string;
   disabled: boolean;
+}
+
+export type ProposalReviewDestination = {
+  view: "growth" | "skill_editor";
+  focus: "authoring-constellations" | "authoring-numeric" | null;
+  skillSlot?: string;
+  constellationId?: string;
+  numericId?: string;
+};
+
+export type PendingProposalRouteInput = {
+  numeric: {
+    status?: string;
+    proposal_scope?: string;
+    target_constellation_id?: string | null;
+    target_authoring_id?: string | null;
+    constellation_items?: Array<{id: string; status: string}>;
+  } | null;
+  skill: Array<{slot: string; status?: string}>;
+  names: Array<{target_type: string; target_id: string | null; target_ids?: string[]; status: string}>;
+  constellation: Array<{target_id: string; compatibility_status: string}>;
+};
+
+const SKILL_SLOT_IDS = new Set(["basic_attack", "passive", "e", "q", "support", "r"]);
+
+export function resolveProposalReviewDestination(input: PendingProposalRouteInput): ProposalReviewDestination | null {
+  const numeric = input.numeric;
+  if (numeric && !["APPLIED", "RESOLVED", "REJECTED"].includes(numeric.status ?? "")) {
+    if (numeric.proposal_scope === "constellations" || numeric.target_constellation_id) {
+      const constellationId = numeric.target_constellation_id
+        ?? numeric.constellation_items?.find((item) => !["APPLIED", "KEPT_CURRENT", "REJECTED"].includes(item.status))?.id;
+      return {view: "growth", focus: "authoring-constellations", ...(constellationId ? {constellationId} : {})};
+    }
+    const numericId = numeric.target_authoring_id;
+    return {view: "growth", focus: "authoring-numeric", ...(numericId ? {numericId} : {})};
+  }
+  // Projection arrays walk audit history newest-first, so the first item is
+  // the proposal the review action should open.
+  const name = input.names[0];
+  if (name && name.status !== "APPLIED" && name.status !== "REJECTED") {
+    const targetId = name.target_id ?? name.target_ids?.[0] ?? null;
+    if (name.target_type === "constellation" || name.target_type === "constellation_group") {
+      return {view: "growth", focus: "authoring-constellations", ...(targetId ? {constellationId: targetId} : {})};
+    }
+    return {view: "skill_editor", focus: null, ...(targetId && SKILL_SLOT_IDS.has(targetId) ? {skillSlot: targetId} : {})};
+  }
+  const skill = input.skill[0];
+  if (skill && skill.status !== "APPLIED" && skill.status !== "REJECTED") {
+    return {view: "skill_editor", focus: null, ...(SKILL_SLOT_IDS.has(skill.slot) ? {skillSlot: skill.slot} : {})};
+  }
+  const constellation = input.constellation[0];
+  if (constellation && constellation.compatibility_status === "CURRENT") {
+    return {view: "growth", focus: "authoring-constellations", constellationId: constellation.target_id};
+  }
+  return null;
 }
 
 function action(
@@ -139,7 +197,11 @@ export function deriveGuidedAction(input: GuidedActionInput): GuidedAction {
 
   if (input.hasPendingAuthoringProposal) {
     if (input.hasPendingNumericProposal || !canGenerateAuthoringNumbers(input)) {
-      return action("REVIEW_PROPOSAL", "审核 AI 提案", "查看提案内容与修改范围；接受前不会替换当前草稿。", false);
+      const destination = input.pendingProposalDestination;
+      const location = destination?.view === "growth"
+        ? destination.focus === "authoring-constellations" ? "命座" : "数值"
+        : destination?.view === "skill_editor" ? "技能" : "当前审核区域";
+      return action("REVIEW_PROPOSAL", "审核 AI 提案", "前往" + location + "编辑并查看对应候选；接受前不会替换当前草稿。", false);
     }
     return authoringNumericAction(input, true);
   }
@@ -324,19 +386,56 @@ export function generationProviderCallsUsed(audits: Array<Record<string, unknown
   ).length;
 }
 
+/** The transport ledger counts retries that a logical call count cannot see. */
+export function generationRequestBudget(
+  run: Pick<CombatDesignerGenerationRun, "provider_transport_budget" | "max_provider_calls" | "audits">,
+) {
+  const ledger = run.provider_transport_budget;
+  if (ledger) return {used: ledger.used, remaining: ledger.remaining, limit: ledger.limit};
+  const used = generationProviderCallsUsed(run.audits);
+  return {used, remaining: Math.max(0, run.max_provider_calls - used), limit: run.max_provider_calls};
+}
+
+export function canOfferGenerationResume(run: Pick<CombatDesignerGenerationRun, "resume_available" | "failure_summary">) {
+  // A single stage may still fit when finishing the requested kit no longer can.
+  return run.resume_available && run.failure_summary?.next_action.kind !== "REVIEW_BEFORE_NEW_RUN";
+}
+
 const GENERATION_STATUS_STALE_AFTER_MS = 2 * 60 * 1000;
+// Match the backend's V6 structured stage deadline. SQLite can remain unchanged
+// during a model call, so allow two 4s polling intervals and time to persist it.
+const V6_MODEL_STATUS_GRACE_MS = 10_000;
 
 export function generationRunNeedsStatusCheck(
   status: string,
   updatedAt: string | null | undefined,
   nowMs = Date.now(),
+  staleAfterMs = GENERATION_STATUS_STALE_AFTER_MS,
 ): boolean {
   if (status !== "QUEUED" && status !== "RUNNING") return false;
   if (typeof updatedAt !== "string") return true;
   const updatedAtMs = Date.parse(updatedAt);
   if (!Number.isFinite(updatedAtMs)) return true;
   if (updatedAtMs > nowMs + 30_000) return true;
-  return nowMs - updatedAtMs >= GENERATION_STATUS_STALE_AFTER_MS;
+  return nowMs - updatedAtMs >= staleAfterMs;
+}
+
+type RunStatusSnapshot = Pick<CombatDesignerGenerationRun,
+  "status" | "updated_at" | "generation_contract" | "generation_mode" | "current_stage" | "stage_status" | "stop_after_stage"
+> & {status_evidence?: Pick<CombatDesignerRunStatusEvidence, "confidence">};
+
+export function generationRunStatusUnconfirmed(run: RunStatusSnapshot, nowMs = Date.now()): boolean {
+  if (run.status === "INTERRUPTED_UNKNOWN" || run.status_evidence?.confidence === "UNCONFIRMED") return true;
+  const waitingForModel = run.status === "RUNNING"
+    && run.generation_contract === "combat_designer_v6_unified"
+    && run.generation_mode === "runtime"
+    && GENERATION_PROVIDER_PHASES.has(run.current_stage)
+    && ["RUNNING", "AI_REPAIRING"].includes(run.stage_status[run.current_stage]);
+  const modelWaitMs = run.current_stage === "core_concept" || run.stop_after_stage ? 180_000 : 300_000;
+  return generationRunNeedsStatusCheck(
+    run.status, run.updated_at, nowMs,
+    waitingForModel ? modelWaitMs + V6_MODEL_STATUS_GRACE_MS : GENERATION_STATUS_STALE_AFTER_MS,
+  );
 }
 
 export function authoringProviderCallsUsed(audits: Array<Record<string, unknown>>): number {

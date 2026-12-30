@@ -1,0 +1,604 @@
+.guideShell {
+  width: min(100%, 1540px);
+  margin: 0 auto;
+  padding: clamp(20px, 3vw, 42px);
+}
+
+.guideHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  margin-bottom: 18px;
+  padding: clamp(24px, 3.4vw, 38px);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background:
+    radial-gradient(circle at 90% 15%, var(--accent-soft), transparent 33%),
+    linear-gradient(120deg, var(--panel), var(--panel-raised));
+}
+
+.kicker {
+  margin: 0 0 8px;
+  color: var(--accent-strong);
+  font-size: 10px;
+  font-weight: 760;
+  letter-spacing: 0.13em;
+}
+
+.guideHeader h1 {
+  margin: 0;
+  font-size: clamp(28px, 4vw, 40px);
+  letter-spacing: -0.035em;
+}
+
+.intro {
+  max-width: 770px;
+  margin: 12px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.readOnlyMark {
+  flex: 0 0 auto;
+  padding: 8px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.statusStrip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  margin: 0 0 24px;
+}
+
+.confirmedStatus,
+.proposalStatus,
+.historyStatus,
+.pendingNumber {
+  display: inline-flex;
+  align-items: center;
+  min-height: 25px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.confirmedStatus {
+  background: var(--success-bg);
+  color: var(--success);
+}
+
+.proposalStatus {
+  background: var(--warning-bg);
+  color: var(--warning);
+}
+
+.historyStatus {
+  background: var(--panel-muted);
+  color: var(--muted);
+}
+
+.pendingNumber {
+  background: var(--info-bg);
+  color: var(--info);
+}
+
+.reactionSection,
+.professionSection {
+  margin-bottom: 26px;
+}
+
+.sectionHeading {
+  display: flex;
+  align-items: end;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 13px;
+}
+
+.sectionHeading h2 {
+  margin: 0;
+  font-size: 19px;
+}
+
+.sectionHeading .kicker {
+  margin-bottom: 5px;
+}
+
+.matrixLegend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.matrixLegend > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.legendProposal,
+.legendHistory {
+  width: 9px;
+  height: 9px;
+  display: inline-block;
+  border-radius: 50%;
+}
+
+.legendProposal {
+  background: var(--warning);
+}
+
+.legendHistory {
+  background: var(--border-strong);
+}
+
+.reactionLayout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(340px, 0.9fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.matrixCard,
+.detailPanel,
+.professionCard {
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--panel);
+}
+
+.matrixCard {
+  min-width: 0;
+  padding: 13px;
+}
+
+.matrixScroller {
+  overflow-x: auto;
+}
+
+.matrix {
+  width: 100%;
+  min-width: 620px;
+  border-collapse: separate;
+  border-spacing: 4px;
+  table-layout: fixed;
+}
+
+.matrix th {
+  padding: 7px 3px;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 650;
+  text-align: center;
+}
+
+.matrix th:first-child {
+  width: 100px;
+}
+
+.matrix tbody th {
+  text-align: left;
+}
+
+.matrixCorner {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.attributeLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.attributeSwatch {
+  width: 10px;
+  height: 10px;
+  display: inline-block;
+  flex: 0 0 10px;
+  border-radius: 50%;
+  background: var(--border-strong);
+  box-shadow: 0 0 0 2px var(--panel-muted);
+}
+
+.attributeSwatch[data-attribute="kinetic"] { background: #d97942; }
+.attributeSwatch[data-attribute="heat"] { background: #d8534c; }
+.attributeSwatch[data-attribute="frost"] { background: #4d91cf; }
+.attributeSwatch[data-attribute="electromagnetic"] { background: #bf9a27; }
+.attributeSwatch[data-attribute="sonic"] { background: #3e9a84; }
+.attributeSwatch[data-attribute="interference"] { background: #8160b3; }
+
+.matrixCell,
+.diagonalCell,
+.unlistedCell {
+  width: 100%;
+  min-height: 45px;
+  display: grid;
+  place-items: center;
+  padding: 4px;
+  border-radius: 8px;
+  font-size: 10px;
+  line-height: 1.35;
+  text-align: center;
+}
+
+.matrixCell {
+  border: 1px solid transparent;
+  color: var(--text);
+}
+
+.matrixCell:hover {
+  border-color: var(--accent-border);
+  filter: brightness(0.98);
+}
+
+.matrixCell:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.proposedCell {
+  background: var(--warning-bg);
+  color: var(--warning);
+}
+
+.genericCell {
+  background: var(--panel-raised);
+  color: var(--muted);
+}
+
+.selectedCell {
+  border-color: var(--accent-border);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+  color: var(--text);
+}
+
+.diagonalCell {
+  background: transparent;
+  color: var(--muted);
+  font-size: 9px;
+}
+
+.unlistedCell {
+  background: var(--panel-raised);
+  color: var(--muted);
+}
+
+.matrixNote,
+.professionNote {
+  margin: 10px 3px 2px;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.6;
+}
+
+.detailPanel {
+  min-width: 0;
+  padding: 19px;
+}
+
+.detailEyebrow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.detailEyebrow > span:first-child {
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+
+.pairTitle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 9px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.pairPlus {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.detailPanel h2 {
+  margin: 9px 0 15px;
+  font-size: 22px;
+  letter-spacing: -0.025em;
+}
+
+.directionLine {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--panel-raised);
+}
+
+.directionLine span {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.directionLine strong {
+  color: var(--text);
+  font-size: 12px;
+}
+
+.detailField {
+  margin-top: 15px;
+}
+
+.detailField h3,
+.effectCallout > span {
+  margin: 0;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.detailField p,
+.effectCallout p,
+.noProposal p,
+.evidenceDetails p,
+.evidenceDetails li {
+  margin: 6px 0 0;
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.7;
+  white-space: pre-line;
+}
+
+.effectCallout {
+  margin-top: 15px;
+  padding: 13px 14px;
+  border-left: 2px solid var(--accent);
+  border-radius: 0 9px 9px 0;
+  background: var(--accent-soft);
+}
+
+.effectCallout p {
+  margin-bottom: 0;
+}
+
+.pendingNumber {
+  margin-top: 14px;
+}
+
+.noProposal {
+  padding: 13px;
+  border-radius: 9px;
+  background: var(--panel-raised);
+}
+
+.noProposal strong {
+  font-size: 12px;
+}
+
+.noProposal p {
+  color: var(--muted);
+}
+
+.evidenceDetails {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.evidenceDetails summary {
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 10px;
+}
+
+.evidenceDetails ul {
+  margin: 7px 0 0;
+  padding-left: 17px;
+}
+
+.professionSection {
+  padding: 20px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--panel);
+}
+
+.professionNote {
+  margin: -3px 0 14px;
+  font-size: 11px;
+}
+
+.professionGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.professionCard {
+  min-width: 0;
+  padding: 15px;
+}
+
+.professionHeading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.professionMark {
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  flex: 0 0 34px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-size: 15px;
+  font-weight: 750;
+}
+
+.professionHeading h3 {
+  margin: 0 0 3px;
+  font-size: 14px;
+}
+
+.professionHeading .confirmedStatus {
+  min-height: 0;
+  padding: 0;
+  background: transparent;
+  font-size: 9px;
+}
+
+.professionPursuit {
+  min-height: 39px;
+  margin: 12px 0;
+  color: var(--text);
+  font-size: 11px;
+  line-height: 1.65;
+}
+
+.professionDuty {
+  padding: 11px;
+  border-radius: 8px;
+  background: var(--panel-raised);
+}
+
+.professionDuty > span {
+  color: var(--warning);
+  font-size: 9px;
+  font-weight: 700;
+}
+
+.professionDuty p {
+  margin: 6px 0 0;
+  color: var(--text);
+  font-size: 11px;
+  line-height: 1.65;
+}
+
+.professionCard .evidenceDetails {
+  margin-top: 11px;
+}
+
+.statePanel,
+.errorPanel {
+  margin-top: 18px;
+  padding: 22px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.errorPanel {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  border-color: var(--danger-border);
+}
+
+.errorPanel strong {
+  color: var(--text);
+}
+
+.errorPanel p {
+  margin: 5px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.errorPanel button {
+  flex-shrink: 0;
+  min-height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text);
+}
+
+.backToMatrix {
+  display: none;
+}
+
+@media (max-width: 1160px) {
+  .backToMatrix {
+    display: block;
+    order: 2;
+    padding: 12px;
+    color: var(--accent-strong);
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+
+  .reactionLayout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .detailPanel {
+    order: 1;
+  }
+
+  .matrixCard {
+    order: 0;
+  }
+}
+
+@media (max-width: 850px) {
+  .professionGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 600px) {
+  .guideShell {
+    padding: 14px;
+  }
+
+  .guideHeader {
+    align-items: flex-start;
+    padding: 21px;
+  }
+
+  .readOnlyMark {
+    display: none;
+  }
+
+  .sectionHeading {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .matrixCard {
+    padding: 8px;
+  }
+
+  .professionSection {
+    padding: 14px;
+  }
+
+  .professionGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

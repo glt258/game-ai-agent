@@ -1,0 +1,15 @@
+.modal:global(.pdf-export-dialog) {
+  width: min(680px, calc(100% - 16px));
+  max-width: none;
+  margin: auto;
+  padding: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.modal::backdrop {
+  background: var(--overlay);
+}
+
+.modal :global(.pdf-export-source) {
+  min-width: 0;
+}

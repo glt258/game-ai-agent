@@ -1,11 +1,52 @@
 import type {
   CombatAuthoringDraftNumeric,
+  CombatAuthoringDraftRecord,
   CombatAuthoringDraftSkill,
   CombatSkillKitGenerationRunV2 as BaseCombatGenerationRun,
   CombatSkillKitV2,
   CombatSkillSlotV2,
   CombatV6TypedTextReview,
 } from "./types";
+
+export interface CombatAuthoringAiFillResult {
+  draft: CombatAuthoringDraftRecord;
+  filled: string[];
+  skipped: string[];
+  status: "FILLED" | "UNCHANGED";
+}
+
+export interface CombatAuthoringReviewRepairPreview {
+  schema_version: "combat-authoring-review-repair/1.0";
+  issue_scope?: {field_path: string; rule_code: string} | null;
+  repair_id: string;
+  draft_id: string;
+  expected_revision: number;
+  status: "READY" | "RUNNING" | "COMPLETED" | "STOPPED" | "STALE" | "APPLIED" | "DISCARDED";
+  max_steps: number;
+  steps: Array<{
+    kind: string;
+    status: string;
+    summary: string;
+    changes: string[];
+    message?: string;
+    reason_code?: string;
+    source_errors?: Array<{
+      source_id: string;
+      field_errors: Array<{
+        field_path?: string;
+        message?: string;
+        loc?: Array<string | number>;
+        reason?: string;
+        type?: string;
+      }>;
+    }>;
+  }>;
+  remaining_issues: Array<{field_path: string; rule_code: string; message: string}>;
+  runtime_gaps: Array<{field_path: string; rule_code: string; message: string}>;
+  unchanged: {skills: number; values: number; constellations: number};
+  can_apply: boolean;
+  stop_reason: string | null;
+}
 
 export interface CombatAuthoringDraftCreateResponse {
   draft_id: string;
@@ -36,6 +77,9 @@ export interface CombatDesignFirstHistoryRun {
   brief: string;
   core_summary: string;
   stage_a_ready: boolean;
+  source_fingerprint?: string;
+  provider?: string;
+  model?: string;
   design_status?: "PENDING_REVIEW" | "CONFIRMED" | "REJECTED" | null;
   source_draft_id?: string | null;
   source_draft_revision?: number | null;
@@ -110,6 +154,7 @@ export type CombatDesignerFailureCategory =
   | "PROVIDER_CONFIGURATION_INVALID"
   | "PROVIDER_REQUEST_FAILED"
   | "PROVIDER_HTTP_ERROR"
+  | "PROVIDER_ERROR"
   | "OUTPUT_TRUNCATED"
   | "NUMERIC_CALIBRATION_FAILED"
   | "MECHANISM_CONTRACT_INVALID"
@@ -157,7 +202,7 @@ export interface CombatDesignerFailureSummary {
     text: string;
   };
   next_action: {
-    kind: "CHECK_STATUS" | "CHECK_PROVIDER_STATUS" | "EXPLICIT_RESUME" | "CHECK_CURRENT_DRAFT" | "CHECK_PERSISTENCE_STATE" | "REVIEW_BEFORE_NEW_RUN";
+    kind: "CHECK_STATUS" | "CHECK_PROVIDER_STATUS" | "EXPLICIT_RESUME" | "OFFLINE_REPLAY" | "CHECK_CURRENT_DRAFT" | "CHECK_PERSISTENCE_STATE" | "REVIEW_BEFORE_NEW_RUN";
     text: string;
     provider_call_may_occur: boolean;
   };
@@ -226,6 +271,7 @@ export interface CombatMechanicRecoveryReviewItem {
 
 export interface CombatMechanicRecoveryProposal {
   recovery_mode?: "EXISTING_EVIDENCE";
+  history_review?: boolean;
   numeric_evidence?: CombatAuthoringDraftNumeric | null;
   attempt_id: string;
   request_id: string;
@@ -284,11 +330,13 @@ declare module "./types" {
   }
 
   interface CombatAuthoringDraftValue {
+    authoring_track?: "TYPED_RUNTIME" | "CREATIVE_ONLY" | null;
     design_first_plan?: CombatDesignFirstPlan | null;
     design_first_plan_history?: CombatDesignFirstPlan[];
   }
 
   interface CombatAuthoringDraftRecord {
+    authoring_track?: "TYPED_RUNTIME" | "CREATIVE_ONLY";
     typed_mechanic_preview?: {
       run_id: string;
       source_revision: number;
@@ -305,8 +353,50 @@ declare module "./types" {
     mechanic_contract?: CombatAuthoringStructuredMechanicContract;
   }
 
+  interface CombatAuthoringDirectProposal {
+    design_status: "IN_PROGRESS" | "PENDING_REVIEW" | "ACCEPTED" | "REJECTED" | null;
+    kit: {
+      combat_identity: {element: string; combat_profession: string; team_role: string; rarity_tier?: string};
+      core_mechanic: {name: string; rule: string; trigger: string; payoff: string; limitation: string};
+      core_loop: string;
+      resources: Array<{resource_id: string; name: string; purpose: string; capacity_hint?: string}>;
+      design_tradeoffs?: string[];
+      r_status: "DEFINED" | "NO_SKILL";
+      skills: Record<string, {name: string; description: string; trigger: string; actions: string[]; numeric_hints?: string[]}>;
+      states: string[];
+      constellations: Array<{id: string; name: string; effect: string}>;
+      rotations?: string[];
+    } | null;
+    numeric: {
+      values: Array<{
+        authoring_id: string;
+        skill_slot?: string | null;
+        label: string;
+        value: string | number;
+        unit: string;
+        growth_scaled: boolean;
+        level_12?: string | number | null;
+        level_15?: string | number | null;
+        rationale?: string;
+      }>;
+      rotations?: string[];
+      design_notes?: string[];
+    } | null;
+    expanded_values?: Array<{
+      authoring_id: string;
+      label: string;
+      value: string | number;
+      unit: string;
+      level_12?: string | number | null;
+      level_15?: string | number | null;
+      level_values?: Array<string | number>;
+    }>;
+    accepted_draft_id?: string | null;
+  }
+
   interface CombatSkillKitGenerationRunV2 {
-    generation_mode?: "runtime" | "design_first" | null;
+    generation_mode?: "runtime" | "design_first" | "authoring_direct" | null;
+    authoring_direct_proposal?: CombatAuthoringDirectProposal | null;
     authoring_name_recovery_available?: boolean;
     authoring_mechanic_recovery_proposal?: CombatMechanicRecoveryProposal | null;
     generation_base_kit?: CombatSkillKitV2 | null;

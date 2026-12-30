@@ -1,6 +1,7 @@
 import {expect, test} from "@playwright/test";
+import type {CombatSkillKitV2} from "../lib/api/types";
 
-test("offline Studio save/open keeps the retired skill editor read-only", async ({page}) => {
+test("offline Studio draft edits remain checkable in the current workflow", async ({page}) => {
   await page.goto("/studio");
   await page.getByRole("button", {name: "加载示例需求"}).click();
   await page.getByRole("button", {name: "生成角色"}).click();
@@ -12,29 +13,10 @@ test("offline Studio save/open keeps the retired skill editor read-only", async 
   await page.getByRole("button", {name: "检查修改"}).click();
   await page.getByText("查看生成与检查明细").click();
   await expect(page.getByText("修改后的方案检查通过")).toBeVisible();
-
-  await page.getByRole("tab", {name: "历史技能关联"}).click();
-  await expect(page.getByText("单技能设计器已退役")).toBeVisible();
-  await expect(page.getByText("当前角色有 0 项历史关联。")).toBeVisible();
-  await page.getByRole("tab", {name: "角色方案"}).click();
-
-  await page.getByRole("button", {name: "保存角色"}).click();
-  await expect(page.getByRole("button", {name: "已保存"})).toBeVisible();
-
-  await page.goto("/saved-characters");
-  await expect(page.getByRole("heading", {name: "Saved Characters"})).toBeVisible();
-  await page.getByRole("article").filter({hasText: "编辑后的辅助角色"}).first().getByRole("link", {name: "Open"}).click();
-  await expect(page).toHaveURL(/\/studio\?character=/);
-  await expect(page.getByText("角色方案已生成")).toBeVisible();
-  await page.getByRole("tab", {name: "历史技能关联"}).click();
-  await expect(page.getByText("单技能设计器已退役")).toBeVisible();
-  await expect(page.getByText("当前角色有 0 项历史关联。")).toBeVisible();
-
-  await page.getByRole("tab", {name: "角色方案"}).click();
-  await page.getByRole("button", {name: "编辑"}).click();
-  await page.locator("#draft-occupation").fill("现场协调员");
-  await page.getByRole("button", {name: "保存角色"}).click();
-  await expect(page.getByRole("button", {name: "已保存"})).toBeVisible();
+  await expect(page.locator("#draft-name")).toHaveValue("编辑后的辅助角色");
+  await expect(page.locator("#draft-occupation")).toHaveValue("公共安全联席体系现场协调员");
+  await page.getByRole("tab", {name: "设计检查"}).click();
+  await expect(page.getByTestId("character-design-checks")).toBeVisible();
 });
 
 test("live Character Studio renders a safe finalization context reason", async ({page}) => {
@@ -100,22 +82,177 @@ test("offline Character Studio shows the Chinese planner result and technical de
   await expect(page.getByTestId("character-technical-details")).toContainText("draft_id");
 });
 
-test("Skills route opens the whole-character Combat Designer V2", async ({page}) => {
-  await page.goto("/skills?view=overview");
-  await expect(page.getByRole("heading", {name: "战斗技能设计台"})).toBeVisible();
-  await expect(page.getByRole("region", {name: "当前任务"})).toBeVisible();
-  await expect(page.getByRole("button", {name: "新建角色草稿"})).toBeEnabled();
-  const retiredPlayground = await page.request.get("/api/skills/playground/meta");
-  expect(retiredPlayground.status()).toBe(404);
+test("Studio design diagnostics hide internal codes and open the exact editable field", async ({page}) => {
+  const generated = await page.request.post("/api/characters/generate", {
+    data: {brief: "合成角色：用于验证设计检查字段导航。", request_id: "phase5b_studio_diagnostic"},
+  });
+  expect(generated.ok(), await generated.text()).toBeTruthy();
+  const result = await generated.json();
+  result.validators = [
+    ...result.validators.filter((validator: {status: string}) => validator.status !== "failed" && validator.status !== "warning"),
+    {
+      name: "evaluation_runner",
+      status: "failed",
+      code: "NAME_TOO_SHORT",
+      field_path: "name",
+      message: "姓名需要补充后才能通过当前设计检查。",
+      details: {},
+    },
+  ];
+  await page.route("**/api/characters/generate", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify(result),
+  }));
+  await page.route("**/api/characters/validate", (route) => route.fulfill({
+    status: 503,
+    contentType: "application/json",
+    body: JSON.stringify({error: {
+      code: "SYNTHETIC_VALIDATION_FAILURE",
+      message: "合成设计检查请求失败。",
+      stage: "validation",
+      retryable: false,
+      details: {},
+      audit: null,
+    }}),
+  }));
+
+  await page.goto("/studio");
+  await page.locator(".role-create-button").click();
+  await page.getByLabel("生成方式").selectOption("offline");
+  const generateButton = page.getByRole("button", {name: "生成角色提案"});
+  await expect(generateButton).toBeDisabled();
+  await expect(page.getByText("先填写角色描述，才能生成角色提案。", {exact: true})).toBeVisible();
+  await page.locator("#character-ai-brief").fill("合成角色：用于验证设计检查字段导航。");
+  await expect(generateButton).toBeEnabled();
+  await generateButton.click();
+  await expect(page.getByTestId("character-planner-view")).toBeVisible();
+  await page.getByRole("tab", {name: "设计检查"}).click();
+  const checks = page.getByTestId("character-design-checks");
+  await expect(checks).toContainText("姓名需要补充后才能通过当前设计检查。");
+  await expect(checks.getByText("NAME_TOO_SHORT", {exact: true})).toBeHidden();
+  const technicalDetails = checks.locator("details").first();
+  await technicalDetails.locator("summary").click();
+  await expect(technicalDetails).toContainText("NAME_TOO_SHORT");
+  await expect(technicalDetails).toContainText("name");
+
+  await checks.getByRole("button", {name: "前往修改 · 姓名"}).click();
+  const name = page.locator("#draft-name");
+  await expect(page.getByRole("tab", {name: "角色方案"})).toHaveAttribute("aria-selected", "true");
+  await expect(name).toBeVisible();
+  await expect(name).toBeFocused();
+  const checkButton = page.getByRole("button", {name: "检查修改"});
+  await expect(checkButton).toBeDisabled();
+  await expect(page.getByText("当前没有未保存修改；编辑字段后即可检查。", {exact: true})).toBeVisible();
+  await name.fill("可用于导航验收的姓名");
+  await expect(checkButton).toBeEnabled();
+  await checkButton.click();
+  await expect(page.getByRole("alert").filter({hasText: "合成设计检查请求失败。"})).toBeVisible();
 });
 
-test("Combat Designer V2 does not expose the retired single-skill editor", async ({page}) => {
-  await page.goto("/skills");
+test("live Character Studio generation stays disabled until model settings are available", async ({page}) => {
+  let generationRequests = 0;
+  await page.route("**/api/settings/llm", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({
+      schema_version: "web-llm-provider-settings/0.1",
+      configuration_source: "unconfigured",
+      configuration_status: "needs_configuration",
+      provider: null,
+      model: null,
+      base_url: null,
+      api_key_configured: false,
+      api_key_masked: null,
+      credential_source: "missing",
+      error_code: null,
+      providers: [],
+    }),
+  }));
+  await page.route("**/api/characters/generate/jobs**", async (route) => {
+    if (route.request().method() === "POST") generationRequests += 1;
+    await route.fulfill({status: 500, contentType: "application/json", body: JSON.stringify({error: {message: "Unexpected generation request"}})});
+  });
+
+  await page.goto("/studio");
+  await page.locator(".role-create-button").click();
+  await page.getByLabel("生成方式").selectOption("live");
+  await page.locator("#character-ai-brief").fill("用于检查未配置模型时的操作反馈。");
+
+  const generateButton = page.getByRole("button", {name: "生成角色提案"});
+  await expect(generateButton).toBeDisabled();
+  await expect(page.getByText("没有可用的模型配置；请先完成模型设置。", {exact: false})).toBeVisible();
+  await expect(page.getByRole("link", {name: "前往模型设置"})).toHaveAttribute("href", "/studio/settings");
+  expect(generationRequests).toBe(0);
+
+  await page.getByRole("link", {name: "前往模型设置"}).click();
+  await expect(page).toHaveURL(/\/studio\/settings$/);
+  await expect(page.getByText("尚未配置", {exact: false}).first()).toBeVisible();
+});
+
+test("Combat Designer V2 opens a world role and navigates current authoring panels", async ({page}) => {
+  let generationSubmissions = 0;
+  await page.route("**/api/combat-designer/ai/generation-runs", async (route) => {
+    if (route.request().method() === "POST") generationSubmissions += 1;
+    await route.fulfill({status: 500, contentType: "application/json", body: JSON.stringify({error: {code: "UNEXPECTED_GENERATION", message: "This smoke test must not generate."}})});
+  });
+
+  await page.goto("/skills?character_id=char_office_001");
   await expect(page.getByRole("heading", {name: "战斗技能设计台"})).toBeVisible();
-  await expect(page.getByLabel("技能定位")).toHaveCount(0);
-  await expect(page.getByRole("button", {name: "生成技能"})).toHaveCount(0);
-  const retiredCharacterSkill = await page.request.post("/api/characters/skill-design", {data: {}});
-  expect(retiredCharacterSkill.status()).toBe(404);
+  await expect(page.getByLabel("选择世界观角色")).toHaveValue("char_office_001", {timeout: 20000});
+  for (const panel of ["技能编辑", "成长与命座", "机制逻辑图", "配队推演", "设计评估"]) {
+    const tab = page.getByRole("tab", {name: panel});
+    await tab.click();
+    await expect(tab).toHaveAttribute("aria-selected", "true");
+  }
+  expect(generationSubmissions).toBe(0);
+});
+
+test("generic mechanic capability gaps stay visible and do not masquerade as execution", async ({page}) => {
+  const characterId = "char_office_006";
+  const sourceResponse = await page.request.get(`/api/combat-designer/characters/${characterId}`);
+  expect(sourceResponse.ok()).toBeTruthy();
+  const character = await sourceResponse.json() as {kit: CombatSkillKitV2; [key: string]: unknown};
+  const kit = structuredClone(character.kit);
+  const gap = {
+    gap_id: "gap_priority_target_reassignment",
+    intent: "按多个目标的实时优先级重分配协同标记。",
+    missing_primitive: "priority_target_reassignment",
+    represented_part: "目标标记与目标失效可记录。",
+    unrepresented_part: "稳定的优先级排序与平局规则尚未定义。",
+    affects_numeric_simulation: true,
+    requires_human_input: true,
+    recommended_extension: "先声明有限排序字段和确定性平局规则。",
+  };
+  kit.mechanic_program = {
+    schema_version: "generic_mechanic_program_v1",
+    owner_actor_id: characterId,
+    states: [],
+    parameters: {},
+    parameter_units: {},
+    parameter_level_scaling: {},
+    parameter_skill_slots: {},
+    resources: [],
+    rules: [],
+    constellation_modifiers: [],
+    capability_gaps: [gap],
+    represented_feature_ids: ["target_marking"],
+  };
+  await page.route(`**/api/combat-designer/characters/${characterId}`, (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({...character, kit}),
+  }));
+
+  await page.goto(`/skills?character_id=${characterId}`);
+  await expect(page.getByLabel("选择世界观角色")).toHaveValue(characterId, {timeout: 20000});
+  await expect(page.getByRole("tab", {name: "机制逻辑图"})).toBeVisible();
+  await page.getByRole("tab", {name: "机制逻辑图"}).click();
+  const programView = page.getByTestId("generic-mechanic-program");
+  await expect(programView).toContainText("gap_priority_target_reassignment");
+  await expect(programView).toContainText("稳定的优先级排序与平局规则尚未定义。");
+  await expect(programView).toContainText("规则结构通过只表示可解析");
+  await expect(programView).toContainText("没有可执行规则");
 });
 
 test("live Character Studio submits and polls a bounded fake job", async ({page}) => {
@@ -169,8 +306,8 @@ test("live Character Studio explains a typed provider failure without leaking de
         job_id: "e2e-character-provider-failure",
         kind: "character_generation",
         status: "PENDING",
-        provider: "opencode_go",
-        model: "deepseek-v4.1-flash",
+        provider: "deepseek",
+        model: "deepseek-flash",
         poll_after_ms: 250,
       })});
       return;
@@ -180,8 +317,8 @@ test("live Character Studio explains a typed provider failure without leaking de
       job_id: "e2e-character-provider-failure",
       kind: "character_generation",
       status: "FAILED",
-      provider: "opencode_go",
-      model: "deepseek-v4.1-flash",
+      provider: "deepseek",
+      model: "deepseek-flash",
       elapsed_ms: 2875,
       result: null,
       error: {
@@ -190,8 +327,8 @@ test("live Character Studio explains a typed provider failure without leaking de
         stage: "generation_provider_invocation",
         retryable: false,
         details: {
-          provider: "opencode_go",
-          model: "deepseek-v4.1-flash",
+          provider: "deepseek",
+          model: "deepseek-flash",
           provider_status_code: null,
           provider_retryable: null,
           attempt_count: 1,
@@ -200,8 +337,8 @@ test("live Character Studio explains a typed provider failure without leaking de
         audit: {
           stage: "generation_provider_invocation",
           model_invocations: [{
-            provider: "opencode_go",
-            model: "deepseek-v4.1-flash",
+            provider: "deepseek",
+            model: "deepseek-flash",
             turn_number: 1,
             outcome: "provider",
             latency_ms: 2875,
@@ -246,7 +383,7 @@ test("live Character Studio explains a typed provider failure without leaking de
   await diagnostics.locator("summary").click();
   await expect(diagnostics).toContainText("PROVIDER_FAILURE");
   await expect(diagnostics).toContainText("generation_provider_invocation");
-  await expect(diagnostics).toContainText("opencode_go / deepseek-v4.1-flash");
+  await expect(diagnostics).toContainText("deepseek / deepseek-flash");
   await expect(diagnostics).toContainText("1 / 0");
   await expect(diagnostics).toContainText("400");
   await expect(diagnostics).toContainText("invalid_request_error");

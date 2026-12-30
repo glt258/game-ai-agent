@@ -2,7 +2,115 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {compareSkillKits, diffAuthoringActions, diffNumericLevels, diffReadableText, groupAuthoringNumbers, presentActionRef, presentAuthoringAction, presentMechanicFeature, presentNumericUnit, presentSkillNamingReview, presentStructuredEffect, readConceptSummary} from "../features/combat-designer/presentation";
-import type {CombatSkillKitV2, CombatSkillV2} from "../lib/api/types";
+import {currentSkillDesignLabel, draftSourceNotices, hasSavedRedesign, savedDesignContentStatus, skillDesignStatus} from "../features/combat-designer/skill-design-status";
+import type {CombatAuthoringDraftListItem, CombatAuthoringDraftRecord, CombatSkillKitV2, CombatSkillV2} from "../lib/api/types";
+
+const redesignSource: NonNullable<CombatAuthoringDraftRecord["source_compatibility"]> = {
+  status: "MATCH",
+  skill_design_status: "REDESIGN_REQUIRED",
+  editor_available: true,
+  can_reassociate: false,
+  changed_fields: [],
+  unverified_current_fields: [],
+  run_source_matches_current: false,
+  draft_source_matches_current: true,
+  formal_design_association: "NO_FORMAL_DESIGN",
+  formal_design_id: null,
+  formal_design_source_draft_id: null,
+  formal_design_source_revision: null,
+};
+const blankDraft = {skills: {}, core_concept: null, mechanism_notes: []};
+
+test("role groups reflect saved redesigns before selection and exclude older work and empty copies", () => {
+  const plan: CombatAuthoringDraftListItem = {
+    schema_version: "combat-authoring-draft-list-item/1.0", draft_id: "new", character_id: "sample",
+    source_fingerprint: "current", revision: 2, created_at: "2026-01-01", updated_at: "2026-01-02",
+    run_id: null, character_name: "测试角色", r_status: "UNKNOWN", skill_names: {}, design_content_status: "PLAN_SAVED",
+  };
+  const older = {...plan, draft_id: "old", source_fingerprint: "previous", creative_status: "FINALIZED" as const};
+  const empty = {...plan, draft_id: "copy", design_content_status: "EMPTY" as const};
+  const status = (drafts: CombatAuthoringDraftListItem[]) => skillDesignStatus("REDESIGN_REQUIRED", drafts, false, true, "current");
+  assert.equal(status([older, empty]), "REDESIGN_REQUIRED");
+  assert.equal(status([older, plan]), "REDESIGN_IN_PROGRESS");
+  assert.equal(status([{...plan, design_content_status: "STRUCTURED"}]), "REDESIGN_IN_PROGRESS");
+  assert.equal(skillDesignStatus("CANON_FINALIZED", [plan], false, true, "current"), "CANON_FINALIZED");
+});
+
+test("a saved redesign matching the current character is progress even without a historical run", () => {
+  const status = skillDesignStatus(redesignSource.skill_design_status, [], false, true);
+  const draft = {
+    ...blankDraft,
+    design_first_plan: {
+      schema_version: "test", source_run_id: "saved", source_fingerprint: "current",
+      original_markdown: "方案", reviewed_markdown: "保存的方案", saved_at: "2026-01-01T00:00:00Z",
+      engineering_status: "NOT_ENGINEERED" as const,
+    },
+  };
+  const record = {source_compatibility: redesignSource, draft};
+  assert.equal(status, "REDESIGN_REQUIRED");
+  assert.equal(hasSavedRedesign(status, record), true);
+  assert.equal(hasSavedRedesign(status, {...record, draft: blankDraft}), false);
+  assert.equal(savedDesignContentStatus(record), "PLAN_SAVED");
+  assert.equal(currentSkillDesignLabel(status, record), "重新设计中 · 方案已保存");
+  assert.deepEqual(draftSourceNotices(redesignSource), {profileNotice: null, associationNotice: null});
+  assert.equal(currentSkillDesignLabel(status, {...record, creative_status: "FINALIZED"}), "新方案本机已定稿 · 待写入正式库");
+  assert.equal(currentSkillDesignLabel(status, {...record, draft: blankDraft}), "旧版已定稿 · 当前待重设计");
+  assert.equal(savedDesignContentStatus({draft: {...blankDraft, core_concept: {}}}), "EMPTY");
+  const notesOnly = {...record, draft: {...blankDraft, mechanism_notes: ["打断后返还一次充能"]}};
+  assert.equal(savedDesignContentStatus(notesOnly), "STRUCTURED");
+  assert.equal(currentSkillDesignLabel(status, notesOnly), "重新设计中 · 方案已保存");
+  assert.equal(currentSkillDesignLabel(status, {
+    ...record, source_compatibility: {...redesignSource, status: "PROFILE_CONFLICT", draft_source_matches_current: false},
+  }), "旧版已定稿 · 当前待重设计");
+});
+
+test("another revision, another draft and an exact match have distinct publication notices", () => {
+  const source = {
+    ...redesignSource, skill_design_status: "CANON_FINALIZED" as const,
+    formal_design_association: "OTHER_REVISION" as const,
+    formal_design_id: "combat-design-internal", formal_design_source_draft_id: "draft", formal_design_source_revision: 1,
+  };
+  const otherDraft = {...source, formal_design_association: "ANOTHER_DRAFT" as const, formal_design_source_draft_id: "other"};
+  const record = {draft: blankDraft, source_compatibility: source};
+  assert.equal(currentSkillDesignLabel("CANON_FINALIZED", record), "角色已有正式定稿 · 当前修订未发布");
+  assert.equal(currentSkillDesignLabel("CANON_FINALIZED", {...record, source_compatibility: otherDraft}), "角色已有正式定稿 · 当前草稿未发布");
+  assert.equal(draftSourceNotices(source).associationNotice, "正式库使用这份草稿的另一修订，当前修改不会自动写入正式库。");
+  assert.equal(draftSourceNotices(otherDraft).associationNotice, "正式定稿来自另一份草稿，当前修改不会自动写入正式库。");
+  assert.deepEqual(draftSourceNotices({...source, formal_design_association: "THIS_DRAFT"}), {
+    profileNotice: null, associationNotice: null,
+  });
+});
+
+test("real source changes and missing comparison evidence remain visible independently of publication", () => {
+  for (const status of ["PROFILE_CONFLICT", "PROFILE_EXTENDED", "SOURCE_VERSION_CHANGED", "UNVERIFIABLE"] as const) {
+    const notices = draftSourceNotices({...redesignSource, status, draft_source_matches_current: false});
+    assert.ok(notices.profileNotice, status);
+    assert.equal(notices.associationNotice, null);
+  }
+});
+
+test("a version-only update of the published draft needs no action, even when rebinding is possible", () => {
+  const published: NonNullable<CombatAuthoringDraftRecord["source_compatibility"]> = {
+    ...redesignSource,
+    status: "SOURCE_VERSION_CHANGED",
+    skill_design_status: "CANON_FINALIZED",
+    formal_design_association: "THIS_DRAFT",
+    formal_design_source_draft_id: "published",
+    draft_source_matches_current: false,
+    can_reassociate: true,
+  };
+  assert.deepEqual(draftSourceNotices(published), {profileNotice: null, associationNotice: null});
+  assert.ok(draftSourceNotices({
+    ...published,
+    status: "PROFILE_EXTENDED",
+    changed_fields: [{field_path: "identity", change_kind: "ADDED"}],
+  }).profileNotice);
+  assert.ok(draftSourceNotices({
+    ...published,
+    status: "UNVERIFIABLE",
+    unverified_current_fields: ["identity"],
+  }).profileNotice);
+});
 
 test("renders known authoring action tokens as Chinese facts without exposing enum values", () => {
   const action = presentAuthoringAction(
@@ -57,7 +165,7 @@ test("translates known structured SkillKit effects without guessing an unknown o
 // Values mirror STRUCTURED_ACTION_OPTIONS/STRUCTURED_EVENT_LABELS in
 // CombatDesigner.tsx and _MACHINE_EVENT_IDS in combat_skillkit_creative_ir.py.
 const KNOWN_OPERATIONS = ["deal_damage", "heal", "shield", "resource_gain", "resource_spend", "state_apply", "state_consume", "state_clear", "team_followup", "interrupt", "trigger"];
-const KNOWN_EVENTS = ["on_use", "direct_hit", "legal_support_switch", "state_consumed", "target_invalidated", "axis_first_beat_bonus", "axis_second_beat_bonus"];
+const KNOWN_EVENTS = ["on_use", "direct_hit", "combat_start", "second_hit", "legal_support_switch", "state_consumed", "target_invalidated", "axis_first_beat_bonus", "axis_second_beat_bonus"];
 const KNOWN_TARGETS = ["self", "enemy", "selected_enemy", "all_enemies", "ally", "next_ally", "team", "partner"];
 
 test("every canonical operation, event and target resolves to a Chinese label", () => {

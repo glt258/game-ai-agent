@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import {authoringProviderCallsUsed, deriveGuidedAction, generationProgress, generationProviderCallsUsed, generationRunNeedsStatusCheck, hasUnsavedCreativeBrief, type GuidedActionInput} from "../features/combat-designer/workflow";
+import {expandNumericLevelsPreview} from "../features/combat-designer/draft-presentation";
+import {numericGroupId} from "../features/combat-designer/presentation";
+import {authoringProviderCallsUsed, canOfferGenerationResume, deriveGuidedAction, generationProgress, generationProviderCallsUsed, generationRequestBudget, generationRunNeedsStatusCheck, generationRunStatusUnconfirmed, hasUnsavedCreativeBrief, resolveProposalReviewDestination, type GuidedActionInput} from "../features/combat-designer/workflow";
 
 const readyWorkspace: GuidedActionInput = {
   hasKit: true,
@@ -32,6 +34,51 @@ test("resumes the saved failed task before considering new generation", () => {
   assert.equal(action.kind, "RESUME_RUN");
   assert.equal(action.label, "继续完成角色");
   assert.match(action.description, /不会重跑/);
+});
+
+test("routes pending constellation names to the growth review panel", () => {
+  assert.deepEqual(resolveProposalReviewDestination({
+    numeric: null,
+    skill: [],
+    names: [{target_type: "constellation", target_id: "C4", status: "REVIEW_REQUIRED"}],
+    constellation: [],
+  }), {
+    view: "growth",
+    focus: "authoring-constellations",
+    constellationId: "C4",
+  });
+});
+
+test("routes a pending skill name proposal to its matching skill slot", () => {
+  assert.deepEqual(resolveProposalReviewDestination({
+    numeric: null,
+    skill: [],
+    names: [{target_type: "skill", target_id: "q", status: "REVIEW_REQUIRED"}],
+    constellation: [],
+  }), {view: "skill_editor", focus: null, skillSlot: "q"});
+});
+
+test("routes the newest projected pending skill proposal instead of an older slot", () => {
+  assert.deepEqual(resolveProposalReviewDestination({
+    numeric: null,
+    skill: [
+      {slot: "support", status: "REVIEW_REQUIRED"},
+      {slot: "e", status: "REVIEW_REQUIRED"},
+    ],
+    names: [],
+    constellation: [],
+  }), {view: "skill_editor", focus: null, skillSlot: "support"});
+});
+
+test("labels the guided review action with the destination proposal type", () => {
+  const action = deriveGuidedAction({
+    ...readyWorkspace,
+    hasPendingAuthoringProposal: true,
+    pendingProposalDestination: {view: "growth", focus: "authoring-constellations", constellationId: "C4"},
+  });
+
+  assert.equal(action.kind, "REVIEW_PROPOSAL");
+  assert.match(action.description, /命座/);
 });
 
 test("uses the repaired current draft instead of replaying its historical failed stage", () => {
@@ -227,6 +274,22 @@ test("keeps authoring proposals out of the V4 stage call budget", () => {
   assert.equal(authoringProviderCallsUsed(audits), 2);
 });
 
+test("resume uses the physical request ledger and follows the server's insufficient-budget warning", () => {
+  const audits = ["core_concept", "core_concept", "skill_mechanics"].map((stage, index) => ({stage, attempt_id: String(index)}));
+  const base = {audits, max_provider_calls: 6};
+  const ledger = {
+    schema_version: "combat-provider-transport-budget/1.0", limit: 6, used: 5, remaining: 1,
+    logical_calls: 3, reservation_count: 5, reserved: 0, dispatched: 5, responses_received: 2,
+    state_unknown: 3, blocked: 0, retries: 2, legacy_detail_complete: true,
+  };
+  assert.deepEqual(generationRequestBudget({...base, provider_transport_budget: ledger}), {used: 5, remaining: 1, limit: 6});
+  assert.deepEqual(generationRequestBudget(base), {used: 3, remaining: 3, limit: 6});
+  const warning = {next_action: {kind: "REVIEW_BEFORE_NEW_RUN"}} as NonNullable<Parameters<typeof canOfferGenerationResume>[0]["failure_summary"]>;
+  assert.equal(canOfferGenerationResume({resume_available: true, failure_summary: warning}), false);
+  assert.equal(canOfferGenerationResume({resume_available: true}), true);
+  assert.equal(canOfferGenerationResume({resume_available: false}), false);
+});
+
 test("labels an old active run as unconfirmed without treating it as failed", () => {
   const now = Date.parse("2026-11-16T08:30:00.000Z");
 
@@ -234,6 +297,38 @@ test("labels an old active run as unconfirmed without treating it as failed", ()
   assert.equal(generationRunNeedsStatusCheck("RUNNING", "2026-11-16T08:28:01.000Z", now + 1_000), true);
   assert.equal(generationRunNeedsStatusCheck("QUEUED", null, now), true);
   assert.equal(generationRunNeedsStatusCheck("FAILED", "2026-11-16T08:00:00.000Z", now), false);
+});
+
+test("V6 structured model calls stay active for the full deadline and two polling intervals", () => {
+  const updatedAt = "2026-11-16T08:28:00.000Z";
+  const started = Date.parse(updatedAt);
+  const run = {
+    status: "RUNNING", generation_contract: "combat_designer_v6_unified", generation_mode: "runtime",
+    current_stage: "skill_mechanics", stage_status: {skill_mechanics: "RUNNING"}, updated_at: updatedAt,
+  } as const;
+  for (const stage of ["core_concept", "skill_mechanics", "initial_numeric_design", "numeric_constellations"]) {
+    for (const phase of ["RUNNING", "AI_REPAIRING"]) {
+      const active = {...run, current_stage: stage, stage_status: {[stage]: phase}};
+      assert.equal(generationRunStatusUnconfirmed(active, started + 120_000), false);
+      assert.equal(generationRunStatusUnconfirmed(active, started + 180_000), false);
+      const cutoff = stage === "core_concept" ? 190_000 : 310_000;
+      assert.equal(generationRunStatusUnconfirmed(active, started + cutoff - 1), false);
+      assert.equal(generationRunStatusUnconfirmed(active, started + cutoff), true);
+      assert.equal(generationRunStatusUnconfirmed({...active, stop_after_stage: "skill_mechanics"}, started + 190_000), true);
+    }
+  }
+
+  const atTwoMinutes = started + 120_000;
+  assert.equal(generationRunStatusUnconfirmed({...run, status: "QUEUED"}, atTwoMinutes), true);
+  assert.equal(generationRunStatusUnconfirmed({...run, generation_mode: "design_first"}, atTwoMinutes), true);
+  assert.equal(generationRunStatusUnconfirmed({...run, generation_contract: null}, atTwoMinutes), true);
+  assert.equal(generationRunStatusUnconfirmed({...run, stage_status: {skill_mechanics: "VALIDATING"}}, atTwoMinutes), true);
+  assert.equal(generationRunStatusUnconfirmed({...run, current_stage: "compile", stage_status: {compile: "RUNNING"}}, atTwoMinutes), true);
+  assert.equal(generationRunStatusUnconfirmed({...run, updated_at: "invalid"}, started), true);
+  assert.equal(generationRunStatusUnconfirmed(run, started - 30_001), true);
+  assert.equal(generationRunStatusUnconfirmed({...run, status: "INTERRUPTED_UNKNOWN"}, started), true);
+  assert.equal(generationRunStatusUnconfirmed({...run, status_evidence: {confidence: "UNCONFIRMED"}}, started), true);
+  assert.equal(generationRunStatusUnconfirmed({...run, status: "FAILED"}, started + 200_000), false);
 });
 
 test("shows the creative brief unsaved hint only after the text leaves its load/save baseline", () => {
@@ -245,4 +340,24 @@ test("shows the creative brief unsaved hint only after the text leaves its load/
   assert.equal(hasUnsavedCreativeBrief({...baseline, brief: "原始设计要求 "}), true);
   assert.equal(hasUnsavedCreativeBrief({loading: true, characterId: "combat_demo", brief: "修改后的要求", baseline: "原始设计要求"}), false);
   assert.equal(hasUnsavedCreativeBrief({loading: false, characterId: "", brief: "修改后的要求", baseline: ""}), false);
+});
+
+test("expands level 1-15 numeric preview matching backend anchor interpolation", () => {
+  const levels = expandNumericLevelsPreview("55", "73", "79");
+  assert.deepEqual(levels, [
+    "55.0", "56.6", "58.3", "59.9", "61.5",
+    "63.2", "64.8", "66.5", "68.1", "69.7",
+    "71.4", "73.0", "75.0", "77.0", "79.0",
+  ]);
+  assert.deepEqual(expandNumericLevelsPreview("55", null, "79"), []);
+  assert.deepEqual(expandNumericLevelsPreview("0", "10", "20"), []);
+});
+
+test("groups ba_ prefixed and target_id basic_attack numeric entries under basic_attack", () => {
+  assert.equal(numericGroupId("ba_first_hit_damage"), "basic_attack");
+  assert.equal(numericGroupId("ba_line_hit_damage"), "basic_attack");
+  assert.equal(numericGroupId("ba_first_hit_ding_shi_gain"), "basic_attack");
+  assert.equal(numericGroupId("custom_multiplier", "damage_basic_attack_main_a_123"), "basic_attack");
+  assert.equal(numericGroupId("e_cooldown_seconds"), "e");
+  assert.equal(numericGroupId("ding_shi_cap", "resource_ding_shi_cap"), "other");
 });

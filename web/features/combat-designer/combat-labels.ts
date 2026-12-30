@@ -22,7 +22,7 @@ export const STRUCTURED_TARGET_OPTIONS = [
   ["team", "全队"], ["partner", "协同角色"],
 ] as const;
 
-export const STRUCTURED_EVENT_LABELS: Record<string, string> = {
+export const STATE_EXPIRY_EVENT_LABELS: Record<string, string> = {
   on_use: "技能使用时",
   direct_hit: "该技能直接命中时",
   legal_support_switch: "合法支援切入时",
@@ -31,6 +31,13 @@ export const STRUCTURED_EVENT_LABELS: Record<string, string> = {
   target_invalidated: "目标失效时",
   axis_first_beat_bonus: "Q 首拍加成时",
   axis_second_beat_bonus: "Q 二拍加成时",
+};
+
+// These action-specific events are never choices for a state's expiry.
+export const STRUCTURED_EVENT_LABELS: Record<string, string> = {
+  ...STATE_EXPIRY_EVENT_LABELS,
+  combat_start: "进入战斗时",
+  second_hit: "E 二段实际命中时",
 };
 
 /**

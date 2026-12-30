@@ -112,7 +112,7 @@ function pendingProposalFor(
   return isRevisionProposal(proposal) ? proposal : null;
 }
 
-function acceptedDraftRunMatches(
+export function acceptedDraftRunMatches(
   run: CombatDesignerGenerationRun,
   draft: CombatAuthoringDraftRecord,
 ): boolean {
@@ -127,10 +127,15 @@ function acceptedDraftRunMatches(
     return false;
   }
 
+  const designFirst = run.generation_mode === "design_first";
+  if (designFirst && (
+    draft.draft.design_first_plan?.source_run_id !== run.run_id
+    || draft.draft.design_first_plan?.source_fingerprint !== run.source_fingerprint
+  )) return false;
   return (run.audits ?? []).some((value) => {
     const audit = asRecord(value);
-    return audit?.stage === "v6_candidate_acceptance"
-      && audit.outcome === "SUCCEEDED"
+    return audit?.stage === (designFirst ? "design_first_review" : "v6_candidate_acceptance")
+      && audit.outcome === (designFirst ? "CONFIRMED" : "SUCCEEDED")
       && audit.draft_id === draft.draft_id;
   });
 }
@@ -269,6 +274,12 @@ function V6SkillRevisionWorkspaceState({
   }, [onBusyChange]);
 
   useEffect(() => () => onBusyChangeRef.current(false), []);
+  useEffect(() => {
+    setSlot(preferredSlot);
+    setProposalOverride(null);
+    setInstruction("");
+    setMessage(null);
+  }, [preferredSlot]);
 
   const authorizedRun = acceptedDraftRunMatches(runAudit, draft);
   const currentProposal = proposalOverride?.draft_id === draft.draft_id
@@ -369,10 +380,13 @@ function V6SkillRevisionWorkspaceState({
     return latest;
   }, [draft.draft_id, onRunRefresh, proposalOverride?.attempt_id, run.run_id, slot]);
 
-  const proposeRevision = async (): Promise<void> => {
-    if (inFlight.current || !revisionCanBeProposed || !instruction.trim()) return;
+  const proposeRevision = async (authorized = false, instructionText = instruction): Promise<boolean> => {
+    if (inFlight.current || !revisionCanBeProposed || !instructionText.trim()) return false;
     const slotLabel = skillLabel(slot);
-    if (!window.confirm(`为${slotLabel}生成 V6 Typed 修订提案？${providerLabel}。最多使用本 Run 的 2 次逻辑调用（包含一次有界纠错）。费用按 Provider 实际用量结算。`)) return;
+    if (!authorized && !window.confirm(
+      "为" + slotLabel + "生成 V6 Typed 修订提案？" + providerLabel
+        + "。最多使用本 Run 的 2 次逻辑调用（包含一次有界纠错）。费用按 Provider 实际用量结算。",
+    )) return false;
 
     inFlight.current = true;
     markBusy(true);
@@ -388,7 +402,7 @@ function V6SkillRevisionWorkspaceState({
             draft_id: draft.draft_id,
             expected_revision: draft.revision,
             slot,
-            instruction: instruction.trim(),
+            instruction: instructionText.trim(),
             request_id: crypto.randomUUID().replaceAll("-", ""),
             authorized_provider_call: true,
           }),
@@ -415,6 +429,7 @@ function V6SkillRevisionWorkspaceState({
         text: error instanceof Error ? error.message : "修订请求未能确认。正在恢复 Run 状态。",
         error: true,
       });
+      return false;
     } finally {
       try {
         await refreshRunAudit(createdAttemptId);
@@ -428,6 +443,7 @@ function V6SkillRevisionWorkspaceState({
       inFlight.current = false;
       markBusy(false);
     }
+    return Boolean(createdAttemptId);
   };
 
   const saveTypedReview = async (): Promise<void> => {
@@ -516,8 +532,8 @@ function V6SkillRevisionWorkspaceState({
     }
   };
 
-  const rejectRevision = async (): Promise<void> => {
-    if (!currentProposal || disabled || busy || inFlight.current) return;
+  const rejectRevision = async (): Promise<boolean> => {
+    if (!currentProposal || disabled || busy || inFlight.current) return false;
     inFlight.current = true;
     markBusy(true);
     setMessage(null);
@@ -525,8 +541,10 @@ function V6SkillRevisionWorkspaceState({
       await apiClient.rejectCombatAuthoringProposal(run.run_id, currentProposal.attempt_id);
       setProposalOverride(null);
       setMessage({text: "修订提案已拒绝。当前 Draft 保持原样。"});
+      return true;
     } catch (error) {
       setMessage({text: safeMessage(error, "拒绝修订失败。正在恢复 Run 状态。"), error: true});
+      return false;
     } finally {
       try {
         await refreshRunAudit(currentProposal.attempt_id);
@@ -548,6 +566,15 @@ function V6SkillRevisionWorkspaceState({
   const identityIsValid = authorizedRun;
   const mutationBlocked = disabled || busy || !identityIsValid;
   const proposalMutationBlocked = mutationBlocked || stale;
+  const revisionDisabledReason = !identityIsValid
+    ? "当前 Run 与草稿来源不匹配。"
+    : typedSkills[slot] !== "CURRENT"
+      ? "该技能还没有当前版本的 Typed 同步。"
+      : !providerReady
+        ? "模型尚未就绪。"
+        : remainingCalls === 0
+          ? "Run 调用额度已用完。"
+          : disabled || busy ? "当前操作正在处理。" : null;
 
   return <section
     className="combat-authoring-proposal"
@@ -600,9 +627,11 @@ function V6SkillRevisionWorkspaceState({
         className="button-secondary"
         type="button"
         data-testid="v6-propose-skill-revision"
+        aria-busy={busy}
         disabled={!revisionCanBeProposed || !instruction.trim()}
         onClick={() => void proposeRevision()}
-      >生成修订提案</button>
+      >{busy ? "正在生成修订提案…" : "生成修订提案"}</button>
+      {!revisionCanBeProposed && revisionDisabledReason && <small role="status">{revisionDisabledReason}</small>}
     </>}
     {currentProposal && <section
       aria-label="V6 单技能修订提案"
@@ -617,6 +646,39 @@ function V6SkillRevisionWorkspaceState({
       {stale && <p role="alert" data-testid="v6-skill-revision-stale">
         提案绑定 Draft r{currentProposal.expected_revision}，当前为 r{draft.revision}。原提案只读，请基于当前版本重新请求修订。
       </p>}
+      {stale && <section aria-label="重新请求当前修订" data-testid="v6-stale-revision-retry">
+        <label>当前 Draft 修改要求
+          <textarea
+            aria-label="过期修订的重新请求要求"
+            data-testid="v6-stale-revision-instruction"
+            value={instruction}
+            maxLength={1000}
+            disabled={mutationBlocked || typedSkills[slot] !== "CURRENT"}
+            onChange={(event) => setInstruction(event.target.value)}
+            placeholder="说明希望如何修改当前技能。"
+          />
+        </label>
+        {revisionDisabledReason && <small role="status">{revisionDisabledReason}</small>}
+        <button
+          type="button"
+          className="button-primary"
+          data-testid="v6-reject-and-re-request"
+          aria-busy={busy}
+          disabled={!instruction.trim() || !revisionCanBeProposed}
+          onClick={() => {
+            const currentInstruction = instruction.trim();
+            const confirmed = window.confirm(
+              "拒绝旧提案不会更改 Draft。随后将使用 " + providerLabel
+                + " 为当前技能发起最多 2 次逻辑调用（包含一次有界纠错），费用按 Provider 实际用量结算。继续吗？",
+            );
+            if (!confirmed) return;
+            void rejectRevision().then((rejected) => {
+              if (rejected) return proposeRevision(true, currentInstruction);
+              return false;
+            });
+          }}
+        >{busy ? "正在拒绝并请求…" : "拒绝旧提案并重新请求修订"}</button>
+      </section>}
       {conflicts.map((conflict) => <p
         key={`${conflict.namespace}:${conflict.reference_id}`}
         role="alert"
@@ -755,9 +817,10 @@ function V6SkillRevisionWorkspaceState({
           type="button"
           className="button-secondary"
           data-testid="v6-save-typed-review"
+          aria-busy={busy}
           disabled={!canSaveReview}
           onClick={() => void saveTypedReview()}
-        >保存 Typed 审核</button>
+        >{busy ? "正在保存审核…" : "保存 Typed 审核"}</button>
       </section>}
       {review?.binding_status === "APPLIED" && <p role="status">此修订已保存到 Draft。采纳记录由服务端保留。</p>}
       <div className="combat-proposal-actions">
@@ -765,16 +828,18 @@ function V6SkillRevisionWorkspaceState({
           type="button"
           className="button-primary"
           data-testid="v6-apply-skill-revision"
+          aria-busy={busy}
           disabled={!reviewCanApply}
           onClick={() => void applyRevision()}
-        >采纳并保存当前技能</button>
+        >{busy ? "正在采纳并保存…" : "采纳并保存当前技能"}</button>
         <button
           type="button"
           className="button-secondary"
           data-testid="v6-reject-skill-revision"
+          aria-busy={busy}
           disabled={disabled || busy || !authorizedRun}
           onClick={() => void rejectRevision()}
-        >拒绝修订提案</button>
+        >{busy ? "正在处理…" : "拒绝修订提案"}</button>
       </div>
     </section>}
     {message && <p role={message.error ? "alert" : "status"} data-testid="v6-skill-revision-message">{message.text}</p>}

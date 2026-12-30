@@ -1,0 +1,36 @@
+.panel, .controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.panel h3, .panel h4, .panel h5, .panel > p { margin: 0; }
+.panel h3 { font-size: clamp(20px, 2vw, 27px); }
+.panel h4 { margin-bottom: 10px; font-size: 16px; }
+.panel h5 { font-size: 15px; }
+.panel fieldset { min-width: 0; }
+.panel .controls { margin: 0; padding: 0; border: 0; }
+.panel :is(summary, button) { cursor: pointer; }
+.panel :is(summary, code, small, p, li) { line-height: 1.6; }
+.panel pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto; }
+.panel :is(section, fieldset, article, tr) { scroll-margin-block: 16px 140px; }
+.summary { display: flex; flex-wrap: wrap; gap: 8px; }
+.summary button {
+  flex: 1 0 120px;
+  padding: 10px;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  min-height: 42px;
+}
+.summary button:hover { border-color: var(--accent); background: var(--accent-soft); }
+.summary strong, .value { color: var(--accent); font-size: 16px; font-variant-numeric: tabular-nums; }
+.constellations { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(min(290px, 100%), 1fr)); }
+.constellations h4 { grid-column: 1 / -1; }
+.constellations article { min-width: 0; }
+.numbers input, .numbers select { max-width: 100%; padding: 6px; }
+.numbers td small, .numbers th small { display: block; color: var(--muted); }
+.growth { margin-block: 6px; color: var(--accent); font-variant-numeric: tabular-nums; }
+.growth ol { margin: 6px 0; padding: 0; list-style: none; color: var(--text); }

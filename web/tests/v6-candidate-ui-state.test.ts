@@ -103,6 +103,56 @@ test("derives partial acceptance from the successful audit selection without mar
   assert.equal(state({currentRun: run, persistedStatus: "ACCEPTED", persistedRunId: "run-1"}), "PARTIALLY_APPLIED");
 });
 
+test("a scoped repair finishes when the authorized skills and offered editable numbers are accepted", () => {
+  // The run keeps an entire kit for compilation. The bridge cannot accept
+  // its core, constellations, preserved numbers or the neighbouring skill.
+  const bridge = {
+    source_draft_id: "draft-1", source_revision: 1, numeric_target_status: "READY",
+    allowed_skill_slots: ["e"], allowed_numeric_target_ids: ["e-hit", "unoffered"],
+    preserved_numeric_target_ids: ["e-cost"],
+  };
+  const skillAudit = {
+    stage: "v6_candidate_acceptance", outcome: "SUCCEEDED", draft_id: "draft-1", to_revision: 2,
+    selection: {mode: "PARTIAL", skill_slots: ["e"], numeric_target_ids: []},
+  };
+  const numberAudit = {
+    ...skillAudit, to_revision: 3, selection: {mode: "PARTIAL", skill_slots: [], numeric_target_ids: ["e-hit"]},
+  };
+  const candidate = {
+    authoring_bridge: bridge, core_proposal: {summary: "核心玩法"},
+    skill_proposal: {skills: {e: {}, support: {}}, states: [{state_id: "existing"}]},
+    integrated_numeric_design: {initial: {proposal: {
+      values: [{authoring_id: "e-hit"}, {target_id: "e-cost"}, {target_id: "support-hit"}],
+      constellations: [{id: "C1"}],
+    }}},
+  };
+  const incomplete = scopedV6Run("bridge", {...candidate, audits: [skillAudit]});
+  assert.equal(state({currentRun: incomplete}), "PARTIALLY_APPLIED");
+  const complete = scopedV6Run("bridge", {...candidate, audits: [skillAudit, numberAudit]});
+  const coverage = summarizeV6CandidateAcceptance(complete);
+  assert.equal(coverage.status, "FULL");
+  assert.deepEqual(coverage.skillSlots, ["e"]);
+  assert.deepEqual(coverage.numericTargetIds, ["e-hit"]);
+  assert.equal(coverage.targetDraftRevision, 3);
+  assert.equal(state({currentRun: complete, persistedStatus: "ACCEPTED"}), "APPLIED");
+
+  const missingSkill = scopedV6Run("bridge", {
+    ...candidate, authoring_bridge: {...bridge, allowed_skill_slots: ["e", "support"]},
+    audits: [skillAudit, numberAudit],
+  });
+  assert.equal(state({currentRun: missingSkill}), "PARTIALLY_APPLIED");
+});
+
+test("an unverified bridge target catalog cannot be treated as complete", () => {
+  const run = scopedV6Run("bridge", {
+    authoring_bridge: {allowed_skill_slots: ["e"], allowed_numeric_target_ids: [], numeric_target_status: "INVALID_CANDIDATE"},
+    skill_proposal: {skills: {e: {}}},
+    audits: [{stage: "v6_candidate_acceptance", outcome: "SUCCEEDED", draft_id: "draft-1", to_revision: 2,
+      selection: {mode: "PARTIAL", skill_slots: ["e"]}}],
+  });
+  assert.equal(state({currentRun: run}), "ACCEPTANCE_SCOPE_UNKNOWN");
+});
+
 test("a newer Run cannot inherit an older Run's applied recovery state", () => {
   assert.equal(state({
     currentRun: emptyRun({run_id: "new-run"}),
